@@ -449,6 +449,18 @@ def create_app(config: ServerConfig | None = None, backend: Any | None = None) -
         text_buf: list[str] = []
         tool_calls: list[dict[str, Any]] = []
 
+        # 立即告知手机端后台任务已启动，避免冷启动期间误以为无响应
+        await hub.send_json(
+            ws,
+            {
+                "type": "chat.event",
+                "project_id": project_id,
+                "conversation_id": conv_id,
+                "event": "status",
+                "data": {"message": "正在唤醒本机 Antigravity..."},
+            },
+        )
+
         try:
             async for ev in agent.stream_chat(
                 local_conv_id=conv_id,
@@ -473,8 +485,7 @@ def create_app(config: ServerConfig | None = None, backend: Any | None = None) -
                     if new_agy_id:
                         cs.update_agy_id(conv_id, new_agy_id)
 
-                await hub.send_json(
-                    ws,
+                await hub.broadcast(
                     {
                         "type": "chat.event",
                         "project_id": project_id,

@@ -35,6 +35,7 @@ final class ConnectionManager: ObservableObject {
     private var webSocketTask: URLSessionWebSocketTask?
     private var receiveTask: Task<Void, Never>?
     private var pingTask: Task<Void, Never>?
+    private var reconnectTask: Task<Void, Never>?
     private let session: URLSession
 
     init() {
@@ -379,6 +380,7 @@ final class ConnectionManager: ObservableObject {
     }
 
     private func disconnectWebSocket() {
+        reconnectTask?.cancel()
         receiveTask?.cancel()
         pingTask?.cancel()
         webSocketTask?.cancel(with: .goingAway, reason: nil)
@@ -394,7 +396,14 @@ final class ConnectionManager: ObservableObject {
                 }
             } catch {
                 self.isConnected = false
-                self.isStreaming = false
+                if !Task.isCancelled, let pairing = self.pairing {
+                    reconnectTask?.cancel()
+                    reconnectTask = Task { [weak self] in
+                        try? await Task.sleep(nanoseconds: 2_500_000_000)
+                        guard !Task.isCancelled else { return }
+                        self?.connectWebSocket(pairing: pairing)
+                    }
+                }
                 break
             }
         }
@@ -423,6 +432,9 @@ final class ConnectionManager: ObservableObject {
             }
 
             switch event {
+            case "status":
+                ensureStreamingAssistantMessage()
+
             case "thought_delta":
                 ensureStreamingAssistantMessage()
                 let delta = evData["text"] as? String ?? ""
@@ -524,7 +536,14 @@ final class ConnectionManager: ObservableObject {
             timestamp: Date().timeIntervalSince1970
         )
         messages.append(userMsg)
+        // 立刻插入 AI 占位气泡，避免冷启动期间空白无响应
+        ensureStreamingAssistantMessage()
         isStreaming = true
+
+        if webSocketTask == nil || !isConnected, let pairing {
+            connectWebSocket(pairing: pairing)
+            try? await Task.sleep(nanoseconds: 400_000_000)
+        }
 
         var allPaths: [String] = []
         for att in attachments {
@@ -552,7 +571,18 @@ final class ConnectionManager: ObservableObject {
 
         if let data = try? JSONSerialization.data(withJSONObject: payload),
            let str = String(data: data, encoding: .utf8) {
-            try? await webSocketTask?.send(.string(str))
+            do {
+                guard let ws = webSocketTask else {
+                    throw NSError(domain: "NovelAGY", code: -1, userInfo: [NSLocalizedDescriptionKey: "WebSocket 未连接到电脑"])
+                }
+                try await ws.send(.string(str))
+            } catch {
+                if let lastIdx = messages.indices.last, messages[lastIdx].role == "assistant" {
+                    messages[lastIdx].text = "⚠️ 发送失败：\(error.localizedDescription)\n请确认电脑端 start.bat 正在运行后点「同步刷新」。"
+                    messages[lastIdx].isStreaming = false
+                }
+                isStreaming = false
+            }
         }
     }
 

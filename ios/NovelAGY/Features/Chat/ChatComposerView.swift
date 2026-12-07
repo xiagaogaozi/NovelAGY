@@ -9,6 +9,7 @@ struct ChatComposerView: View {
 
     @Binding var selectedEffort: String
     @Binding var pendingRewrite: RewriteDraft?
+    var isInputFocused: FocusState<Bool>.Binding
 
     @State private var inputText = ""
     @State private var pendingAttachments: [UploadedAttachment] = []
@@ -159,6 +160,7 @@ struct ChatComposerView: View {
 
             VStack(spacing: 8) {
                 TextField("向 Antigravity 下达创作或改稿指令...", text: $inputText, axis: .vertical)
+                    .focused(isInputFocused)
                     .lineLimit(1...6)
                     .font(.body)
                     .foregroundColor(p.textPrimary)
@@ -268,6 +270,14 @@ struct ChatComposerView: View {
         .onChange(of: selectedPhotoItems) { items in
             Task { await handlePickedPhotos(items) }
         }
+        .toolbar {
+            ToolbarItemGroup(placement: .keyboard) {
+                Spacer()
+                Button("收起键盘") {
+                    isInputFocused.wrappedValue = false
+                }
+            }
+        }
         .sheet(isPresented: $isDocumentPickerPresented) {
             DocumentPickerRepresentable(
                 onPicked: { copiedURLs in
@@ -300,6 +310,7 @@ struct ChatComposerView: View {
         inputText = ""
         pendingRewrite = nil
         pendingAttachments = []
+        isInputFocused.wrappedValue = false
 
         let finalText = trimmed.isEmpty ? (draft?.excerpt.instruction ?? "请参考附件") : trimmed
 

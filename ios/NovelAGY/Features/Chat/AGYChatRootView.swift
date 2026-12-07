@@ -10,6 +10,7 @@ struct AGYChatRootView: View {
     let onShowOverlay: (Bool) -> Void
 
     @State private var selectedEffort = "medium"
+    @FocusState private var isComposerFocused: Bool
 
     var body: some View {
         let p = theme.palette
@@ -25,12 +26,17 @@ struct AGYChatRootView: View {
             .background(p.bgCanvas)
             .contentShape(Rectangle())
             .onTapGesture {
-                onToggleOverlay()
+                if isComposerFocused {
+                    isComposerFocused = false
+                } else {
+                    onToggleOverlay()
+                }
             }
             .gesture(
                 DragGesture(minimumDistance: 12)
                     .onEnded { val in
                         if val.translation.height > 20 {
+                            isComposerFocused = false
                             onShowOverlay(true)
                         } else if val.translation.height < -20 {
                             onShowOverlay(false)
@@ -40,12 +46,19 @@ struct AGYChatRootView: View {
 
             MessageListView(
                 onJumpToReader: onJumpToReader,
-                onTapCanvas: onToggleOverlay
+                onTapCanvas: {
+                    if isComposerFocused {
+                        isComposerFocused = false
+                    } else {
+                        onToggleOverlay()
+                    }
+                }
             )
 
             ChatComposerView(
                 selectedEffort: $selectedEffort,
-                pendingRewrite: $pendingRewrite
+                pendingRewrite: $pendingRewrite,
+                isInputFocused: $isComposerFocused
             )
         }
         .background(p.bgCanvas)

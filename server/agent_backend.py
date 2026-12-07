@@ -221,6 +221,59 @@ def parse_agy_models_output(raw: str) -> list[dict[str, str]]:
     return models
 
 
+def _read_windows_system_proxy() -> str | None:
+    """读取 Windows 系统代理设置（如 127.0.0.1:7890），避免 agy 子进程直连超时。"""
+    if os.name != "nt":
+        return None
+    try:
+        import winreg
+
+        with winreg.OpenKey(
+            winreg.HKEY_CURRENT_USER,
+            r"Software\Microsoft\Windows\CurrentVersion\Internet Settings",
+        ) as key:
+            enabled, _ = winreg.QueryValueEx(key, "ProxyEnable")
+            if not enabled:
+                return None
+            server, _ = winreg.QueryValueEx(key, "ProxyServer")
+            server_str = str(server).strip()
+            if not server_str:
+                return None
+            if "=" in server_str:
+                for part in server_str.split(";"):
+                    if part.lower().startswith("https=") or part.lower().startswith("http="):
+                        server_str = part.split("=", 1)[1].strip()
+                        break
+            if "://" not in server_str:
+                server_str = f"http://{server_str}"
+            return server_str
+    except OSError:
+        return None
+
+
+def build_agy_subprocess_env() -> dict[str, str]:
+    """构造 agy.exe 运行环境变量，确保 UTF-8 编码并继承本机系统代理。"""
+    env = os.environ.copy()
+    env.setdefault("PYTHONIOENCODING", "utf-8")
+    if not (env.get("HTTPS_PROXY") or env.get("https_proxy") or env.get("HTTP_PROXY") or env.get("http_proxy")):
+        proxy_url = _read_windows_system_proxy()
+        if proxy_url:
+            env["HTTP_PROXY"] = proxy_url
+            env["HTTPS_PROXY"] = proxy_url
+            env["http_proxy"] = proxy_url
+            env["https_proxy"] = proxy_url
+    return env
+
+
+def _should_pass_effort(model: str, effort: str) -> bool:
+    if not effort:
+        return False
+    lower = model.lower()
+    if any(lower.endswith(suffix) for suffix in ("-low", "-medium", "-high", "-xhigh", "-max")):
+        return False
+    return True
+
+
 class AgyCliBackend:
     """调用本机 `agy.exe` 进行流式对话与本地小说文件操作。"""
 
@@ -246,6 +299,7 @@ class AgyCliBackend:
                 "models",
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
+                env=build_agy_subprocess_env(),
             )
             stdout, _ = await asyncio.wait_for(proc.communicate(), timeout=15.0)
             text = stdout.decode("utf-8", errors="replace")
@@ -284,18 +338,18 @@ class AgyCliBackend:
             "stream-json",
             "--dangerously-skip-permissions",
             "--mode",
-            "auto",
+            "accept-edits",
             "--model",
             model,
-            "--effort",
-            effort,
         ]
+        if _should_pass_effort(model, effort):
+            cmd.extend(["--effort", effort])
         if agy_conversation_id:
             cmd.extend(["--conversation", agy_conversation_id])
         cmd.extend(["--print", prompt])
 
-        env = os.environ.copy()
-        env.setdefault("PYTHONIOENCODING", "utf-8")
+        env = build_agy_subprocess_env()
+        print(f"[NovelAGY] 启动 agy: model={model}, cwd={cwd}, proxy={env.get('HTTPS_PROXY', 'none')}")
 
         proc = await asyncio.create_subprocess_exec(
             *cmd,

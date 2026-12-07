@@ -197,7 +197,7 @@ def test_api_auth_crud_and_ws_chat(tmp_path: Path) -> None:
                 received_events.append(msg["event"])
                 if msg["event"] in ("done", "error"):
                     break
-        assert received_events == ["thought_delta", "tool_call", "tool_result", "text_delta", "done"]
+        assert received_events == ["status", "thought_delta", "tool_call", "tool_result", "text_delta", "done"]
 
     # 历史消息已持久化且 agy_conversation_id 已保存
     hist = client.get(f"/api/projects/新书/conversations/{conv_id}", headers=headers).json()["conversation"]

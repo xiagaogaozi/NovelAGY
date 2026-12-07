@@ -31,6 +31,7 @@ struct MessageListView: View {
                 }
             }
             .background(p.bgCanvas)
+            .scrollDismissesKeyboard(.interactively)
             .onChange(of: connection.messages.count) { _ in
                 if let lastId = connection.messages.last?.id {
                     withAnimation(.easeOut(duration: 0.2)) {
@@ -185,6 +186,10 @@ private struct MessageBubbleView: View {
                         .foregroundColor(p.textPrimary)
                         .lineSpacing(5)
                         .textSelection(.enabled)
+                } else if message.isStreaming && message.thought.isEmpty && message.toolCalls.isEmpty {
+                    Text("正在唤醒本机 Antigravity 思考中...")
+                        .font(.subheadline)
+                        .foregroundColor(p.textSecondary)
                 }
 
                 if !message.isStreaming, let modifiedChapter = detectModifiedChapter(from: message.toolCalls) {
