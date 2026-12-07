@@ -1,0 +1,507 @@
+"""NovelAGY 电脑端 Bridge 主服务：REST API + WebSocket 流式对话 + 局域网扫码启动。"""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import json
+import shutil
+import socket
+import time
+import uuid
+from contextlib import asynccontextmanager
+from pathlib import Path
+from typing import Any
+
+import qrcode
+import uvicorn
+from fastapi import Depends, FastAPI, File, Header, HTTPException, Query, UploadFile, WebSocket, WebSocketDisconnect
+from pydantic import BaseModel
+
+from agent_backend import AgyCliBackend, build_novel_prompt
+from config import ServerConfig, load_or_create_token
+from conversation_store import ConversationStore
+from novel_store import NovelStore, NovelStoreError
+from watcher import NovelFileWatcher
+
+
+class CreateProjectReq(BaseModel):
+    name: str
+
+
+class CreateConversationReq(BaseModel):
+    title: str = "新对话"
+
+
+class ReplaceExcerptReq(BaseModel):
+    chapter_id: str
+    original_text: str
+    new_text: str
+    offset_hint: int | None = None
+
+
+class SaveChapterReq(BaseModel):
+    chapter_id: str
+    content: str
+
+
+class ConnectionHub:
+    """管理所有在线 iOS 客户端 WebSocket 连接并支持广播。"""
+
+    def __init__(self) -> None:
+        self._clients: set[WebSocket] = set()
+        self._lock = asyncio.Lock()
+
+    async def add(self, ws: WebSocket) -> None:
+        async with self._lock:
+            self._clients.add(ws)
+
+    async def remove(self, ws: WebSocket) -> None:
+        async with self._lock:
+            self._clients.discard(ws)
+
+    async def send_json(self, ws: WebSocket, payload: dict[str, Any]) -> None:
+        try:
+            await ws.send_text(json.dumps(payload, ensure_ascii=False))
+        except Exception:
+            await self.remove(ws)
+
+    async def broadcast(self, payload: dict[str, Any]) -> None:
+        text = json.dumps(payload, ensure_ascii=False)
+        async with self._lock:
+            targets = list(self._clients)
+        for ws in targets:
+            try:
+                await ws.send_text(text)
+            except Exception:
+                await self.remove(ws)
+
+
+def get_lan_ip() -> str:
+    """探测本机局域网 IPv4 地址。"""
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+            s.connect(("8.8.8.8", 80))
+            ip = s.getsockname()[0]
+            if ip and not ip.startswith("127."):
+                return ip
+    except OSError:
+        pass
+    try:
+        ip = socket.gethostbyname(socket.gethostname())
+        if ip:
+            return ip
+    except OSError:
+        pass
+    return "127.0.0.1"
+
+
+def print_pairing_qr(config: ServerConfig) -> None:
+    """在终端打印扫码配对二维码。"""
+    ip = get_lan_ip()
+    payload = json.dumps(
+        {
+            "host": ip,
+            "port": config.port,
+            "token": config.pairing_token,
+            "name": socket.gethostname(),
+        },
+        ensure_ascii=False,
+    )
+    qr = qrcode.QRCode(border=1)
+    qr.add_data(payload)
+    qr.make(fit=True)
+    print("\n" + "=" * 54)
+    print("  NovelAGY 电脑端 Bridge 已就绪 — 请用 iPhone App 扫码连接")
+    print("=" * 54)
+    qr.print_ascii(invert=True)
+    print(f"局域网地址 : http://{ip}:{config.port}")
+    print(f"配对 Token : {config.pairing_token}")
+    print(f"小说根目录 : {config.novels_root}")
+    print("=" * 54 + "\n")
+
+
+def create_app(config: ServerConfig | None = None, backend: Any | None = None) -> FastAPI:
+    cfg = config or ServerConfig()
+    store = NovelStore(cfg.novels_root, cfg.ignored_dirs)
+    agent = backend or AgyCliBackend(cfg.agy_bin)
+    hub = ConnectionHub()
+    active_tasks: dict[str, asyncio.Task[Any]] = {}
+
+    def verify_token(
+        authorization: str | None = Header(default=None),
+        token: str | None = Query(default=None),
+    ) -> None:
+        supplied = token or ""
+        if authorization and authorization.lower().startswith("bearer "):
+            supplied = authorization[7:].strip()
+        if supplied != cfg.pairing_token:
+            raise HTTPException(status_code=401, detail="无效的配对 Token")
+
+    @asynccontextmanager
+    async def lifespan(_app: FastAPI):
+        loop = asyncio.get_running_loop()
+
+        async def on_chapter_changed(project_id: str, chapter_id: str) -> None:
+            await hub.broadcast(
+                {
+                    "type": "chapter.updated",
+                    "project_id": project_id,
+                    "chapter_id": chapter_id,
+                    "timestamp": time.time(),
+                }
+            )
+
+        watcher = NovelFileWatcher(cfg.novels_root, cfg.ignored_dirs, loop, on_chapter_changed)
+        watcher.start()
+        try:
+            yield
+        finally:
+            watcher.stop()
+            for t in list(active_tasks.values()):
+                t.cancel()
+
+    app = FastAPI(title="NovelAGY Bridge", version="0.1.0", lifespan=lifespan)
+
+    @app.get("/api/health", dependencies=[Depends(verify_token)])
+    async def health() -> dict[str, Any]:
+        return {
+            "status": "ok",
+            "host_name": socket.gethostname(),
+            "novels_root": str(cfg.novels_root),
+            "agy_available": bool(shutil.which(cfg.agy_bin)),
+        }
+
+    @app.get("/api/projects", dependencies=[Depends(verify_token)])
+    async def list_projects() -> dict[str, Any]:
+        projects = store.list_projects()
+        return {
+            "projects": [
+                {
+                    "id": p.id,
+                    "name": p.name,
+                    "chapter_count": p.chapter_count,
+                    "has_lore_dir": p.has_lore_dir,
+                    "has_style_dir": p.has_style_dir,
+                    "updated_at": p.updated_at,
+                }
+                for p in projects
+            ]
+        }
+
+    @app.post("/api/projects", dependencies=[Depends(verify_token)])
+    async def create_project(req: CreateProjectReq) -> dict[str, Any]:
+        try:
+            p = store.create_project(req.name)
+        except NovelStoreError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return {
+            "project": {
+                "id": p.id,
+                "name": p.name,
+                "chapter_count": p.chapter_count,
+                "has_lore_dir": p.has_lore_dir,
+                "has_style_dir": p.has_style_dir,
+                "updated_at": p.updated_at,
+            }
+        }
+
+    @app.get("/api/projects/{project_id}/chapters", dependencies=[Depends(verify_token)])
+    async def list_chapters(project_id: str) -> dict[str, Any]:
+        try:
+            chapters = store.list_chapters(project_id)
+        except NovelStoreError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        return {
+            "chapters": [
+                {
+                    "id": c.id,
+                    "title": c.title,
+                    "rel_path": c.rel_path,
+                    "char_count": c.char_count,
+                    "updated_at": c.updated_at,
+                }
+                for c in chapters
+            ]
+        }
+
+    @app.get("/api/projects/{project_id}/chapters/content", dependencies=[Depends(verify_token)])
+    async def read_chapter(project_id: str, chapter_id: str = Query(...)) -> dict[str, Any]:
+        try:
+            info, content = store.read_chapter(project_id, chapter_id)
+        except NovelStoreError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        return {
+            "chapter": {
+                "id": info.id,
+                "title": info.title,
+                "rel_path": info.rel_path,
+                "char_count": info.char_count,
+                "updated_at": info.updated_at,
+                "content": content,
+            }
+        }
+
+    @app.put("/api/projects/{project_id}/chapters/content", dependencies=[Depends(verify_token)])
+    async def save_chapter(project_id: str, req: SaveChapterReq) -> dict[str, Any]:
+        try:
+            info = store.write_chapter(project_id, req.chapter_id, req.content)
+        except NovelStoreError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return {
+            "chapter": {
+                "id": info.id,
+                "title": info.title,
+                "rel_path": info.rel_path,
+                "char_count": info.char_count,
+                "updated_at": info.updated_at,
+            }
+        }
+
+    @app.patch("/api/projects/{project_id}/chapters/replace", dependencies=[Depends(verify_token)])
+    async def replace_chapter_excerpt(project_id: str, req: ReplaceExcerptReq) -> dict[str, Any]:
+        try:
+            info, updated = store.replace_excerpt(
+                project_id=project_id,
+                chapter_id=req.chapter_id,
+                original_text=req.original_text,
+                new_text=req.new_text,
+                offset_hint=req.offset_hint,
+            )
+        except NovelStoreError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        return {
+            "chapter": {
+                "id": info.id,
+                "title": info.title,
+                "rel_path": info.rel_path,
+                "char_count": info.char_count,
+                "updated_at": info.updated_at,
+                "content": updated,
+            }
+        }
+
+    def _conv_store(project_id: str) -> ConversationStore:
+        try:
+            meta_dir = store.ensure_meta_dir(project_id)
+        except NovelStoreError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        return ConversationStore(meta_dir)
+
+    @app.get("/api/projects/{project_id}/conversations", dependencies=[Depends(verify_token)])
+    async def list_conversations(project_id: str) -> dict[str, Any]:
+        cs = _conv_store(project_id)
+        return {"conversations": cs.list_conversations()}
+
+    @app.post("/api/projects/{project_id}/conversations", dependencies=[Depends(verify_token)])
+    async def create_conversation(project_id: str, req: CreateConversationReq) -> dict[str, Any]:
+        cs = _conv_store(project_id)
+        conv = cs.create_conversation(req.title)
+        return {"conversation": conv}
+
+    @app.get("/api/projects/{project_id}/conversations/{conv_id}", dependencies=[Depends(verify_token)])
+    async def get_conversation(project_id: str, conv_id: str) -> dict[str, Any]:
+        cs = _conv_store(project_id)
+        conv = cs.get_conversation(conv_id)
+        if not conv:
+            raise HTTPException(status_code=404, detail="对话不存在")
+        return {"conversation": conv}
+
+    @app.delete("/api/projects/{project_id}/conversations/{conv_id}", dependencies=[Depends(verify_token)])
+    async def delete_conversation(project_id: str, conv_id: str) -> dict[str, Any]:
+        cs = _conv_store(project_id)
+        if not cs.delete_conversation(conv_id):
+            raise HTTPException(status_code=404, detail="对话不存在")
+        return {"deleted": True}
+
+    @app.post("/api/projects/{project_id}/attachments", dependencies=[Depends(verify_token)])
+    async def upload_attachment(project_id: str, file: UploadFile = File(...)) -> dict[str, Any]:
+        filename = file.filename or "attachment.bin"
+        ext = Path(filename).suffix.lower()
+        if ext not in cfg.allowed_upload_exts:
+            raise HTTPException(status_code=400, detail=f"不支持的附件格式: {ext}")
+        data = await file.read()
+        if len(data) > 25 * 1024 * 1024:
+            raise HTTPException(status_code=413, detail="单个附件不能超过 25MB")
+        try:
+            saved_path = store.save_attachment(project_id, filename, data)
+        except NovelStoreError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        return {
+            "attachment": {
+                "filename": saved_path.name,
+                "original_name": filename,
+                "path": str(saved_path),
+                "size": len(data),
+            }
+        }
+
+    async def _run_chat_turn(ws: WebSocket, msg: dict[str, Any]) -> None:
+        project_id = str(msg.get("project_id", ""))
+        conv_id = str(msg.get("conversation_id", ""))
+        user_text = str(msg.get("text", ""))
+        model = str(msg.get("model") or cfg.default_model)
+        effort = str(msg.get("effort") or cfg.default_effort)
+        excerpt_context = msg.get("excerpt_context")
+        attachment_paths = msg.get("attachment_paths") or []
+
+        try:
+            project_dir = store.get_project_dir(project_id)
+            cs = ConversationStore(store.ensure_meta_dir(project_id))
+        except NovelStoreError as exc:
+            await hub.send_json(
+                ws,
+                {
+                    "type": "chat.event",
+                    "project_id": project_id,
+                    "conversation_id": conv_id,
+                    "event": "error",
+                    "data": {"message": str(exc)},
+                },
+            )
+            return
+
+        conv = cs.get_conversation(conv_id)
+        if not conv:
+            conv = cs.create_conversation(user_text[:20] or "新对话")
+            conv_id = conv["id"]
+
+        user_msg_record = {
+            "id": uuid.uuid4().hex[:10],
+            "role": "user",
+            "text": user_text,
+            "excerpt_context": excerpt_context,
+            "attachment_paths": attachment_paths,
+            "timestamp": time.time(),
+        }
+        cs.append_message(conv_id, user_msg_record)
+
+        is_first_turn = len(conv.get("messages", [])) == 0
+        prompt = build_novel_prompt(
+            user_text=user_text,
+            project_name=project_id,
+            project_dir=project_dir,
+            is_first_turn=is_first_turn,
+            excerpt_context=excerpt_context,
+            attachment_paths=attachment_paths,
+        )
+
+        thought_buf: list[str] = []
+        text_buf: list[str] = []
+        tool_calls: list[dict[str, Any]] = []
+
+        try:
+            async for ev in agent.stream_chat(
+                local_conv_id=conv_id,
+                prompt=prompt,
+                cwd=project_dir,
+                agy_conversation_id=conv.get("agy_conversation_id"),
+                model=model,
+                effort=effort,
+            ):
+                if ev.type == "thought_delta":
+                    thought_buf.append(str(ev.data.get("text", "")))
+                elif ev.type == "text_delta":
+                    text_buf.append(str(ev.data.get("text", "")))
+                elif ev.type == "tool_call":
+                    tool_calls.append(ev.data)
+                elif ev.type == "done":
+                    new_agy_id = str(ev.data.get("agy_conversation_id") or "")
+                    if new_agy_id:
+                        cs.update_agy_id(conv_id, new_agy_id)
+                elif ev.type == "error":
+                    new_agy_id = str(ev.data.get("agy_conversation_id") or "")
+                    if new_agy_id:
+                        cs.update_agy_id(conv_id, new_agy_id)
+
+                await hub.send_json(
+                    ws,
+                    {
+                        "type": "chat.event",
+                        "project_id": project_id,
+                        "conversation_id": conv_id,
+                        "event": ev.type,
+                        "data": ev.data,
+                    },
+                )
+        finally:
+            if text_buf or thought_buf or tool_calls:
+                cs.append_message(
+                    conv_id,
+                    {
+                        "id": uuid.uuid4().hex[:10],
+                        "role": "assistant",
+                        "text": "".join(text_buf),
+                        "thought": "".join(thought_buf),
+                        "tool_calls": tool_calls,
+                        "timestamp": time.time(),
+                    },
+                )
+            active_tasks.pop(conv_id, None)
+
+    @app.websocket("/ws")
+    async def websocket_endpoint(ws: WebSocket, token: str = Query(default="")) -> None:
+        if token != cfg.pairing_token:
+            await ws.close(code=4401)
+            return
+        await ws.accept()
+        await hub.add(ws)
+        try:
+            while True:
+                raw = await ws.receive_text()
+                try:
+                    msg = json.loads(raw)
+                except json.JSONDecodeError:
+                    continue
+                mtype = msg.get("type")
+                if mtype == "ping":
+                    await hub.send_json(ws, {"type": "pong", "timestamp": time.time()})
+                elif mtype == "chat.send":
+                    conv_id = str(msg.get("conversation_id", ""))
+                    if conv_id and conv_id in active_tasks:
+                        await hub.send_json(
+                            ws,
+                            {
+                                "type": "chat.event",
+                                "project_id": msg.get("project_id", ""),
+                                "conversation_id": conv_id,
+                                "event": "error",
+                                "data": {"message": "当前对话正在生成中，请先等待或停止生成"},
+                            },
+                        )
+                        continue
+                    task = asyncio.create_task(_run_chat_turn(ws, msg))
+                    if conv_id:
+                        active_tasks[conv_id] = task
+                elif mtype == "chat.cancel":
+                    conv_id = str(msg.get("conversation_id", ""))
+                    if conv_id:
+                        await agent.cancel(conv_id)
+        except WebSocketDisconnect:
+            pass
+        finally:
+            await hub.remove(ws)
+
+    return app
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="NovelAGY 电脑端 Bridge 服务")
+    parser.add_argument("--root", type=Path, default=None, help="小说根目录")
+    parser.add_argument("--port", type=int, default=8765, help="监听端口")
+    parser.add_argument("--reset-token", action="store_true", help="重置配对 Token")
+    args = parser.parse_args()
+
+    token = load_or_create_token(reset=args.reset_token)
+    cfg = ServerConfig(
+        novels_root=args.root or ServerConfig().novels_root,
+        port=args.port,
+        pairing_token=token,
+    )
+    print_pairing_qr(cfg)
+    app = create_app(cfg)
+    uvicorn.run(app, host=cfg.host, port=cfg.port, log_level="info")
+
+
+if __name__ == "__main__":
+    main()

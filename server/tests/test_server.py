@@ -1,0 +1,174 @@
+"""NovelAGY 电脑端 Bridge 自动化测试。"""
+
+from __future__ import annotations
+
+import json
+import sys
+from pathlib import Path
+from typing import AsyncIterator
+
+from fastapi.testclient import TestClient
+
+SERVER_DIR = Path(__file__).resolve().parent.parent
+if str(SERVER_DIR) not in sys.path:
+    sys.path.insert(0, str(SERVER_DIR))
+
+from agent_backend import AgentEvent, parse_agy_stream_line  # noqa: E402
+from config import ServerConfig  # noqa: E402
+from main import create_app  # noqa: E402
+from novel_store import NovelStore  # noqa: E402
+
+
+class _MockAgentBackend:
+    """模拟 AGY 流式输出，用于端到端 WebSocket 测试。"""
+
+    def __init__(self) -> None:
+        self.cancelled: list[str] = []
+
+    async def cancel(self, local_conv_id: str) -> bool:
+        self.cancelled.append(local_conv_id)
+        return True
+
+    async def stream_chat(
+        self,
+        local_conv_id: str,
+        prompt: str,
+        cwd: Path,
+        agy_conversation_id: str | None = None,
+        model: str = "flash",
+        effort: str = "medium",
+    ) -> AsyncIterator[AgentEvent]:
+        yield AgentEvent("thought_delta", {"text": "分析文风中..."})
+        yield AgentEvent("tool_call", {"id": "tc_1", "name": "read_file", "args": {"path": "参考文风/样本.txt"}})
+        yield AgentEvent("tool_result", {"id": "tc_1", "name": "read_file", "ok": True})
+        yield AgentEvent("text_delta", {"text": "已为你重写该段落。"})
+        yield AgentEvent(
+            "done",
+            {
+                "agy_conversation_id": agy_conversation_id or "agy-conv-999",
+                "response": "已为你重写该段落。",
+                "usage": {"total_tokens": 42},
+            },
+        )
+
+
+def test_novel_store_sort_encoding_and_replace(tmp_path: Path) -> None:
+    (tmp_path / "NovelAGY").mkdir()
+    (tmp_path / ".hidden").mkdir()
+
+    store = NovelStore(tmp_path, ignored_dirs={"NovelAGY"})
+    p = store.create_project("测试小说")
+    assert (p.path / "正文").is_dir()
+    assert (p.path / "参考书籍与设定").is_dir()
+    assert (p.path / "参考文风").is_dir()
+
+    # 写入不同编码与中文序号章节
+    (p.path / "正文" / "第10章 终局.txt").write_text("第十章内容", encoding="utf-8")
+    (p.path / "正文" / "第2章 起风.txt").write_bytes("夜色降临。\n夜色降临。\n主角推开门。".encode("gb18030"))
+    (p.path / "正文" / "第1章 序幕.txt").write_text("第一章内容", encoding="utf-8-sig")
+
+    projects = store.list_projects()
+    assert [x.name for x in projects] == ["测试小说"]
+    assert projects[0].chapter_count == 3
+
+    chapters = store.list_chapters("测试小说")
+    assert [c.title for c in chapters] == ["第1章 序幕", "第2章 起风", "第10章 终局"]
+
+    # 测试带 offset_hint 的重复文本局部安全替换
+    ch2_id = chapters[1].id
+    _, text = store.read_chapter("测试小说", ch2_id)
+    assert "主角推开门。" in text
+    second_offset = text.index("夜色降临。", 1)
+    _, updated = store.replace_excerpt(
+        "测试小说",
+        ch2_id,
+        original_text="夜色降临。",
+        new_text="暴雨倾盆。",
+        offset_hint=second_offset,
+    )
+    assert updated == "夜色降临。\n暴雨倾盆。\n主角推开门。"
+
+
+def test_parse_agy_stream_line() -> None:
+    evs1 = parse_agy_stream_line('{"event":"thought","delta":"思考中"}')
+    assert len(evs1) == 1 and evs1[0].type == "thought_delta" and evs1[0].data["text"] == "思考中"
+
+    evs2 = parse_agy_stream_line(
+        '{"event":"result","result":{"conversation_id":"c1","status":"SUCCESS","response":"完成"}}'
+    )
+    assert len(evs2) == 1 and evs2[0].type == "done" and evs2[0].data["agy_conversation_id"] == "c1"
+
+    evs3 = parse_agy_stream_line(
+        '{"event":"result","result":{"conversation_id":"","status":"ERROR","error":"EOF"}}'
+    )
+    assert len(evs3) == 1 and evs3[0].type == "error" and evs3[0].data["message"] == "EOF"
+
+
+def test_api_auth_crud_and_ws_chat(tmp_path: Path) -> None:
+    cfg = ServerConfig(novels_root=tmp_path, pairing_token="secret-token-123")
+    app = create_app(cfg, backend=_MockAgentBackend())
+    client = TestClient(app)
+
+    # 未鉴权拦截
+    assert client.get("/api/health").status_code == 401
+
+    headers = {"Authorization": "Bearer secret-token-123"}
+    assert client.get("/api/health", headers=headers).status_code == 200
+
+    # 创建项目、写入章节、局部替换
+    resp = client.post("/api/projects", json={"name": "新书"}, headers=headers)
+    assert resp.status_code == 200
+    (tmp_path / "新书" / "正文" / "001_开篇.txt").write_text("风吹过窗棂。", encoding="utf-8")
+
+    ch_list = client.get("/api/projects/新书/chapters", headers=headers).json()["chapters"]
+    assert len(ch_list) == 1
+    ch_id = ch_list[0]["id"]
+
+    patch_resp = client.patch(
+        "/api/projects/新书/chapters/replace",
+        json={"chapter_id": ch_id, "original_text": "窗棂", "new_text": "古树", "offset_hint": 3},
+        headers=headers,
+    )
+    assert patch_resp.status_code == 200
+    assert patch_resp.json()["chapter"]["content"] == "风吹过古树。"
+
+    # 上传附件
+    up_resp = client.post(
+        "/api/projects/新书/attachments",
+        files={"file": ("card.txt", b"character lore", "text/plain")},
+        headers=headers,
+    )
+    assert up_resp.status_code == 200
+    attach_path = up_resp.json()["attachment"]["path"]
+    assert Path(attach_path).exists()
+
+    # 新建对话并走 WebSocket 流式对话
+    conv_resp = client.post("/api/projects/新书/conversations", json={"title": "第一卷讨论"}, headers=headers)
+    assert conv_resp.status_code == 200
+    conv_id = conv_resp.json()["conversation"]["id"]
+
+    with client.websocket_connect("/ws?token=secret-token-123") as ws:
+        ws.send_text(
+            json.dumps(
+                {
+                    "type": "chat.send",
+                    "project_id": "新书",
+                    "conversation_id": conv_id,
+                    "text": "帮我润色",
+                    "attachment_paths": [attach_path],
+                }
+            )
+        )
+        received_events = []
+        while True:
+            msg = json.loads(ws.receive_text())
+            if msg.get("type") == "chat.event":
+                received_events.append(msg["event"])
+                if msg["event"] in ("done", "error"):
+                    break
+        assert received_events == ["thought_delta", "tool_call", "tool_result", "text_delta", "done"]
+
+    # 历史消息已持久化且 agy_conversation_id 已保存
+    hist = client.get(f"/api/projects/新书/conversations/{conv_id}", headers=headers).json()["conversation"]
+    assert hist["agy_conversation_id"] == "agy-conv-999"
+    assert len(hist["messages"]) == 2

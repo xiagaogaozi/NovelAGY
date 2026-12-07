@@ -1,0 +1,142 @@
+import Foundation
+
+struct ServerPairing: Codable, Equatable {
+    let host: String
+    let port: Int
+    let token: String
+    let name: String
+
+    var baseURLString: String {
+        "http://\(host):\(port)"
+    }
+}
+
+struct NovelProject: Codable, Identifiable, Hashable {
+    let id: String
+    let name: String
+    let chapterCount: Int
+    let hasLoreDir: Bool
+    let hasStyleDir: Bool
+    let updatedAt: Double
+
+    enum CodingKeys: String, CodingKey {
+        case id, name
+        case chapterCount = "chapter_count"
+        case hasLoreDir = "has_lore_dir"
+        case hasStyleDir = "has_style_dir"
+        case updatedAt = "updated_at"
+    }
+}
+
+struct ChapterSummary: Codable, Identifiable, Hashable {
+    let id: String
+    let title: String
+    let relPath: String
+    let charCount: Int
+    let updatedAt: Double
+
+    enum CodingKeys: String, CodingKey {
+        case id, title
+        case relPath = "rel_path"
+        case charCount = "char_count"
+        case updatedAt = "updated_at"
+    }
+}
+
+struct ChapterDetail: Codable, Identifiable, Hashable {
+    let id: String
+    let title: String
+    let relPath: String
+    let charCount: Int
+    let updatedAt: Double
+    let content: String
+
+    enum CodingKeys: String, CodingKey {
+        case id, title, content
+        case relPath = "rel_path"
+        case charCount = "char_count"
+        case updatedAt = "updated_at"
+    }
+}
+
+struct ConversationSummary: Codable, Identifiable, Hashable {
+    let id: String
+    var title: String
+    let agyConversationId: String?
+    let createdAt: Double
+    let updatedAt: Double
+    let messageCount: Int
+
+    enum CodingKeys: String, CodingKey {
+        case id, title
+        case agyConversationId = "agy_conversation_id"
+        case createdAt = "created_at"
+        case updatedAt = "updated_at"
+        case messageCount = "message_count"
+    }
+}
+
+struct ExcerptContext: Codable, Hashable {
+    let chapterId: String
+    let chapterTitle: String
+    let selectedText: String
+    let contextBefore: String
+    let contextAfter: String
+    let instruction: String
+
+    enum CodingKeys: String, CodingKey {
+        case chapterId = "chapter_id"
+        case chapterTitle = "chapter_title"
+        case selectedText = "selected_text"
+        case contextBefore = "context_before"
+        case contextAfter = "context_after"
+        case instruction
+    }
+}
+
+struct ToolCallItem: Codable, Identifiable, Hashable {
+    let id: String
+    let name: String
+    var argsSummary: String
+    var isCompleted: Bool
+    var isSuccess: Bool
+
+    init(id: String, name: String, argsSummary: String = "", isCompleted: Bool = false, isSuccess: Bool = true) {
+        self.id = id.isEmpty ? UUID().uuidString : id
+        self.name = name
+        self.argsSummary = argsSummary
+        self.isCompleted = isCompleted
+        self.isSuccess = isSuccess
+    }
+}
+
+struct ChatMessageItem: Identifiable, Hashable {
+    let id: String
+    let role: String // "user" | "assistant"
+    var text: String
+    var thought: String
+    var toolCalls: [ToolCallItem]
+    var excerptContext: ExcerptContext?
+    var attachmentNames: [String]
+    var isStreaming: Bool
+    let timestamp: Double
+}
+
+struct UploadedAttachment: Codable, Identifiable, Hashable {
+    var id: String { path }
+    let filename: String
+    let originalName: String
+    let path: String
+    let size: Int
+
+    enum CodingKeys: String, CodingKey {
+        case filename, path, size
+        case originalName = "original_name"
+    }
+}
+
+struct RewriteDraft: Identifiable, Equatable {
+    let id = UUID()
+    let projectId: String
+    let excerpt: ExcerptContext
+}

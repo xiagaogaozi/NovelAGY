@@ -1,0 +1,43 @@
+name: NovelAGY
+options:
+  bundleIdPrefix: com.novelagy
+  deploymentTarget:
+    iOS: "16.0"
+  xcodeVersion: "16.0"
+  defaultConfig: Release
+settings:
+  base:
+    SWIFT_VERSION: "5.9"
+    PRODUCT_NAME: NovelAGY
+    MARKETING_VERSION: "0.1.0"
+    CURRENT_PROJECT_VERSION: "1"
+    GENERATE_INFOPLIST_FILE: YES
+    DEVELOPMENT_TEAM: ""
+    CODE_SIGN_IDENTITY: ""
+    CODE_SIGNING_REQUIRED: NO
+    CODE_SIGNING_ALLOWED: NO
+targets:
+  NovelAGY:
+    type: application
+    platform: iOS
+    sources:
+      - path: NovelAGY
+    info:
+      path: NovelAGY/Info.plist
+      properties:
+        CFBundleDisplayName: NovelAGY
+        UILaunchScreen: {}
+        NSCameraUsageDescription: "用于扫描电脑端 NovelAGY 二维码以建立局域网连接"
+        NSLocalNetworkUsageDescription: "用于在家庭局域网内连接电脑端的 NovelAGY 与 Antigravity 服务"
+        NSPhotoLibraryUsageDescription: "用于向 Antigravity 对话发送参考图片或角色卡"
+        NSAppTransportSecurity:
+          NSAllowsArbitraryLoads: true
+          NSAllowsLocalNetworking: true
+    settings:
+      base:
+        INFOPLIST_FILE: NovelAGY/Info.plist
+schemes:
+  NovelAGY:
+    build:
+      targets:
+        NovelAGY: all

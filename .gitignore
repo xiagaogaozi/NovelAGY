@@ -1,0 +1,10 @@
+__pycache__/
+*.pyc
+.pytest_cache/
+server/.pairing_token
+server/.venv/
+ios/NovelAGY.xcodeproj/
+ios/build/
+ios/ipa_stage/
+ios/*.ipa
+.DS_Store

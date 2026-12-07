@@ -1,0 +1,529 @@
+import Foundation
+import Combine
+
+@MainActor
+final class ConnectionManager: ObservableObject {
+    @Published var pairing: ServerPairing?
+    @Published var isConnected: Bool = false
+    @Published var serverHostName: String = ""
+    @Published var projects: [NovelProject] = []
+    @Published var selectedProjectId: String? {
+        didSet {
+            if let id = selectedProjectId {
+                UserDefaults.standard.set(id, forKey: "novelagy.selectedProjectId")
+            }
+        }
+    }
+    @Published var conversations: [ConversationSummary] = []
+    @Published var activeConversationId: String?
+    @Published var messages: [ChatMessageItem] = []
+    @Published var isStreaming: Bool = false
+    @Published var lastError: String?
+
+    /// 当电脑端正文文件更新时发布 `(projectId, chapterId)`
+    let chapterUpdatedSubject = PassthroughSubject<(String, String), Never>()
+
+    private var webSocketTask: URLSessionWebSocketTask?
+    private var receiveTask: Task<Void, Never>?
+    private var pingTask: Task<Void, Never>?
+    private let session: URLSession
+
+    init() {
+        let cfg = URLSessionConfiguration.default
+        cfg.timeoutIntervalForRequest = 15
+        self.session = URLSession(configuration: cfg)
+
+        if let data = UserDefaults.standard.data(forKey: "novelagy.pairing"),
+           let saved = try? JSONDecoder().decode(ServerPairing.self, from: data) {
+            self.pairing = saved
+            self.selectedProjectId = UserDefaults.standard.string(forKey: "novelagy.selectedProjectId")
+            Task { await connectAndBootstrap() }
+        }
+    }
+
+    func savePairing(_ newPairing: ServerPairing) async throws {
+        let ok = try await verifyHealth(pairing: newPairing)
+        guard ok else {
+            throw NSError(domain: "NovelAGY", code: -1, userInfo: [NSLocalizedDescriptionKey: "无法连接到电脑端服务"])
+        }
+        self.pairing = newPairing
+        if let encoded = try? JSONEncoder().encode(newPairing) {
+            UserDefaults.standard.set(encoded, forKey: "novelagy.pairing")
+        }
+        await connectAndBootstrap()
+    }
+
+    func disconnectAndClear() {
+        disconnectWebSocket()
+        pairing = nil
+        isConnected = false
+        projects = []
+        conversations = []
+        messages = []
+        UserDefaults.standard.removeObject(forKey: "novelagy.pairing")
+    }
+
+    func connectAndBootstrap() async {
+        guard let pairing else { return }
+        do {
+            let ok = try await verifyHealth(pairing: pairing)
+            if ok {
+                connectWebSocket(pairing: pairing)
+                await refreshProjects()
+            }
+        } catch {
+            lastError = error.localizedDescription
+            isConnected = false
+        }
+    }
+
+    private func verifyHealth(pairing: ServerPairing) async throws -> Bool {
+        guard let url = URL(string: "\(pairing.baseURLString)/api/health") else { return false }
+        var req = URLRequest(url: url)
+        req.setValue("Bearer \(pairing.token)", forHTTPHeaderField: "Authorization")
+        let (data, resp) = try await session.data(for: req)
+        guard let http = resp as? HTTPURLResponse, http.statusCode == 200 else {
+            return false
+        }
+        if let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+           let hostName = json["host_name"] as? String {
+            self.serverHostName = hostName
+        }
+        return true
+    }
+
+    private func authorizedRequest(path: String, method: String = "GET", body: Data? = nil, contentType: String = "application/json") throws -> URLRequest {
+        guard let pairing else {
+            throw NSError(domain: "NovelAGY", code: 401, userInfo: [NSLocalizedDescriptionKey: "尚未连接电脑端"])
+        }
+        guard let url = URL(string: "\(pairing.baseURLString)\(path)") else {
+            throw NSError(domain: "NovelAGY", code: -1, userInfo: [NSLocalizedDescriptionKey: "无效请求地址"])
+        }
+        var req = URLRequest(url: url)
+        req.httpMethod = method
+        req.setValue("Bearer \(pairing.token)", forHTTPHeaderField: "Authorization")
+        if let body {
+            req.httpBody = body
+            req.setValue(contentType, forHTTPHeaderField: "Content-Type")
+        }
+        return req
+    }
+
+    // MARK: - Projects & Chapters API
+
+    func refreshProjects() async {
+        do {
+            let req = try authorizedRequest(path: "/api/projects")
+            let (data, _) = try await session.data(for: req)
+            struct Res: Codable { let projects: [NovelProject] }
+            let decoded = try JSONDecoder().decode(Res.self, from: data)
+            self.projects = decoded.projects
+            if selectedProjectId == nil || !decoded.projects.contains(where: { $0.id == selectedProjectId }) {
+                selectedProjectId = decoded.projects.first?.id
+            }
+            if let pid = selectedProjectId {
+                await refreshConversations(projectId: pid)
+            }
+        } catch {
+            lastError = error.localizedDescription
+        }
+    }
+
+    func createProject(name: String) async throws -> NovelProject {
+        let body = try JSONSerialization.data(withJSONObject: ["name": name])
+        let req = try authorizedRequest(path: "/api/projects", method: "POST", body: body)
+        let (data, resp) = try await session.data(for: req)
+        if let http = resp as? HTTPURLResponse, http.statusCode >= 400 {
+            throw NSError(domain: "NovelAGY", code: http.statusCode, userInfo: [NSLocalizedDescriptionKey: extractError(data)])
+        }
+        struct Res: Codable { let project: NovelProject }
+        let created = try JSONDecoder().decode(Res.self, from: data).project
+        await refreshProjects()
+        selectedProjectId = created.id
+        return created
+    }
+
+    func fetchChapters(projectId: String) async throws -> [ChapterSummary] {
+        let encodedPid = projectId.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? projectId
+        let req = try authorizedRequest(path: "/api/projects/\(encodedPid)/chapters")
+        let (data, _) = try await session.data(for: req)
+        struct Res: Codable { let chapters: [ChapterSummary] }
+        return try JSONDecoder().decode(Res.self, from: data).chapters
+    }
+
+    func fetchChapterDetail(projectId: String, chapterId: String) async throws -> ChapterDetail {
+        let encodedPid = projectId.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? projectId
+        let encodedCid = chapterId.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? chapterId
+        let req = try authorizedRequest(path: "/api/projects/\(encodedPid)/chapters/content?chapter_id=\(encodedCid)")
+        let (data, _) = try await session.data(for: req)
+        struct Res: Codable { let chapter: ChapterDetail }
+        return try JSONDecoder().decode(Res.self, from: data).chapter
+    }
+
+    func replaceExcerpt(projectId: String, chapterId: String, originalText: String, newText: String, offsetHint: Int?) async throws -> ChapterDetail {
+        let encodedPid = projectId.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? projectId
+        var payload: [String: Any] = [
+            "chapter_id": chapterId,
+            "original_text": originalText,
+            "new_text": newText,
+        ]
+        if let offsetHint {
+            payload["offset_hint"] = offsetHint
+        }
+        let body = try JSONSerialization.data(withJSONObject: payload)
+        let req = try authorizedRequest(path: "/api/projects/\(encodedPid)/chapters/replace", method: "PATCH", body: body)
+        let (data, resp) = try await session.data(for: req)
+        if let http = resp as? HTTPURLResponse, http.statusCode >= 400 {
+            throw NSError(domain: "NovelAGY", code: http.statusCode, userInfo: [NSLocalizedDescriptionKey: extractError(data)])
+        }
+        struct Res: Codable { let chapter: ChapterDetail }
+        return try JSONDecoder().decode(Res.self, from: data).chapter
+    }
+
+    // MARK: - Conversations & Attachments API
+
+    func refreshConversations(projectId: String) async {
+        do {
+            let encodedPid = projectId.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? projectId
+            let req = try authorizedRequest(path: "/api/projects/\(encodedPid)/conversations")
+            let (data, _) = try await session.data(for: req)
+            struct Res: Codable { let conversations: [ConversationSummary] }
+            let list = try JSONDecoder().decode(Res.self, from: data).conversations
+            self.conversations = list
+            if let current = activeConversationId, list.contains(where: { $0.id == current }) {
+                await loadConversationHistory(projectId: projectId, convId: current)
+            } else if let first = list.first {
+                activeConversationId = first.id
+                await loadConversationHistory(projectId: projectId, convId: first.id)
+            } else {
+                activeConversationId = nil
+                messages = []
+            }
+        } catch {
+            lastError = error.localizedDescription
+        }
+    }
+
+    func createConversation(projectId: String, title: String = "新对话") async -> ConversationSummary? {
+        do {
+            let encodedPid = projectId.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? projectId
+            let body = try JSONSerialization.data(withJSONObject: ["title": title])
+            let req = try authorizedRequest(path: "/api/projects/\(encodedPid)/conversations", method: "POST", body: body)
+            let (data, _) = try await session.data(for: req)
+            struct RawConv: Codable {
+                let id: String
+                let title: String
+                let agy_conversation_id: String?
+                let created_at: Double
+                let updated_at: Double
+            }
+            struct Res: Codable { let conversation: RawConv }
+            let raw = try JSONDecoder().decode(Res.self, from: data).conversation
+            let summary = ConversationSummary(
+                id: raw.id,
+                title: raw.title,
+                agyConversationId: raw.agy_conversation_id,
+                createdAt: raw.created_at,
+                updatedAt: raw.updated_at,
+                messageCount: 0
+            )
+            conversations.insert(summary, at: 0)
+            activeConversationId = summary.id
+            messages = []
+            return summary
+        } catch {
+            lastError = error.localizedDescription
+            return nil
+        }
+    }
+
+    func loadConversationHistory(projectId: String, convId: String) async {
+        do {
+            let encodedPid = projectId.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? projectId
+            let req = try authorizedRequest(path: "/api/projects/\(encodedPid)/conversations/\(convId)")
+            let (data, _) = try await session.data(for: req)
+            guard let root = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let conv = root["conversation"] as? [String: Any],
+                  let rawMsgs = conv["messages"] as? [[String: Any]] else {
+                messages = []
+                return
+            }
+            messages = rawMsgs.map { item in
+                let id = item["id"] as? String ?? UUID().uuidString
+                let role = item["role"] as? String ?? "assistant"
+                let text = item["text"] as? String ?? ""
+                let thought = item["thought"] as? String ?? ""
+                let ts = item["timestamp"] as? Double ?? Date().timeIntervalSince1970
+                let attachPaths = item["attachment_paths"] as? [String] ?? []
+                let attachNames = attachPaths.map { URL(fileURLWithPath: $0).lastPathComponent }
+
+                var excerpt: ExcerptContext?
+                if let exObj = item["excerpt_context"] as? [String: Any],
+                   let exData = try? JSONSerialization.data(withJSONObject: exObj) {
+                    excerpt = try? JSONDecoder().decode(ExcerptContext.self, from: exData)
+                }
+
+                let rawTools = item["tool_calls"] as? [[String: Any]] ?? []
+                let toolItems = rawTools.map { t in
+                    let tId = t["id"] as? String ?? UUID().uuidString
+                    let tName = t["name"] as? String ?? "tool"
+                    let argsObj = t["args"] as? [String: Any] ?? [:]
+                    let summary = argsObj.values.first.map { "\($0)" } ?? ""
+                    return ToolCallItem(id: tId, name: tName, argsSummary: summary, isCompleted: true, isSuccess: true)
+                }
+
+                return ChatMessageItem(
+                    id: id,
+                    role: role,
+                    text: text,
+                    thought: thought,
+                    toolCalls: toolItems,
+                    excerptContext: excerpt,
+                    attachmentNames: attachNames,
+                    isStreaming: false,
+                    timestamp: ts
+                )
+            }
+        } catch {
+            lastError = error.localizedDescription
+        }
+    }
+
+    func uploadAttachment(projectId: String, fileName: String, data: Data) async throws -> UploadedAttachment {
+        let encodedPid = projectId.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? projectId
+        let boundary = "Boundary-\(UUID().uuidString)"
+        var body = Data()
+        body.append("--\(boundary)\r\n".data(using: .utf8)!)
+        body.append("Content-Disposition: form-data; name=\"file\"; filename=\"\(fileName)\"\r\n".data(using: .utf8)!)
+        body.append("Content-Type: application/octet-stream\r\n\r\n".data(using: .utf8)!)
+        body.append(data)
+        body.append("\r\n--\(boundary)--\r\n".data(using: .utf8)!)
+
+        let req = try authorizedRequest(
+            path: "/api/projects/\(encodedPid)/attachments",
+            method: "POST",
+            body: body,
+            contentType: "multipart/form-data; boundary=\(boundary)"
+        )
+        let (respData, resp) = try await session.data(for: req)
+        if let http = resp as? HTTPURLResponse, http.statusCode >= 400 {
+            throw NSError(domain: "NovelAGY", code: http.statusCode, userInfo: [NSLocalizedDescriptionKey: extractError(respData)])
+        }
+        struct Res: Codable { let attachment: UploadedAttachment }
+        return try JSONDecoder().decode(Res.self, from: respData).attachment
+    }
+
+    // MARK: - WebSocket Streaming
+
+    private func connectWebSocket(pairing: ServerPairing) {
+        disconnectWebSocket()
+        let encodedToken = pairing.token.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? pairing.token
+        guard let url = URL(string: "ws://\(pairing.host):\(pairing.port)/ws?token=\(encodedToken)") else { return }
+
+        let task = session.webSocketTask(with: url)
+        self.webSocketTask = task
+        task.resume()
+        self.isConnected = true
+
+        receiveTask = Task { [weak self] in
+            await self?.listenLoop(task: task)
+        }
+        pingTask = Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 20_000_000_000)
+                guard let self, let ws = self.webSocketTask else { break }
+                try? await ws.send(.string("{\"type\":\"ping\"}"))
+            }
+        }
+    }
+
+    private func disconnectWebSocket() {
+        receiveTask?.cancel()
+        pingTask?.cancel()
+        webSocketTask?.cancel(with: .goingAway, reason: nil)
+        webSocketTask = nil
+    }
+
+    private func listenLoop(task: URLSessionWebSocketTask) async {
+        while !Task.isCancelled {
+            do {
+                let message = try await task.receive()
+                if case .string(let text) = message {
+                    handleWebSocketText(text)
+                }
+            } catch {
+                self.isConnected = false
+                self.isStreaming = false
+                break
+            }
+        }
+    }
+
+    private func handleWebSocketText(_ raw: String) {
+        guard let data = raw.data(using: .utf8),
+              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let mtype = json["type"] as? String else { return }
+
+        if mtype == "chapter.updated" {
+            if let pid = json["project_id"] as? String,
+               let cid = json["chapter_id"] as? String {
+                chapterUpdatedSubject.send((pid, cid))
+            }
+            return
+        }
+
+        if mtype == "chat.event" {
+            let convId = json["conversation_id"] as? String ?? ""
+            let event = json["event"] as? String ?? ""
+            let evData = json["data"] as? [String: Any] ?? [:]
+
+            if activeConversationId != nil && activeConversationId != convId {
+                return
+            }
+
+            switch event {
+            case "thought_delta":
+                ensureStreamingAssistantMessage()
+                let delta = evData["text"] as? String ?? ""
+                messages[messages.count - 1].thought += delta
+
+            case "text_delta":
+                ensureStreamingAssistantMessage()
+                let delta = evData["text"] as? String ?? ""
+                messages[messages.count - 1].text += delta
+
+            case "tool_call":
+                ensureStreamingAssistantMessage()
+                let tId = evData["id"] as? String ?? UUID().uuidString
+                let tName = evData["name"] as? String ?? "tool"
+                let argsObj = evData["args"] as? [String: Any] ?? [:]
+                let summary = argsObj.values.first.map { "\($0)" } ?? ""
+                messages[messages.count - 1].toolCalls.append(
+                    ToolCallItem(id: tId, name: tName, argsSummary: summary, isCompleted: false)
+                )
+
+            case "tool_result":
+                if let lastIdx = messages.indices.last, messages[lastIdx].role == "assistant" {
+                    let tId = evData["id"] as? String ?? ""
+                    let ok = evData["ok"] as? Bool ?? true
+                    if let idx = messages[lastIdx].toolCalls.firstIndex(where: { $0.id == tId || (!tId.isEmpty && $0.id == tId) }) {
+                        messages[lastIdx].toolCalls[idx].isCompleted = true
+                        messages[lastIdx].toolCalls[idx].isSuccess = ok
+                    } else if !messages[lastIdx].toolCalls.isEmpty {
+                        let lastTool = messages[lastIdx].toolCalls.count - 1
+                        messages[lastIdx].toolCalls[lastTool].isCompleted = true
+                        messages[lastIdx].toolCalls[lastTool].isSuccess = ok
+                    }
+                }
+
+            case "done":
+                if let lastIdx = messages.indices.last, messages[lastIdx].role == "assistant" {
+                    messages[lastIdx].isStreaming = false
+                }
+                isStreaming = false
+
+            case "error":
+                ensureStreamingAssistantMessage()
+                let msg = evData["message"] as? String ?? "发生未知错误"
+                if messages[messages.count - 1].text.isEmpty {
+                    messages[messages.count - 1].text = "⚠️ \(msg)"
+                } else {
+                    messages[messages.count - 1].text += "\n\n⚠️ \(msg)"
+                }
+                messages[messages.count - 1].isStreaming = false
+                isStreaming = false
+
+            default:
+                break
+            }
+        }
+    }
+
+    private func ensureStreamingAssistantMessage() {
+        if let last = messages.last, last.role == "assistant", last.isStreaming {
+            return
+        }
+        messages.append(
+            ChatMessageItem(
+                id: UUID().uuidString,
+                role: "assistant",
+                text: "",
+                thought: "",
+                toolCalls: [],
+                excerptContext: nil,
+                attachmentNames: [],
+                isStreaming: true,
+                timestamp: Date().timeIntervalSince1970
+            )
+        )
+    }
+
+    func sendChatMessage(
+        projectId: String,
+        text: String,
+        model: String = "flash",
+        effort: String = "medium",
+        excerptContext: ExcerptContext? = nil,
+        attachments: [UploadedAttachment] = []
+    ) async {
+        if activeConversationId == nil {
+            _ = await createConversation(projectId: projectId, title: String(text.prefix(18)))
+        }
+        guard let convId = activeConversationId else { return }
+
+        let userMsg = ChatMessageItem(
+            id: UUID().uuidString,
+            role: "user",
+            text: text,
+            thought: "",
+            toolCalls: [],
+            excerptContext: excerptContext,
+            attachmentNames: attachments.map(\.originalName),
+            isStreaming: false,
+            timestamp: Date().timeIntervalSince1970
+        )
+        messages.append(userMsg)
+        isStreaming = true
+
+        var payload: [String: Any] = [
+            "type": "chat.send",
+            "project_id": projectId,
+            "conversation_id": convId,
+            "text": text,
+            "model": model,
+            "effort": effort,
+            "attachment_paths": attachments.map(\.path),
+        ]
+        if let excerptContext,
+           let exData = try? JSONEncoder().encode(excerptContext),
+           let exObj = try? JSONSerialization.jsonObject(with: exData) {
+            payload["excerpt_context"] = exObj
+        }
+
+        if let data = try? JSONSerialization.data(withJSONObject: payload),
+           let str = String(data: data, encoding: .utf8) {
+            try? await webSocketTask?.send(.string(str))
+        }
+    }
+
+    func cancelStreaming() async {
+        guard let convId = activeConversationId else { return }
+        let payload: [String: Any] = ["type": "chat.cancel", "conversation_id": convId]
+        if let data = try? JSONSerialization.data(withJSONObject: payload),
+           let str = String(data: data, encoding: .utf8) {
+            try? await webSocketTask?.send(.string(str))
+        }
+        isStreaming = false
+        if let lastIdx = messages.indices.last, messages[lastIdx].role == "assistant" {
+            messages[lastIdx].isStreaming = false
+        }
+    }
+
+    private func extractError(_ data: Data) -> String {
+        if let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+           let detail = obj["detail"] as? String {
+            return detail
+        }
+        return "请求失败"
+    }
+}
