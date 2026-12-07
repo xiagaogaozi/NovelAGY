@@ -9,6 +9,8 @@ struct PageCurlContainerView: UIViewControllerRepresentable {
     let transitionMode: PageTransitionMode
     let horizontalPadding: CGFloat
     let palette: AntigravityPalette
+    let hasPreviousChapter: Bool
+    let hasNextChapter: Bool
 
     let onNeedPreviousChapter: () -> Void
     let onNeedNextChapter: () -> Void
@@ -81,13 +83,13 @@ struct PageCurlContainerView: UIViewControllerRepresentable {
                 case .left:
                     if vc.pageIndex > 0 {
                         self.parent.currentPage = vc.pageIndex - 1
-                    } else {
+                    } else if self.parent.hasPreviousChapter {
                         self.parent.onNeedPreviousChapter()
                     }
                 case .right:
                     if vc.pageIndex + 1 < self.parent.slices.count {
                         self.parent.currentPage = vc.pageIndex + 1
-                    } else {
+                    } else if self.parent.hasNextChapter {
                         self.parent.onNeedNextChapter()
                     }
                 }
@@ -100,6 +102,9 @@ struct PageCurlContainerView: UIViewControllerRepresentable {
             if vc.pageIndex > 0 {
                 return makeVC(for: vc.pageIndex - 1)
             }
+            if parent.hasPreviousChapter {
+                return ChapterEdgeTransitionVC(direction: .previous, palette: parent.palette)
+            }
             return nil
         }
 
@@ -108,13 +113,59 @@ struct PageCurlContainerView: UIViewControllerRepresentable {
             if vc.pageIndex + 1 < parent.slices.count {
                 return makeVC(for: vc.pageIndex + 1)
             }
+            if parent.hasNextChapter {
+                return ChapterEdgeTransitionVC(direction: .next, palette: parent.palette)
+            }
             return nil
         }
 
         func pageViewController(_ pageViewController: UIPageViewController, didFinishAnimating finished: Bool, previousViewControllers: [UIViewController], transitionCompleted completed: Bool) {
-            if completed, let currentVC = pageViewController.viewControllers?.first as? NovelPageViewController {
+            guard completed else { return }
+            if let currentVC = pageViewController.viewControllers?.first as? NovelPageViewController {
                 parent.currentPage = currentVC.pageIndex
+            } else if let edgeVC = pageViewController.viewControllers?.first as? ChapterEdgeTransitionVC {
+                DispatchQueue.main.async {
+                    switch edgeVC.direction {
+                    case .previous:
+                        self.parent.onNeedPreviousChapter()
+                    case .next:
+                        self.parent.onNeedNextChapter()
+                    }
+                }
             }
         }
+    }
+}
+
+private final class ChapterEdgeTransitionVC: UIViewController {
+    enum Direction {
+        case previous
+        case next
+    }
+
+    let direction: Direction
+    private let palette: AntigravityPalette
+
+    init(direction: Direction, palette: AntigravityPalette) {
+        self.direction = direction
+        self.palette = palette
+        super.init(nibName: nil, bundle: nil)
+    }
+
+    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+    override func viewDidLoad() {
+        super.viewDidLoad()
+        view.backgroundColor = palette.uiBgCanvas
+        let label = UILabel()
+        label.text = direction == .previous ? "正在切换上一章..." : "正在切换下一章..."
+        label.textColor = palette.uiTextSecondary
+        label.font = .systemFont(ofSize: 15, weight: .medium)
+        label.translatesAutoresizingMaskIntoConstraints = false
+        view.addSubview(label)
+        NSLayoutConstraint.activate([
+            label.centerXAnchor.constraint(equalTo: view.centerXAnchor),
+            label.centerYAnchor.constraint(equalTo: view.centerYAnchor),
+        ])
     }
 }

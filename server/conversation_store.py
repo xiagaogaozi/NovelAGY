@@ -97,6 +97,22 @@ class ConversationStore:
                 break
         self._save(items)
 
+    def delete_message(self, conv_id: str, msg_id: str) -> bool:
+        items = self._load()
+        changed = False
+        for item in items:
+            if item.get("id") == conv_id:
+                msgs = item.get("messages", [])
+                new_msgs = [m for m in msgs if m.get("id") != msg_id]
+                if len(new_msgs) != len(msgs):
+                    item["messages"] = new_msgs
+                    item["updated_at"] = time.time()
+                    changed = True
+                break
+        if changed:
+            self._save(items)
+        return changed
+
     def delete_conversation(self, conv_id: str) -> bool:
         items = self._load()
         new_items = [x for x in items if x.get("id") != conv_id]

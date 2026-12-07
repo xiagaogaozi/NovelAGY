@@ -199,21 +199,23 @@ def parse_agy_models_output(raw: str) -> list[dict[str, str]]:
             continue
         if lower.startswith("model") and ("id" in lower or "name" in lower or "alias" in lower):
             continue
-        # 去掉列表前缀 "- " / "* "
         s = re.sub(r"^[-*•]\s+", "", s)
-        # 兼容 "id  Display Name" / "id | Display Name" / "id - Display Name"
         parts = re.split(r"\s{2,}|\s*\|\s*|\s+-\s+", s, maxsplit=1)
         model_id = parts[0].strip().strip("`")
-        if not model_id or " " in model_id and len(parts) == 1:
+        if not model_id or (" " in model_id and len(parts) == 1):
             tokens = s.split()
             if not tokens:
                 continue
             model_id = tokens[0].strip("`")
-            label = s
+            label = s[len(tokens[0]) :].strip(" -|") or model_id
         else:
             label = parts[1].strip() if len(parts) > 1 and parts[1].strip() else model_id
-            if label != model_id and model_id not in label:
-                label = f"{label} ({model_id})"
+
+        # 去掉 label 中多余重复的 model_id 前缀
+        if label.lower().startswith(model_id.lower()) and len(label) > len(model_id):
+            rest = label[len(model_id) :].strip(" -|()")
+            if rest:
+                label = rest
 
         if model_id and model_id not in seen:
             seen.add(model_id)
@@ -252,9 +254,12 @@ def _read_windows_system_proxy() -> str | None:
 
 
 def build_agy_subprocess_env() -> dict[str, str]:
-    """构造 agy.exe 运行环境变量，确保 UTF-8 编码并继承本机系统代理。"""
+    """构造 agy.exe 运行环境变量，确保 UTF-8 编码、继承系统代理并绕过本地回环代理。"""
     env = os.environ.copy()
     env.setdefault("PYTHONIOENCODING", "utf-8")
+    # 关键：必须设置 NO_PROXY 防止 agy 内部通信走 127.0.0.1:7890 导致 EOF
+    env.setdefault("NO_PROXY", "localhost,127.0.0.1,::1")
+    env.setdefault("no_proxy", "localhost,127.0.0.1,::1")
     if not (env.get("HTTPS_PROXY") or env.get("https_proxy") or env.get("HTTP_PROXY") or env.get("http_proxy")):
         proxy_url = _read_windows_system_proxy()
         if proxy_url:
@@ -349,48 +354,63 @@ class AgyCliBackend:
         cmd.extend(["--print", prompt])
 
         env = build_agy_subprocess_env()
-        print(f"[NovelAGY] 启动 agy: model={model}, cwd={cwd}, proxy={env.get('HTTPS_PROXY', 'none')}")
+        max_attempts = 2
+        for attempt in range(1, max_attempts + 1):
+            print(f"[NovelAGY] 启动 agy (第{attempt}次): model={model}, cwd={cwd}, proxy={env.get('HTTPS_PROXY', 'none')}")
 
-        proc = await asyncio.create_subprocess_exec(
-            *cmd,
-            cwd=str(cwd),
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-            env=env,
-        )
-        self._active_procs[local_conv_id] = proc
-        emitted_text = False
-        saw_terminal = False
+            proc = await asyncio.create_subprocess_exec(
+                *cmd,
+                cwd=str(cwd),
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+                env=env,
+            )
+            self._active_procs[local_conv_id] = proc
+            emitted_text = False
+            saw_terminal = False
+            retryable_eof = False
 
-        try:
-            assert proc.stdout is not None
-            while True:
-                raw_line = await proc.stdout.readline()
-                if not raw_line:
-                    break
-                line = raw_line.decode("utf-8", errors="replace")
-                events = parse_agy_stream_line(line)
-                for ev in events:
-                    if ev.type == "text_delta":
-                        emitted_text = True
-                    elif ev.type == "done":
-                        saw_terminal = True
-                        # 若全程没有收到增量 text_delta，则补发最终 response
-                        full_resp = str(ev.data.get("response") or "")
-                        if not emitted_text and full_resp:
-                            yield AgentEvent("text_delta", {"text": full_resp})
-                    elif ev.type == "error":
-                        saw_terminal = True
-                    yield ev
+            try:
+                assert proc.stdout is not None
+                while True:
+                    raw_line = await proc.stdout.readline()
+                    if not raw_line:
+                        break
+                    line = raw_line.decode("utf-8", errors="replace")
+                    events = parse_agy_stream_line(line)
+                    for ev in events:
+                        if ev.type == "text_delta":
+                            emitted_text = True
+                        elif ev.type == "done":
+                            saw_terminal = True
+                            full_resp = str(ev.data.get("response") or "")
+                            if not emitted_text and full_resp:
+                                yield AgentEvent("text_delta", {"text": full_resp})
+                        elif ev.type == "error":
+                            err_msg = str(ev.data.get("message", ""))
+                            if attempt < max_attempts and not emitted_text and ("EOF" in err_msg or "TLS handshake timeout" in err_msg):
+                                retryable_eof = True
+                                break
+                            saw_terminal = True
+                        if not retryable_eof:
+                            yield ev
+                    if retryable_eof:
+                        break
 
-            rc = await proc.wait()
-            if not saw_terminal:
-                stderr_text = ""
-                if proc.stderr is not None:
-                    stderr_text = (await proc.stderr.read()).decode("utf-8", errors="replace").strip()
-                if rc != 0:
-                    yield AgentEvent("error", {"message": stderr_text or f"agy 进程异常退出 (code={rc})"})
-                else:
-                    yield AgentEvent("done", {"agy_conversation_id": agy_conversation_id or "", "response": ""})
-        finally:
-            self._active_procs.pop(local_conv_id, None)
+                rc = await proc.wait()
+                if retryable_eof:
+                    print("[NovelAGY] 检测到代理瞬时 EOF，1.5 秒后自动重试...")
+                    await asyncio.sleep(1.5)
+                    continue
+
+                if not saw_terminal:
+                    stderr_text = ""
+                    if proc.stderr is not None:
+                        stderr_text = (await proc.stderr.read()).decode("utf-8", errors="replace").strip()
+                    if rc != 0:
+                        yield AgentEvent("error", {"message": stderr_text or f"agy 进程异常退出 (code={rc})"})
+                    else:
+                        yield AgentEvent("done", {"agy_conversation_id": agy_conversation_id or "", "response": ""})
+                break
+            finally:
+                self._active_procs.pop(local_conv_id, None)

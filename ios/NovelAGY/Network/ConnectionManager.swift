@@ -296,8 +296,9 @@ final class ConnectionManager: ObservableObject {
                 let text = item["text"] as? String ?? ""
                 let thought = item["thought"] as? String ?? ""
                 let ts = item["timestamp"] as? Double ?? Date().timeIntervalSince1970
+                let displayAtts = item["display_attachments"] as? [String]
                 let attachPaths = item["attachment_paths"] as? [String] ?? []
-                let attachNames = attachPaths.map { URL(fileURLWithPath: $0).lastPathComponent }
+                let attachNames = displayAtts ?? attachPaths.map { URL(fileURLWithPath: $0).lastPathComponent }
 
                 var excerpt: ExcerptContext?
                 if let exObj = item["excerpt_context"] as? [String: Any],
@@ -434,6 +435,21 @@ final class ConnectionManager: ObservableObject {
             switch event {
             case "status":
                 ensureStreamingAssistantMessage()
+                if let aid = evData["assistant_message_id"] as? String, !aid.isEmpty,
+                   let lastIdx = messages.indices.last, messages[lastIdx].role == "assistant" {
+                    let existing = messages[lastIdx]
+                    messages[lastIdx] = ChatMessageItem(
+                        id: aid,
+                        role: existing.role,
+                        text: existing.text,
+                        thought: existing.thought,
+                        toolCalls: existing.toolCalls,
+                        excerptContext: existing.excerptContext,
+                        attachmentNames: existing.attachmentNames,
+                        isStreaming: existing.isStreaming,
+                        timestamp: existing.timestamp
+                    )
+                }
 
             case "thought_delta":
                 ensureStreamingAssistantMessage()
@@ -524,14 +540,22 @@ final class ConnectionManager: ObservableObject {
         }
         guard let convId = activeConversationId else { return }
 
+        let displayNames = attachments.map { att -> String in
+            if let count = att.extractedPaths?.count, count > 0 {
+                return "\(att.originalName) (\(count)文件)"
+            }
+            return att.originalName
+        }
+
+        let userMsgId = UUID().uuidString
         let userMsg = ChatMessageItem(
-            id: UUID().uuidString,
+            id: userMsgId,
             role: "user",
             text: text,
             thought: "",
             toolCalls: [],
             excerptContext: excerptContext,
-            attachmentNames: attachments.map(\.originalName),
+            attachmentNames: displayNames,
             isStreaming: false,
             timestamp: Date().timeIntervalSince1970
         )
@@ -558,10 +582,12 @@ final class ConnectionManager: ObservableObject {
             "type": "chat.send",
             "project_id": projectId,
             "conversation_id": convId,
+            "client_message_id": userMsgId,
             "text": text,
             "model": model,
             "effort": effort,
             "attachment_paths": allPaths,
+            "display_attachments": displayNames,
         ]
         if let excerptContext,
            let exData = try? JSONEncoder().encode(excerptContext),
@@ -597,6 +623,36 @@ final class ConnectionManager: ObservableObject {
         if let lastIdx = messages.indices.last, messages[lastIdx].role == "assistant" {
             messages[lastIdx].isStreaming = false
         }
+    }
+
+    func recallMessage(messageId: String) async {
+        if isStreaming {
+            await cancelStreaming()
+        }
+        if let idx = messages.firstIndex(where: { $0.id == messageId }) {
+            let target = messages[idx]
+            messages.remove(at: idx)
+            // 若撤回用户消息且紧随一条空占位/报错，一并清理前端界面
+            if target.role == "user", idx < messages.count, messages[idx].role == "assistant",
+               (messages[idx].text.isEmpty || messages[idx].text.hasPrefix("⚠️")) {
+                let extraId = messages[idx].id
+                messages.remove(at: idx)
+                await deleteMessageOnServer(messageId: extraId)
+            }
+        }
+        await deleteMessageOnServer(messageId: messageId)
+    }
+
+    private func deleteMessageOnServer(messageId: String) async {
+        guard let pid = selectedProjectId, let cid = activeConversationId else { return }
+        let encodedPid = pid.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? pid
+        let encodedCid = cid.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? cid
+        let encodedMid = messageId.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? messageId
+        guard let req = try? authorizedRequest(
+            path: "/api/projects/\(encodedPid)/conversations/\(encodedCid)/messages/\(encodedMid)",
+            method: "DELETE"
+        ) else { return }
+        _ = try? await session.data(for: req)
     }
 
     private func extractError(_ data: Data) -> String {

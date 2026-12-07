@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 
 struct MessageListView: View {
     @EnvironmentObject var connection: ConnectionManager
@@ -6,6 +7,8 @@ struct MessageListView: View {
 
     let onJumpToReader: (String) -> Void
     let onTapCanvas: () -> Void
+
+    @State private var textSelectionTarget: SelectableTextPayload?
 
     var body: some View {
         let p = theme.palette
@@ -16,8 +19,17 @@ struct MessageListView: View {
                         emptyPlaceholder(p: p)
                     } else {
                         ForEach(connection.messages) { msg in
-                            MessageBubbleView(message: msg, onJumpToReader: onJumpToReader)
-                                .id(msg.id)
+                            MessageBubbleView(
+                                message: msg,
+                                onJumpToReader: onJumpToReader,
+                                onOpenTextSelector: { text in
+                                    textSelectionTarget = SelectableTextPayload(text: text)
+                                },
+                                onRecall: {
+                                    Task { await connection.recallMessage(messageId: msg.id) }
+                                }
+                            )
+                            .id(msg.id)
                         }
                     }
                 }
@@ -43,6 +55,9 @@ struct MessageListView: View {
                 if let lastId = connection.messages.last?.id {
                     proxy.scrollTo(lastId, anchor: .bottom)
                 }
+            }
+            .sheet(item: $textSelectionTarget) { payload in
+                TextSelectionSheet(text: payload.text)
             }
         }
     }
@@ -73,6 +88,8 @@ private struct MessageBubbleView: View {
     @EnvironmentObject var theme: ThemeManager
     let message: ChatMessageItem
     let onJumpToReader: (String) -> Void
+    let onOpenTextSelector: (String) -> Void
+    let onRecall: () -> Void
 
     @State private var isThoughtExpanded = false
 
@@ -80,23 +97,33 @@ private struct MessageBubbleView: View {
         let p = theme.palette
         if message.role == "user" {
             HStack {
-                Spacer(minLength: 40)
+                Spacer(minLength: 44)
                 VStack(alignment: .trailing, spacing: 8) {
                     if let ex = message.excerptContext {
                         ExcerptQuoteCard(excerpt: ex, palette: p)
                     }
                     if !message.attachmentNames.isEmpty {
-                        HStack(spacing: 6) {
-                            ForEach(message.attachmentNames, id: \.self) { name in
-                                Label(name, systemImage: "paperclip")
-                                    .font(.caption)
+                        ScrollView(.horizontal, showsIndicators: false) {
+                            HStack(spacing: 6) {
+                                ForEach(Array(message.attachmentNames.enumerated()), id: \.offset) { _, name in
+                                    HStack(spacing: 4) {
+                                        Image(systemName: name.lowercased().contains(".zip") ? "doc.zipper" : "paperclip")
+                                            .font(.caption2)
+                                        Text(name)
+                                            .font(.caption)
+                                            .lineLimit(1)
+                                            .truncationMode(.middle)
+                                    }
                                     .foregroundColor(p.accent)
-                                    .padding(.horizontal, 8)
-                                    .padding(.vertical, 4)
+                                    .padding(.horizontal, 10)
+                                    .padding(.vertical, 5)
+                                    .frame(maxWidth: 220)
                                     .background(p.bgElevated)
                                     .clipShape(Capsule())
+                                }
                             }
                         }
+                        .frame(maxWidth: 280, alignment: .trailing)
                     }
                     if !message.text.isEmpty {
                         Text(message.text)
@@ -106,6 +133,23 @@ private struct MessageBubbleView: View {
                             .padding(.vertical, 10)
                             .background(p.userBubble)
                             .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+                            .contextMenu {
+                                Button {
+                                    UIPasteboard.general.string = message.text
+                                } label: {
+                                    Label("复制消息", systemImage: "doc.on.doc")
+                                }
+                                Button {
+                                    onOpenTextSelector(message.text)
+                                } label: {
+                                    Label("选择文字复制", systemImage: "selection.pin.in.out")
+                                }
+                                Button(role: .destructive) {
+                                    onRecall()
+                                } label: {
+                                    Label("撤回消息", systemImage: "arrow.uturn.backward")
+                                }
+                            }
                     }
                 }
             }
@@ -122,6 +166,7 @@ private struct MessageBubbleView: View {
                         ProgressView()
                             .scaleEffect(0.7)
                     }
+                    Spacer()
                 }
 
                 if !message.thought.isEmpty {
@@ -185,11 +230,35 @@ private struct MessageBubbleView: View {
                         .font(.body)
                         .foregroundColor(p.textPrimary)
                         .lineSpacing(5)
-                        .textSelection(.enabled)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .contextMenu {
+                            Button {
+                                UIPasteboard.general.string = message.text
+                            } label: {
+                                Label("复制全文", systemImage: "doc.on.doc")
+                            }
+                            Button {
+                                onOpenTextSelector(message.text)
+                            } label: {
+                                Label("选择文字复制", systemImage: "selection.pin.in.out")
+                            }
+                            Button(role: .destructive) {
+                                onRecall()
+                            } label: {
+                                Label("撤回 / 删除此回复", systemImage: "trash")
+                            }
+                        }
                 } else if message.isStreaming && message.thought.isEmpty && message.toolCalls.isEmpty {
                     Text("正在唤醒本机 Antigravity 思考中...")
                         .font(.subheadline)
                         .foregroundColor(p.textSecondary)
+                        .contextMenu {
+                            Button(role: .destructive) {
+                                onRecall()
+                            } label: {
+                                Label("取消并撤回", systemImage: "xmark.circle")
+                            }
+                        }
                 }
 
                 if !message.isStreaming, let modifiedChapter = detectModifiedChapter(from: message.toolCalls) {
@@ -218,6 +287,60 @@ private struct MessageBubbleView: View {
             }
         }
         return nil
+    }
+}
+
+private struct SelectableTextPayload: Identifiable {
+    let id = UUID()
+    let text: String
+}
+
+private struct TextSelectionSheet: View {
+    @EnvironmentObject var theme: ThemeManager
+    @Environment(\.dismiss) private var dismiss
+    let text: String
+
+    var body: some View {
+        let p = theme.palette
+        NavigationStack {
+            SelectableTextViewRepresentable(text: text, palette: p)
+                .padding()
+                .background(p.bgCanvas)
+                .navigationTitle("自由选择复制")
+                .navigationBarTitleDisplayMode(.inline)
+                .toolbar {
+                    ToolbarItem(placement: .cancellationAction) {
+                        Button("关闭") { dismiss() }
+                    }
+                    ToolbarItem(placement: .confirmationAction) {
+                        Button("复制全部") {
+                            UIPasteboard.general.string = text
+                            dismiss()
+                        }
+                    }
+                }
+        }
+    }
+}
+
+private struct SelectableTextViewRepresentable: UIViewRepresentable {
+    let text: String
+    let palette: AntigravityPalette
+
+    func makeUIView(context: Context) -> UITextView {
+        let tv = UITextView()
+        tv.isEditable = false
+        tv.isSelectable = true
+        tv.backgroundColor = .clear
+        tv.textColor = palette.uiTextPrimary
+        tv.font = .systemFont(ofSize: 16)
+        tv.text = text
+        return tv
+    }
+
+    func updateUIView(_ uiView: UITextView, context: Context) {
+        uiView.text = text
+        uiView.textColor = palette.uiTextPrimary
     }
 }
 

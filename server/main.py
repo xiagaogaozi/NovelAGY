@@ -371,6 +371,15 @@ def create_app(config: ServerConfig | None = None, backend: Any | None = None) -
             raise HTTPException(status_code=404, detail="对话不存在")
         return {"deleted": True}
 
+    @app.delete("/api/projects/{project_id}/conversations/{conv_id}/messages/{msg_id}", dependencies=[Depends(verify_token)])
+    async def delete_message(project_id: str, conv_id: str, msg_id: str) -> dict[str, Any]:
+        cs = _conv_store(project_id)
+        if conv_id in active_tasks:
+            await agent.cancel(conv_id)
+        if not cs.delete_message(conv_id, msg_id):
+            raise HTTPException(status_code=404, detail="消息不存在")
+        return {"deleted": True}
+
     @app.post("/api/projects/{project_id}/attachments", dependencies=[Depends(verify_token)])
     async def upload_attachment(project_id: str, file: UploadFile = File(...)) -> dict[str, Any]:
         filename = file.filename or "attachment.bin"
@@ -425,12 +434,17 @@ def create_app(config: ServerConfig | None = None, backend: Any | None = None) -
             conv = cs.create_conversation(user_text[:20] or "新对话")
             conv_id = conv["id"]
 
+        user_msg_id = str(msg.get("client_message_id") or uuid.uuid4().hex[:10])
+        assistant_msg_id = uuid.uuid4().hex[:10]
+        display_attachments = msg.get("display_attachments") or [Path(p).name for p in attachment_paths]
+
         user_msg_record = {
-            "id": uuid.uuid4().hex[:10],
+            "id": user_msg_id,
             "role": "user",
             "text": user_text,
             "excerpt_context": excerpt_context,
             "attachment_paths": attachment_paths,
+            "display_attachments": display_attachments,
             "timestamp": time.time(),
         }
         cs.append_message(conv_id, user_msg_record)
@@ -450,15 +464,14 @@ def create_app(config: ServerConfig | None = None, backend: Any | None = None) -
         tool_calls: list[dict[str, Any]] = []
 
         # 立即告知手机端后台任务已启动，避免冷启动期间误以为无响应
-        await hub.send_json(
-            ws,
+        await hub.broadcast(
             {
                 "type": "chat.event",
                 "project_id": project_id,
                 "conversation_id": conv_id,
                 "event": "status",
-                "data": {"message": "正在唤醒本机 Antigravity..."},
-            },
+                "data": {"message": "正在唤醒本机 Antigravity...", "assistant_message_id": assistant_msg_id},
+            }
         )
 
         try:
@@ -484,6 +497,8 @@ def create_app(config: ServerConfig | None = None, backend: Any | None = None) -
                     new_agy_id = str(ev.data.get("agy_conversation_id") or "")
                     if new_agy_id:
                         cs.update_agy_id(conv_id, new_agy_id)
+                    if not text_buf:
+                        text_buf.append(f"⚠️ {ev.data.get('message', '执行失败')}")
 
                 await hub.broadcast(
                     {
@@ -499,7 +514,7 @@ def create_app(config: ServerConfig | None = None, backend: Any | None = None) -
                 cs.append_message(
                     conv_id,
                     {
-                        "id": uuid.uuid4().hex[:10],
+                        "id": assistant_msg_id,
                         "role": "assistant",
                         "text": "".join(text_buf),
                         "thought": "".join(thought_buf),

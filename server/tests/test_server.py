@@ -185,8 +185,10 @@ def test_api_auth_crud_and_ws_chat(tmp_path: Path) -> None:
                     "type": "chat.send",
                     "project_id": "新书",
                     "conversation_id": conv_id,
+                    "client_message_id": "msg-user-1",
                     "text": "帮我润色",
                     "attachment_paths": [attach_path],
+                    "display_attachments": ["lore.zip (1文件)"],
                 }
             )
         )
@@ -203,3 +205,13 @@ def test_api_auth_crud_and_ws_chat(tmp_path: Path) -> None:
     hist = client.get(f"/api/projects/新书/conversations/{conv_id}", headers=headers).json()["conversation"]
     assert hist["agy_conversation_id"] == "agy-conv-999"
     assert len(hist["messages"]) == 2
+    assert hist["messages"][0]["display_attachments"] == ["lore.zip (1文件)"]
+
+    # 测试撤回单条消息
+    del_resp = client.delete(
+        f"/api/projects/新书/conversations/{conv_id}/messages/msg-user-1",
+        headers=headers,
+    )
+    assert del_resp.status_code == 200
+    hist_after = client.get(f"/api/projects/新书/conversations/{conv_id}", headers=headers).json()["conversation"]
+    assert len(hist_after["messages"]) == 1

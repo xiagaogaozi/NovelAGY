@@ -125,7 +125,8 @@ final class NovelPageViewController: UIViewController, UITextViewDelegate {
         let selected = pageNS.substring(with: range)
         let globalOffset = slice.range.location + range.location
 
-        let fullNS = fullChapterText as NSString
+        let normalizedFull = fullChapterText.replacingOccurrences(of: "\r\n", with: "\n")
+        let fullNS = normalizedFull as NSString
         let beforeStart = max(0, globalOffset - 120)
         let beforeLen = max(0, globalOffset - beforeStart)
         let afterStart = min(fullNS.length, globalOffset + range.length)

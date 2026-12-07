@@ -215,11 +215,13 @@ struct ChatComposerView: View {
                             Image(systemName: "cpu")
                             Text("\(currentModelLabel) · \(selectedEffort)")
                                 .lineLimit(1)
+                                .truncationMode(.middle)
                         }
                         .font(.caption.weight(.medium))
                         .foregroundColor(p.textSecondary)
                         .padding(.horizontal, 10)
                         .padding(.vertical, 5)
+                        .frame(maxWidth: 210)
                         .background(p.bgCanvas)
                         .clipShape(Capsule())
                     }

@@ -64,6 +64,8 @@ struct NovelReaderView: View {
                                 transitionMode: theme.pageTransition,
                                 horizontalPadding: theme.horizontalPadding,
                                 palette: p,
+                                hasPreviousChapter: currentChapterIndex > 0,
+                                hasNextChapter: currentChapterIndex + 1 < chapters.count,
                                 onNeedPreviousChapter: { goPreviousChapter(jumpToLastPage: true) },
                                 onNeedNextChapter: { goNextChapter() },
                                 onToggleOverlay: onToggleOverlay,
@@ -238,26 +240,32 @@ struct NovelReaderView: View {
                 return
             }
             var targetIdx = preserveCurrent ? min(currentChapterIndex, list.count - 1) : 0
+            var initialSavedPage: Int? = nil
             if let hint = targetChapterHint {
                 targetChapterHint = nil
                 if let matched = list.firstIndex(where: { $0.id == hint || hint.contains($0.id) || hint.contains($0.title) }) {
                     targetIdx = matched
                 }
+            } else if !preserveCurrent,
+                      let savedChId = UserDefaults.standard.string(forKey: progressChapterKey(pid)),
+                      let matched = list.firstIndex(where: { $0.id == savedChId }) {
+                targetIdx = matched
+                initialSavedPage = UserDefaults.standard.integer(forKey: progressPageKey(pid))
             }
-            await loadChapter(at: targetIdx, keepPage: preserveCurrent)
+            await loadChapter(at: targetIdx, keepPage: preserveCurrent, restoredPage: initialSavedPage)
         } catch {
             chapters = []
             syncBridge()
         }
     }
 
-    private func loadChapter(at index: Int, keepPage: Bool, jumpToEnd: Bool = false) async {
+    private func loadChapter(at index: Int, keepPage: Bool, jumpToEnd: Bool = false, restoredPage: Int? = nil) async {
         guard let pid = connection.selectedProjectId, index >= 0, index < chapters.count else { return }
         currentChapterIndex = index
         do {
             let detail = try await connection.fetchChapterDetail(projectId: pid, chapterId: chapters[index].id)
             chapterDetail = detail
-            repaginate(keepProgress: keepPage, jumpToEnd: jumpToEnd)
+            repaginate(keepProgress: keepPage, jumpToEnd: jumpToEnd, restoredPage: restoredPage)
         } catch {}
     }
 
@@ -280,7 +288,7 @@ struct NovelReaderView: View {
         Task { await loadChapter(at: currentChapterIndex + 1, keepPage: false) }
     }
 
-    private func repaginate(keepProgress: Bool, jumpToEnd: Bool = false) {
+    private func repaginate(keepProgress: Bool, jumpToEnd: Bool = false, restoredPage: Int? = nil) {
         guard let detail = chapterDetail else {
             syncBridge()
             return
@@ -296,6 +304,8 @@ struct NovelReaderView: View {
         slices = computed
         if jumpToEnd {
             currentPage = max(0, computed.count - 1)
+        } else if let restoredPage {
+            currentPage = max(0, min(restoredPage, max(0, computed.count - 1)))
         } else if let prevOffset, let idx = computed.firstIndex(where: { NSLocationInRange(prevOffset, $0.range) }) {
             currentPage = idx
         } else {
@@ -304,7 +314,14 @@ struct NovelReaderView: View {
         syncBridge()
     }
 
+    private func progressChapterKey(_ pid: String) -> String { "novelagy.reader.chapter.\(pid)" }
+    private func progressPageKey(_ pid: String) -> String { "novelagy.reader.page.\(pid)" }
+
     private func syncBridge() {
+        if let pid = connection.selectedProjectId, let cid = chapterDetail?.id {
+            UserDefaults.standard.set(cid, forKey: progressChapterKey(pid))
+            UserDefaults.standard.set(currentPage, forKey: progressPageKey(pid))
+        }
         readerBridge = ReaderControlBridge(
             currentChapterIndex: currentChapterIndex,
             totalChapters: chapters.count,
