@@ -175,16 +175,88 @@ def parse_agy_stream_line(line: str) -> list[AgentEvent]:
     return events
 
 
+import re
+import time
+
+
+DEFAULT_FALLBACK_MODELS: list[dict[str, str]] = [
+    {"id": "flash", "name": "flash (自动默认)"},
+    {"id": "pro", "name": "pro"},
+    {"id": "flash_lite", "name": "flash_lite"},
+]
+
+
+def parse_agy_models_output(raw: str) -> list[dict[str, str]]:
+    """解析 `agy models` 文本输出为标准模型列表 `[{"id": ..., "name": ...}]`。"""
+    models: list[dict[str, str]] = []
+    seen: set[str] = set()
+    for line in raw.splitlines():
+        s = line.strip()
+        if not s:
+            continue
+        lower = s.lower()
+        if lower.startswith("fetching") or lower.startswith("available") or lower.startswith("error:") or set(s) <= {"-", "=", " ", "|"}:
+            continue
+        if lower.startswith("model") and ("id" in lower or "name" in lower or "alias" in lower):
+            continue
+        # 去掉列表前缀 "- " / "* "
+        s = re.sub(r"^[-*•]\s+", "", s)
+        # 兼容 "id  Display Name" / "id | Display Name" / "id - Display Name"
+        parts = re.split(r"\s{2,}|\s*\|\s*|\s+-\s+", s, maxsplit=1)
+        model_id = parts[0].strip().strip("`")
+        if not model_id or " " in model_id and len(parts) == 1:
+            tokens = s.split()
+            if not tokens:
+                continue
+            model_id = tokens[0].strip("`")
+            label = s
+        else:
+            label = parts[1].strip() if len(parts) > 1 and parts[1].strip() else model_id
+            if label != model_id and model_id not in label:
+                label = f"{label} ({model_id})"
+
+        if model_id and model_id not in seen:
+            seen.add(model_id)
+            models.append({"id": model_id, "name": label})
+    return models
+
+
 class AgyCliBackend:
     """调用本机 `agy.exe` 进行流式对话与本地小说文件操作。"""
 
     def __init__(self, agy_bin: str = "agy") -> None:
         self.agy_bin = agy_bin
         self._active_procs: dict[str, asyncio.subprocess.Process] = {}
+        self._cached_models: list[dict[str, str]] = []
+        self._models_fetched_at: float = 0.0
 
     def resolve_binary(self) -> str:
         found = shutil.which(self.agy_bin)
         return found or self.agy_bin
+
+    async def list_models(self, force_refresh: bool = False) -> list[dict[str, str]]:
+        """调用本机 `agy models` 同步可用模型列表（带 5 分钟缓存）。"""
+        now = time.time()
+        if not force_refresh and self._cached_models and (now - self._models_fetched_at < 300):
+            return self._cached_models
+
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                self.resolve_binary(),
+                "models",
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+            )
+            stdout, _ = await asyncio.wait_for(proc.communicate(), timeout=15.0)
+            text = stdout.decode("utf-8", errors="replace")
+            parsed = parse_agy_models_output(text)
+            if parsed:
+                self._cached_models = parsed
+                self._models_fetched_at = now
+                return parsed
+        except (OSError, asyncio.TimeoutError):
+            pass
+        return self._cached_models or DEFAULT_FALLBACK_MODELS
 
     async def cancel(self, local_conv_id: str) -> bool:
         proc = self._active_procs.get(local_conv_id)

@@ -19,6 +19,15 @@ final class ConnectionManager: ObservableObject {
     @Published var messages: [ChatMessageItem] = []
     @Published var isStreaming: Bool = false
     @Published var lastError: String?
+    @Published var availableModels: [AGYModelOption] = [
+        AGYModelOption(id: "flash", name: "flash"),
+        AGYModelOption(id: "pro", name: "pro"),
+        AGYModelOption(id: "flash_lite", name: "flash_lite"),
+    ]
+    @Published var selectedModel: String = UserDefaults.standard.string(forKey: "novelagy.selectedModel") ?? "flash" {
+        didSet { UserDefaults.standard.set(selectedModel, forKey: "novelagy.selectedModel") }
+    }
+    @Published var chapters: [ChapterSummary] = []
 
     /// 当电脑端正文文件更新时发布 `(projectId, chapterId)`
     let chapterUpdatedSubject = PassthroughSubject<(String, String), Never>()
@@ -70,10 +79,35 @@ final class ConnectionManager: ObservableObject {
             if ok {
                 connectWebSocket(pairing: pairing)
                 await refreshProjects()
+                await refreshModels(force: false)
             }
         } catch {
             lastError = error.localizedDescription
             isConnected = false
+        }
+    }
+
+    func refreshModels(force: Bool = true) async {
+        do {
+            let req = try authorizedRequest(path: "/api/models?refresh=\(force ? "true" : "false")")
+            let (data, _) = try await session.data(for: req)
+            struct Res: Codable {
+                let models: [AGYModelOption]
+                let default_model: String?
+            }
+            let decoded = try JSONDecoder().decode(Res.self, from: data)
+            if !decoded.models.isEmpty {
+                self.availableModels = decoded.models
+                if !decoded.models.contains(where: { $0.id == selectedModel }) {
+                    if let def = decoded.default_model, decoded.models.contains(where: { $0.id == def }) {
+                        selectedModel = def
+                    } else if let first = decoded.models.first {
+                        selectedModel = first.id
+                    }
+                }
+            }
+        } catch {
+            lastError = error.localizedDescription
         }
     }
 
@@ -123,9 +157,16 @@ final class ConnectionManager: ObservableObject {
             }
             if let pid = selectedProjectId {
                 await refreshConversations(projectId: pid)
+                await refreshChapters(projectId: pid)
             }
         } catch {
             lastError = error.localizedDescription
+        }
+    }
+
+    func refreshChapters(projectId: String) async {
+        if let list = try? await fetchChapters(projectId: projectId) {
+            self.chapters = list
         }
     }
 
@@ -485,6 +526,15 @@ final class ConnectionManager: ObservableObject {
         messages.append(userMsg)
         isStreaming = true
 
+        var allPaths: [String] = []
+        for att in attachments {
+            if let extracted = att.extractedPaths, !extracted.isEmpty {
+                allPaths.append(contentsOf: extracted)
+            } else {
+                allPaths.append(att.path)
+            }
+        }
+
         var payload: [String: Any] = [
             "type": "chat.send",
             "project_id": projectId,
@@ -492,7 +542,7 @@ final class ConnectionManager: ObservableObject {
             "text": text,
             "model": model,
             "effort": effort,
-            "attachment_paths": attachments.map(\.path),
+            "attachment_paths": allPaths,
         ]
         if let excerptContext,
            let exData = try? JSONEncoder().encode(excerptContext),

@@ -13,7 +13,7 @@ SERVER_DIR = Path(__file__).resolve().parent.parent
 if str(SERVER_DIR) not in sys.path:
     sys.path.insert(0, str(SERVER_DIR))
 
-from agent_backend import AgentEvent, parse_agy_stream_line  # noqa: E402
+from agent_backend import AgentEvent, parse_agy_models_output, parse_agy_stream_line  # noqa: E402
 from config import ServerConfig  # noqa: E402
 from main import create_app  # noqa: E402
 from novel_store import NovelStore  # noqa: E402
@@ -24,6 +24,12 @@ class _MockAgentBackend:
 
     def __init__(self) -> None:
         self.cancelled: list[str] = []
+
+    async def list_models(self, force_refresh: bool = False) -> list[dict[str, str]]:
+        return [
+            {"id": "gemini-3-pro", "name": "Gemini 3 Pro"},
+            {"id": "flash", "name": "Gemini Flash"},
+        ]
 
     async def cancel(self, local_conv_id: str) -> bool:
         self.cancelled.append(local_conv_id)
@@ -103,6 +109,13 @@ def test_parse_agy_stream_line() -> None:
     )
     assert len(evs3) == 1 and evs3[0].type == "error" and evs3[0].data["message"] == "EOF"
 
+    parsed_models = parse_agy_models_output(
+        "Fetching available models...\n"
+        "flash   Gemini Flash\n"
+        "claude-sonnet-4-5 | Claude Sonnet 4.5\n"
+    )
+    assert [m["id"] for m in parsed_models] == ["flash", "claude-sonnet-4-5"]
+
 
 def test_api_auth_crud_and_ws_chat(tmp_path: Path) -> None:
     cfg = ServerConfig(novels_root=tmp_path, pairing_token="secret-token-123")
@@ -114,6 +127,9 @@ def test_api_auth_crud_and_ws_chat(tmp_path: Path) -> None:
 
     headers = {"Authorization": "Bearer secret-token-123"}
     assert client.get("/api/health", headers=headers).status_code == 200
+    models_resp = client.get("/api/models", headers=headers)
+    assert models_resp.status_code == 200
+    assert models_resp.json()["models"][0]["id"] == "gemini-3-pro"
 
     # 创建项目、写入章节、局部替换
     resp = client.post("/api/projects", json={"name": "新书"}, headers=headers)
@@ -132,7 +148,7 @@ def test_api_auth_crud_and_ws_chat(tmp_path: Path) -> None:
     assert patch_resp.status_code == 200
     assert patch_resp.json()["chapter"]["content"] == "风吹过古树。"
 
-    # 上传附件
+    # 上传附件（普通文件 + zip 压缩包自动解压）
     up_resp = client.post(
         "/api/projects/新书/attachments",
         files={"file": ("card.txt", b"character lore", "text/plain")},
@@ -141,6 +157,21 @@ def test_api_auth_crud_and_ws_chat(tmp_path: Path) -> None:
     assert up_resp.status_code == 200
     attach_path = up_resp.json()["attachment"]["path"]
     assert Path(attach_path).exists()
+
+    import io
+    import zipfile
+
+    zip_buf = io.BytesIO()
+    with zipfile.ZipFile(zip_buf, "w") as zf:
+        zf.writestr("设定集.txt", "世界观内容")
+    zip_resp = client.post(
+        "/api/projects/新书/attachments",
+        files={"file": ("lore.zip", zip_buf.getvalue(), "application/zip")},
+        headers=headers,
+    )
+    assert zip_resp.status_code == 200
+    extracted = zip_resp.json()["attachment"]["extracted_paths"]
+    assert len(extracted) == 1 and Path(extracted[0]).exists()
 
     # 新建对话并走 WebSocket 流式对话
     conv_resp = client.post("/api/projects/新书/conversations", json={"title": "第一卷讨论"}, headers=headers)

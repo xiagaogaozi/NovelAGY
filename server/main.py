@@ -224,6 +224,11 @@ def create_app(config: ServerConfig | None = None, backend: Any | None = None) -
             "agy_available": bool(shutil.which(cfg.agy_bin)),
         }
 
+    @app.get("/api/models", dependencies=[Depends(verify_token)])
+    async def list_models(refresh: bool = Query(default=False)) -> dict[str, Any]:
+        models = await agent.list_models(force_refresh=refresh)
+        return {"models": models, "default_model": cfg.default_model}
+
     @app.get("/api/projects", dependencies=[Depends(verify_token)])
     async def list_projects() -> dict[str, Any]:
         projects = store.list_projects()
@@ -373,18 +378,20 @@ def create_app(config: ServerConfig | None = None, backend: Any | None = None) -
         if ext not in cfg.allowed_upload_exts:
             raise HTTPException(status_code=400, detail=f"不支持的附件格式: {ext}")
         data = await file.read()
-        if len(data) > 25 * 1024 * 1024:
-            raise HTTPException(status_code=413, detail="单个附件不能超过 25MB")
+        if len(data) > 50 * 1024 * 1024:
+            raise HTTPException(status_code=413, detail="单个附件不能超过 50MB")
         try:
-            saved_path = store.save_attachment(project_id, filename, data)
+            saved_path, extracted_files = store.save_attachment(project_id, filename, data)
         except NovelStoreError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
+        extracted_paths = [str(p) for p in extracted_files[:30]]
         return {
             "attachment": {
                 "filename": saved_path.name,
                 "original_name": filename,
                 "path": str(saved_path),
                 "size": len(data),
+                "extracted_paths": extracted_paths,
             }
         }
 

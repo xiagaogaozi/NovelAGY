@@ -5,6 +5,7 @@ struct MessageListView: View {
     @EnvironmentObject var theme: ThemeManager
 
     let onJumpToReader: (String) -> Void
+    let onTapCanvas: () -> Void
 
     var body: some View {
         let p = theme.palette
@@ -21,7 +22,13 @@ struct MessageListView: View {
                     }
                 }
                 .padding(.horizontal, 16)
-                .padding(.vertical, 16)
+                .padding(.top, 20)
+                .padding(.bottom, 16)
+                .frame(maxWidth: .infinity, minHeight: 420, alignment: .topLeading)
+                .contentShape(Rectangle())
+                .onTapGesture {
+                    onTapCanvas()
+                }
             }
             .background(p.bgCanvas)
             .onChange(of: connection.messages.count) { _ in

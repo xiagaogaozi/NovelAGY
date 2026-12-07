@@ -122,16 +122,23 @@ struct ChatMessageItem: Identifiable, Hashable {
     let timestamp: Double
 }
 
+struct AGYModelOption: Codable, Identifiable, Hashable {
+    let id: String
+    let name: String
+}
+
 struct UploadedAttachment: Codable, Identifiable, Hashable {
     var id: String { path }
     let filename: String
     let originalName: String
     let path: String
     let size: Int
+    let extractedPaths: [String]?
 
     enum CodingKeys: String, CodingKey {
         case filename, path, size
         case originalName = "original_name"
+        case extractedPaths = "extracted_paths"
     }
 }
 

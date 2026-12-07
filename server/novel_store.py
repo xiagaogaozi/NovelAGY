@@ -307,7 +307,9 @@ class NovelStore:
         )
         return info, updated
 
-    def save_attachment(self, project_id: str, filename: str, data: bytes) -> Path:
+    def save_attachment(self, project_id: str, filename: str, data: bytes) -> tuple[Path, list[Path]]:
+        import zipfile
+
         meta_dir = self.ensure_meta_dir(project_id)
         attach_dir = meta_dir / ATTACHMENTS_DIR_NAME
         attach_dir.mkdir(exist_ok=True)
@@ -316,6 +318,35 @@ class NovelStore:
             safe_name = f"upload_{int(time.time())}.bin"
         stem = Path(safe_name).stem
         suffix = Path(safe_name).suffix
-        candidate = attach_dir / f"{int(time.time())}_{stem}{suffix}"
+        ts = int(time.time())
+        candidate = attach_dir / f"{ts}_{stem}{suffix}"
         candidate.write_bytes(data)
-        return candidate
+
+        extracted_files: list[Path] = []
+        if suffix.lower() == ".zip":
+            extract_root = (attach_dir / f"{ts}_{stem}_extracted").resolve()
+            extract_root.mkdir(parents=True, exist_ok=True)
+            try:
+                with zipfile.ZipFile(candidate, "r") as zf:
+                    for info in zf.infolist():
+                        if info.is_dir():
+                            continue
+                        # 防止 Zip Slip 路径穿越，并兼容中文文件名编码
+                        raw_name = info.filename
+                        if not (info.flag_bits & 0x800):
+                            try:
+                                raw_name = raw_name.encode("cp437").decode("gbk")
+                            except (UnicodeEncodeError, UnicodeDecodeError):
+                                pass
+                        target = (extract_root / raw_name).resolve()
+                        try:
+                            target.relative_to(extract_root)
+                        except ValueError:
+                            continue
+                        target.parent.mkdir(parents=True, exist_ok=True)
+                        with zf.open(info) as src, open(target, "wb") as dst:
+                            dst.write(src.read())
+                        extracted_files.append(target)
+            except zipfile.BadZipFile:
+                pass
+        return candidate, extracted_files

@@ -1,13 +1,28 @@
 import Combine
 import SwiftUI
 
+struct ReaderControlBridge {
+    var currentChapterIndex: Int = 0
+    var totalChapters: Int = 0
+    var currentChapterId: String?
+    var currentChapterTitle: String = ""
+    var currentPage: Int = 0
+    var totalPages: Int = 1
+}
+
 struct NovelReaderView: View {
     @EnvironmentObject var connection: ConnectionManager
     @EnvironmentObject var theme: ThemeManager
 
     @Binding var targetChapterHint: String?
+    @Binding var readerBridge: ReaderControlBridge
+    @Binding var requestedPage: Int?
+    @Binding var requestedChapterIndex: Int?
+
     let onSendRewriteToAGY: (RewriteDraft) -> Void
     let onSwitchToChat: () -> Void
+    let onToggleOverlay: () -> Void
+    let onOpenBookshelf: () -> Void
 
     @State private var chapters: [ChapterSummary] = []
     @State private var currentChapterIndex: Int = 0
@@ -15,11 +30,6 @@ struct NovelReaderView: View {
     @State private var slices: [PageSlice] = []
     @State private var currentPage: Int = 0
     @State private var containerSize: CGSize = .zero
-
-    @State private var showOverlay = false
-    @State private var showChapterList = false
-    @State private var showSettings = false
-    @State private var showBookshelf = false
     @State private var isLoading = false
 
     @State private var manualEditPayload: TextSelectionPayload?
@@ -56,7 +66,7 @@ struct NovelReaderView: View {
                                 palette: p,
                                 onNeedPreviousChapter: { goPreviousChapter(jumpToLastPage: true) },
                                 onNeedNextChapter: { goNextChapter() },
-                                onToggleOverlay: { withAnimation(.easeInOut(duration: 0.2)) { showOverlay.toggle() } },
+                                onToggleOverlay: onToggleOverlay,
                                 onManualEdit: { payload in manualEditPayload = payload },
                                 onSendToAGY: { payload in agyRewritePayload = payload }
                             )
@@ -74,10 +84,6 @@ struct NovelReaderView: View {
                     repaginate(keepProgress: true)
                 }
             }
-
-            if showOverlay {
-                overlayControls(p: p)
-            }
         }
         .onChange(of: connection.selectedProjectId) { _ in
             Task { await loadCurrentProjectChapters() }
@@ -88,6 +94,19 @@ struct NovelReaderView: View {
                 Task { await jumpToChapter(hint: hint) }
             }
         }
+        .onChange(of: requestedPage) { page in
+            if let page {
+                requestedPage = nil
+                currentPage = max(0, min(page, max(0, slices.count - 1)))
+            }
+        }
+        .onChange(of: requestedChapterIndex) { idx in
+            if let idx {
+                requestedChapterIndex = nil
+                Task { await loadChapter(at: idx, keepPage: false) }
+            }
+        }
+        .onChange(of: currentPage) { _ in syncBridge() }
         .onChange(of: theme.fontSize) { _ in repaginate(keepProgress: true) }
         .onChange(of: theme.lineSpacing) { _ in repaginate(keepProgress: true) }
         .onChange(of: theme.horizontalPadding) { _ in repaginate(keepProgress: true) }
@@ -98,26 +117,6 @@ struct NovelReaderView: View {
                 Task { await loadChapter(at: currentChapterIndex, keepPage: true) }
             } else {
                 Task { await loadCurrentProjectChapters(preserveCurrent: true) }
-            }
-        }
-        .sheet(isPresented: $showChapterList) {
-            ChapterDrawerSheet(
-                projectName: connection.selectedProjectId ?? "小说",
-                chapters: chapters,
-                currentChapterId: chapterDetail?.id
-            ) { ch in
-                if let idx = chapters.firstIndex(where: { $0.id == ch.id }) {
-                    Task { await loadChapter(at: idx, keepPage: false) }
-                }
-            }
-        }
-        .sheet(isPresented: $showSettings) {
-            ReaderSettingsSheet()
-        }
-        .sheet(isPresented: $showBookshelf) {
-            BookshelfSheet { proj in
-                connection.selectedProjectId = proj.id
-                Task { await connection.refreshConversations(projectId: proj.id) }
             }
         }
         .sheet(item: Binding(
@@ -183,128 +182,11 @@ struct NovelReaderView: View {
             }
             .padding(.horizontal, theme.horizontalPadding)
             .padding(.vertical, 24)
-        }
-        .onTapGesture {
-            withAnimation(.easeInOut(duration: 0.2)) { showOverlay.toggle() }
-        }
-    }
-
-    @ViewBuilder
-    private func overlayControls(p: AntigravityPalette) -> some View {
-        VStack {
-            // Readingo 风格悬浮顶栏
-            HStack(spacing: 14) {
-                Button {
-                    showBookshelf = true
-                } label: {
-                    HStack(spacing: 4) {
-                        Image(systemName: "books.vertical")
-                        Text(connection.selectedProjectId ?? "书架")
-                            .lineLimit(1)
-                    }
-                    .font(.subheadline.weight(.medium))
-                    .foregroundColor(p.textPrimary)
-                }
-
-                Spacer()
-
-                Button {
-                    theme.toggleMode()
-                } label: {
-                    Image(systemName: theme.mode == .dark ? "sun.max" : "moon.stars")
-                        .foregroundColor(p.textPrimary)
-                }
-
-                Button {
-                    onSwitchToChat()
-                } label: {
-                    Label("AGY", systemImage: "sparkles")
-                        .font(.caption.weight(.semibold))
-                        .foregroundColor(p.accent)
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 5)
-                        .background(p.bgElevated)
-                        .clipShape(Capsule())
-                }
+            .contentShape(Rectangle())
+            .onTapGesture {
+                onToggleOverlay()
             }
-            .padding(.horizontal, 16)
-            .padding(.vertical, 12)
-            .background(p.bgSurface.opacity(0.96))
-            .overlay(Rectangle().fill(p.borderSubtle).frame(height: 0.5), alignment: .bottom)
-
-            Spacer()
-
-            // Readingo 风格悬浮底栏
-            VStack(spacing: 12) {
-                if !chapters.isEmpty {
-                    HStack(spacing: 12) {
-                        Button("上一章") { goPreviousChapter(jumpToLastPage: false) }
-                            .font(.caption)
-                            .disabled(currentChapterIndex <= 0)
-
-                        Slider(
-                            value: Binding(
-                                get: { Double(currentPage) },
-                                set: { currentPage = Int($0) }
-                            ),
-                            in: 0...Double(max(0, slices.count - 1)),
-                            step: 1
-                        )
-                        .tint(p.accent)
-
-                        Button("下一章") { goNextChapter() }
-                            .font(.caption)
-                            .disabled(currentChapterIndex + 1 >= chapters.count)
-                    }
-                    .foregroundColor(p.textPrimary)
-                }
-
-                HStack {
-                    Button {
-                        showChapterList = true
-                    } label: {
-                        VStack(spacing: 4) {
-                            Image(systemName: "list.bullet")
-                            Text("目录").font(.caption2)
-                        }
-                    }
-                    Spacer()
-                    Button {
-                        showSettings = true
-                    } label: {
-                        VStack(spacing: 4) {
-                            Image(systemName: "textformat.size")
-                            Text("排版").font(.caption2)
-                        }
-                    }
-                    Spacer()
-                    Button {
-                        showBookshelf = true
-                    } label: {
-                        VStack(spacing: 4) {
-                            Image(systemName: "book")
-                            Text("换书").font(.caption2)
-                        }
-                    }
-                    Spacer()
-                    Button {
-                        onSwitchToChat()
-                    } label: {
-                        VStack(spacing: 4) {
-                            Image(systemName: "bubble.left.and.sparkles")
-                            Text("对话").font(.caption2)
-                        }
-                    }
-                }
-                .foregroundColor(p.textPrimary)
-                .padding(.horizontal, 16)
-            }
-            .padding(.horizontal, 16)
-            .padding(.vertical, 14)
-            .background(p.bgSurface.opacity(0.96))
-            .overlay(Rectangle().fill(p.borderSubtle).frame(height: 0.5), alignment: .top)
         }
-        .transition(.opacity)
     }
 
     @ViewBuilder
@@ -316,13 +198,13 @@ struct NovelReaderView: View {
             Text("当前小说暂无 TXT 章节")
                 .font(.headline)
                 .foregroundColor(p.textPrimary)
-            Text("可以切换到 AGY 对话界面让它帮你写第一章，或在电脑《正文/》目录放入 .txt 文件。")
+            Text("轻点屏幕中间呼出控制栏，可切换小说、查看目录或切回 AGY 对话写第一章。")
                 .font(.subheadline)
                 .foregroundColor(p.textSecondary)
                 .multilineTextAlignment(.center)
                 .padding(.horizontal, 32)
             HStack(spacing: 12) {
-                Button("切换小说") { showBookshelf = true }
+                Button("切换小说") { onOpenBookshelf() }
                     .buttonStyle(.bordered)
                 Button("去写第一章") { onSwitchToChat() }
                     .buttonStyle(.borderedProminent)
@@ -330,12 +212,17 @@ struct NovelReaderView: View {
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .contentShape(Rectangle())
+        .onTapGesture {
+            onToggleOverlay()
+        }
     }
 
     private func loadCurrentProjectChapters(preserveCurrent: Bool = false) async {
         guard let pid = connection.selectedProjectId else {
             chapters = []
             chapterDetail = nil
+            syncBridge()
             return
         }
         isLoading = true
@@ -343,15 +230,24 @@ struct NovelReaderView: View {
         do {
             let list = try await connection.fetchChapters(projectId: pid)
             self.chapters = list
+            connection.chapters = list
             if list.isEmpty {
                 chapterDetail = nil
                 slices = []
+                syncBridge()
                 return
             }
-            let targetIdx = preserveCurrent ? min(currentChapterIndex, list.count - 1) : 0
+            var targetIdx = preserveCurrent ? min(currentChapterIndex, list.count - 1) : 0
+            if let hint = targetChapterHint {
+                targetChapterHint = nil
+                if let matched = list.firstIndex(where: { $0.id == hint || hint.contains($0.id) || hint.contains($0.title) }) {
+                    targetIdx = matched
+                }
+            }
             await loadChapter(at: targetIdx, keepPage: preserveCurrent)
         } catch {
             chapters = []
+            syncBridge()
         }
     }
 
@@ -369,7 +265,7 @@ struct NovelReaderView: View {
         if chapters.isEmpty {
             await loadCurrentProjectChapters()
         }
-        if let idx = chapters.firstIndex(where: { hint.contains($0.id) || hint.contains($0.title) }) {
+        if let idx = chapters.firstIndex(where: { $0.id == hint || hint.contains($0.id) || hint.contains($0.title) }) {
             await loadChapter(at: idx, keepPage: false)
         }
     }
@@ -385,7 +281,10 @@ struct NovelReaderView: View {
     }
 
     private func repaginate(keepProgress: Bool, jumpToEnd: Bool = false) {
-        guard let detail = chapterDetail else { return }
+        guard let detail = chapterDetail else {
+            syncBridge()
+            return
+        }
         let prevOffset: Int? = (keepProgress && currentPage < slices.count) ? slices[currentPage].range.location : nil
         let computed = PaginationEngine.paginate(
             text: detail.content,
@@ -402,6 +301,18 @@ struct NovelReaderView: View {
         } else {
             currentPage = max(0, min(currentPage, max(0, computed.count - 1)))
         }
+        syncBridge()
+    }
+
+    private func syncBridge() {
+        readerBridge = ReaderControlBridge(
+            currentChapterIndex: currentChapterIndex,
+            totalChapters: chapters.count,
+            currentChapterId: chapterDetail?.id,
+            currentChapterTitle: chapterDetail?.title ?? "",
+            currentPage: currentPage,
+            totalPages: max(1, slices.count)
+        )
     }
 }
 
@@ -410,7 +321,7 @@ private struct IdentifiablePayload: Identifiable {
     let payload: TextSelectionPayload
 }
 
-private struct BookshelfSheet: View {
+struct BookshelfSheet: View {
     @EnvironmentObject var connection: ConnectionManager
     @EnvironmentObject var theme: ThemeManager
     @Environment(\.dismiss) private var dismiss

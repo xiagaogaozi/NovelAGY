@@ -51,6 +51,13 @@ class ServerConfig(BaseModel):
         ".jpg",
         ".jpeg",
         ".webp",
+        ".gif",
+        ".zip",
+        ".docx",
+        ".epub",
+        ".csv",
+        ".yaml",
+        ".yml",
     }
 
     def model_post_init(self, __context: object) -> None:

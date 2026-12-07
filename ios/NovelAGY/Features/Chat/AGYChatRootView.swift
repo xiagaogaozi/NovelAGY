@@ -5,143 +5,63 @@ struct AGYChatRootView: View {
     @EnvironmentObject var theme: ThemeManager
 
     @Binding var pendingRewrite: RewriteDraft?
-    let onSwitchToReader: (String?) -> Void
+    let onJumpToReader: (String) -> Void
+    let onToggleOverlay: () -> Void
+    let onShowOverlay: (Bool) -> Void
 
-    @State private var isDrawerOpen = false
-    @State private var selectedModel = "flash"
     @State private var selectedEffort = "medium"
+
+    var body: some View {
+        let p = theme.palette
+        VStack(spacing: 0) {
+            // 顶部极简隐藏式拉手区（下拉呼出顶底栏，不占常规视觉空间）
+            ZStack {
+                Capsule()
+                    .fill(p.textSecondary.opacity(0.28))
+                    .frame(width: 36, height: 4)
+            }
+            .frame(maxWidth: .infinity)
+            .frame(height: 16)
+            .background(p.bgCanvas)
+            .contentShape(Rectangle())
+            .onTapGesture {
+                onToggleOverlay()
+            }
+            .gesture(
+                DragGesture(minimumDistance: 12)
+                    .onEnded { val in
+                        if val.translation.height > 20 {
+                            onShowOverlay(true)
+                        } else if val.translation.height < -20 {
+                            onShowOverlay(false)
+                        }
+                    }
+            )
+
+            MessageListView(
+                onJumpToReader: onJumpToReader,
+                onTapCanvas: onToggleOverlay
+            )
+
+            ChatComposerView(
+                selectedEffort: $selectedEffort,
+                pendingRewrite: $pendingRewrite
+            )
+        }
+        .background(p.bgCanvas)
+    }
+}
+
+struct ProjectConversationDrawer: View {
+    @EnvironmentObject var connection: ConnectionManager
+    @EnvironmentObject var theme: ThemeManager
+
+    @Binding var isOpen: Bool
     @State private var isNewProjectSheetOpen = false
     @State private var newProjectName = ""
 
     var body: some View {
         let p = theme.palette
-        ZStack(alignment: .leading) {
-            VStack(spacing: 0) {
-                // 顶部 Antigravity 风格导航栏
-                HStack(spacing: 12) {
-                    Button {
-                        withAnimation(.spring(response: 0.28, dampingFraction: 0.88)) {
-                            isDrawerOpen.toggle()
-                        }
-                    } label: {
-                        Image(systemName: "line.3.horizontal")
-                            .font(.title3)
-                            .foregroundColor(p.textPrimary)
-                    }
-
-                    VStack(alignment: .leading, spacing: 2) {
-                        HStack(spacing: 6) {
-                            Text(connection.selectedProjectId ?? "未选择小说")
-                                .font(.subheadline.weight(.semibold))
-                                .foregroundColor(p.textPrimary)
-                                .lineLimit(1)
-                            Circle()
-                                .fill(connection.isConnected ? Color.green : Color.orange)
-                                .frame(width: 7, height: 7)
-                        }
-                        Text(currentConvTitle)
-                            .font(.caption)
-                            .foregroundColor(p.textSecondary)
-                            .lineLimit(1)
-                    }
-
-                    Spacer()
-
-                    Button {
-                        theme.toggleMode()
-                    } label: {
-                        Image(systemName: theme.mode == .dark ? "sun.max" : "moon.stars")
-                            .font(.body)
-                            .foregroundColor(p.textSecondary)
-                    }
-
-                    Button {
-                        if let pid = connection.selectedProjectId {
-                            Task { _ = await connection.createConversation(projectId: pid) }
-                        }
-                    } label: {
-                        Image(systemName: "square.and.pencil")
-                            .font(.body)
-                            .foregroundColor(p.accent)
-                    }
-
-                    Button {
-                        onSwitchToReader(nil)
-                    } label: {
-                        Image(systemName: "book.closed")
-                            .font(.body)
-                            .foregroundColor(p.textPrimary)
-                    }
-                }
-                .padding(.horizontal, 16)
-                .padding(.vertical, 12)
-                .background(p.bgSurface)
-                .overlay(Rectangle().fill(p.borderSubtle).frame(height: 0.5), alignment: .bottom)
-
-                MessageListView { chapterPath in
-                    onSwitchToReader(chapterPath)
-                }
-
-                ChatComposerView(
-                    selectedModel: $selectedModel,
-                    selectedEffort: $selectedEffort,
-                    pendingRewrite: $pendingRewrite
-                )
-            }
-            .background(p.bgCanvas)
-
-            if isDrawerOpen {
-                Color.black.opacity(0.45)
-                    .ignoresSafeArea()
-                    .onTapGesture {
-                        withAnimation(.easeOut(duration: 0.2)) {
-                            isDrawerOpen = false
-                        }
-                    }
-
-                drawerView(p: p)
-                    .frame(width: 290)
-                    .transition(.move(edge: .leading))
-            }
-        }
-        .sheet(isPresented: $isNewProjectSheetOpen) {
-            NavigationStack {
-                Form {
-                    Section("小说名称（将自动创建正文、设定、文风文件夹）") {
-                        TextField("例如：我的新书", text: $newProjectName)
-                    }
-                }
-                .navigationTitle("新建小说项目")
-                .toolbar {
-                    ToolbarItem(placement: .cancellationAction) {
-                        Button("取消") { isNewProjectSheetOpen = false }
-                    }
-                    ToolbarItem(placement: .confirmationAction) {
-                        Button("创建") {
-                            let name = newProjectName.trimmingCharacters(in: .whitespacesAndNewlines)
-                            newProjectName = ""
-                            isNewProjectSheetOpen = false
-                            Task {
-                                _ = try? await connection.createProject(name: name)
-                            }
-                        }
-                        .disabled(newProjectName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                    }
-                }
-            }
-        }
-    }
-
-    private var currentConvTitle: String {
-        if let cid = connection.activeConversationId,
-           let found = connection.conversations.first(where: { $0.id == cid }) {
-            return found.title
-        }
-        return "新对话"
-    }
-
-    @ViewBuilder
-    private func drawerView(p: AntigravityPalette) -> some View {
         VStack(alignment: .leading, spacing: 0) {
             HStack {
                 Text("小说项目与对话")
@@ -171,7 +91,10 @@ struct AGYChatRootView: View {
                     ForEach(connection.projects) { proj in
                         Button {
                             connection.selectedProjectId = proj.id
-                            Task { await connection.refreshConversations(projectId: proj.id) }
+                            Task {
+                                await connection.refreshConversations(projectId: proj.id)
+                                await connection.refreshChapters(projectId: proj.id)
+                            }
                         } label: {
                             HStack {
                                 Image(systemName: connection.selectedProjectId == proj.id ? "folder.fill" : "folder")
@@ -205,7 +128,7 @@ struct AGYChatRootView: View {
                             Button("+ 新建") {
                                 Task {
                                     _ = await connection.createConversation(projectId: pid)
-                                    withAnimation { isDrawerOpen = false }
+                                    withAnimation { isOpen = false }
                                 }
                             }
                             .font(.caption.weight(.semibold))
@@ -220,7 +143,7 @@ struct AGYChatRootView: View {
                             if let pid = connection.selectedProjectId {
                                 Task { await connection.loadConversationHistory(projectId: pid, convId: conv.id) }
                             }
-                            withAnimation { isDrawerOpen = false }
+                            withAnimation { isOpen = false }
                         } label: {
                             HStack {
                                 Image(systemName: "bubble.left")
@@ -256,6 +179,7 @@ struct AGYChatRootView: View {
                 Spacer()
                 Button("断开") {
                     connection.disconnectAndClear()
+                    isOpen = false
                 }
                 .font(.caption)
                 .foregroundColor(p.danger)
@@ -264,5 +188,31 @@ struct AGYChatRootView: View {
             .background(p.bgSurface)
         }
         .background(p.bgCanvas)
+        .sheet(isPresented: $isNewProjectSheetOpen) {
+            NavigationStack {
+                Form {
+                    Section("小说名称（将自动创建正文、设定、文风文件夹）") {
+                        TextField("例如：我的新书", text: $newProjectName)
+                    }
+                }
+                .navigationTitle("新建小说项目")
+                .toolbar {
+                    ToolbarItem(placement: .cancellationAction) {
+                        Button("取消") { isNewProjectSheetOpen = false }
+                    }
+                    ToolbarItem(placement: .confirmationAction) {
+                        Button("创建") {
+                            let name = newProjectName.trimmingCharacters(in: .whitespacesAndNewlines)
+                            newProjectName = ""
+                            isNewProjectSheetOpen = false
+                            Task {
+                                _ = try? await connection.createProject(name: name)
+                            }
+                        }
+                        .disabled(newProjectName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    }
+                }
+            }
+        }
     }
 }
