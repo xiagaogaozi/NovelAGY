@@ -1,5 +1,6 @@
 import PhotosUI
 import SwiftUI
+import UIKit
 import UniformTypeIdentifiers
 
 struct ChatComposerView: View {
@@ -12,10 +13,11 @@ struct ChatComposerView: View {
     @State private var inputText = ""
     @State private var pendingAttachments: [UploadedAttachment] = []
     @State private var selectedPhotoItems: [PhotosPickerItem] = []
-    @State private var isAttachmentDialogPresented = false
+    @State private var showAttachTray = false
     @State private var isPhotoPickerPresented = false
-    @State private var isFileImporterPresented = false
+    @State private var isDocumentPickerPresented = false
     @State private var isUploading = false
+    @State private var uploadStatusText = "上传中..."
     @State private var uploadError: String?
 
     private let efforts = ["low", "medium", "high"]
@@ -31,7 +33,7 @@ struct ChatComposerView: View {
                     Text(uploadError)
                         .font(.caption)
                         .foregroundColor(p.danger)
-                        .lineLimit(2)
+                        .lineLimit(3)
                     Spacer()
                     Button {
                         self.uploadError = nil
@@ -82,7 +84,7 @@ struct ChatComposerView: View {
                         if isUploading {
                             HStack(spacing: 6) {
                                 ProgressView().scaleEffect(0.75)
-                                Text("上传中...")
+                                Text(uploadStatusText)
                                     .font(.caption)
                                     .foregroundColor(p.textSecondary)
                             }
@@ -122,6 +124,39 @@ struct ChatComposerView: View {
                 }
             }
 
+            if showAttachTray {
+                HStack(spacing: 10) {
+                    Button {
+                        showAttachTray = false
+                        isPhotoPickerPresented = true
+                    } label: {
+                        Label("相册图片", systemImage: "photo")
+                            .font(.caption.weight(.medium))
+                            .foregroundColor(p.textPrimary)
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 8)
+                            .background(p.bgElevated)
+                            .clipShape(Capsule())
+                    }
+
+                    Button {
+                        showAttachTray = false
+                        isDocumentPickerPresented = true
+                    } label: {
+                        Label("文件 / ZIP", systemImage: "folder")
+                            .font(.caption.weight(.medium))
+                            .foregroundColor(p.textPrimary)
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 8)
+                            .background(p.bgElevated)
+                            .clipShape(Capsule())
+                    }
+
+                    Spacer()
+                }
+                .transition(.move(edge: .bottom).combined(with: .opacity))
+            }
+
             VStack(spacing: 8) {
                 TextField("向 Antigravity 下达创作或改稿指令...", text: $inputText, axis: .vertical)
                     .lineLimit(1...6)
@@ -132,11 +167,13 @@ struct ChatComposerView: View {
                 HStack(spacing: 10) {
                     Button {
                         uploadError = nil
-                        isAttachmentDialogPresented = true
+                        withAnimation(.easeOut(duration: 0.18)) {
+                            showAttachTray.toggle()
+                        }
                     } label: {
-                        Image(systemName: "plus.circle.fill")
+                        Image(systemName: showAttachTray ? "xmark.circle.fill" : "plus.circle.fill")
                             .font(.title3)
-                            .foregroundColor(p.textSecondary)
+                            .foregroundColor(showAttachTray ? p.accent : p.textSecondary)
                     }
 
                     Menu {
@@ -218,35 +255,30 @@ struct ChatComposerView: View {
         .padding(.horizontal, 12)
         .padding(.vertical, 8)
         .background(p.bgSurface)
-        .confirmationDialog("添加附件", isPresented: $isAttachmentDialogPresented, titleVisibility: .visible) {
-            Button("选择图片") {
-                isPhotoPickerPresented = true
-            }
-            Button("选择文件 (TXT / ZIP / JSON / PDF)") {
-                isFileImporterPresented = true
-            }
-            Button("取消", role: .cancel) {}
-        }
-        .photosPicker(
-            isPresented: $isPhotoPickerPresented,
-            selection: $selectedPhotoItems,
-            maxSelectionCount: 4,
-            matching: .images
+        // 挂载在不同子视图层上，彻底避免 SwiftUI presentation 槽位冲突
+        .background(
+            Color.clear
+                .photosPicker(
+                    isPresented: $isPhotoPickerPresented,
+                    selection: $selectedPhotoItems,
+                    maxSelectionCount: 4,
+                    matching: .images
+                )
         )
         .onChange(of: selectedPhotoItems) { items in
             Task { await handlePickedPhotos(items) }
         }
-        .fileImporter(
-            isPresented: $isFileImporterPresented,
-            allowedContentTypes: [.item],
-            allowsMultipleSelection: true
-        ) { result in
-            switch result {
-            case .success(let urls):
-                Task { await handlePickedFiles(urls) }
-            case .failure(let err):
-                uploadError = "选择文件失败：\(err.localizedDescription)"
-            }
+        .sheet(isPresented: $isDocumentPickerPresented) {
+            DocumentPickerRepresentable(
+                onPicked: { copiedURLs in
+                    isDocumentPickerPresented = false
+                    Task { await handleCopiedFiles(copiedURLs) }
+                },
+                onCancelled: {
+                    isDocumentPickerPresented = false
+                }
+            )
+            .ignoresSafeArea()
         }
     }
 
@@ -284,12 +316,14 @@ struct ChatComposerView: View {
     }
 
     private func handlePickedPhotos(_ items: [PhotosPickerItem]) async {
+        guard !items.isEmpty else { return }
         guard let pid = connection.selectedProjectId else {
             uploadError = "请先选择一个小说项目"
+            selectedPhotoItems = []
             return
         }
-        guard !items.isEmpty else { return }
         isUploading = true
+        uploadStatusText = "上传图片..."
         uploadError = nil
         defer {
             isUploading = false
@@ -308,7 +342,8 @@ struct ChatComposerView: View {
         }
     }
 
-    private func handlePickedFiles(_ urls: [URL]) async {
+    private func handleCopiedFiles(_ urls: [URL]) async {
+        guard !urls.isEmpty else { return }
         guard let pid = connection.selectedProjectId else {
             uploadError = "请先选择一个小说项目"
             return
@@ -317,35 +352,68 @@ struct ChatComposerView: View {
         uploadError = nil
         defer { isUploading = false }
         for url in urls {
-            let scoped = url.startAccessingSecurityScopedResource()
-            defer { if scoped { url.stopAccessingSecurityScopedResource() } }
+            let name = url.lastPathComponent
+            uploadStatusText = "正在上传 \(name)..."
             do {
-                let data = try readCoordinatedFileData(from: url)
-                let uploaded = try await connection.uploadAttachment(projectId: pid, fileName: url.lastPathComponent, data: data)
+                let data = try Data(contentsOf: url)
+                let uploaded = try await connection.uploadAttachment(projectId: pid, fileName: name, data: data)
                 pendingAttachments.append(uploaded)
             } catch {
-                uploadError = "\(url.lastPathComponent) 上传失败：\(error.localizedDescription)"
+                uploadError = "\(name) 上传失败：\(error.localizedDescription)"
             }
+            try? FileManager.default.removeItem(at: url)
         }
     }
+}
 
-    private func readCoordinatedFileData(from url: URL) throws -> Data {
-        var readErr: NSError?
-        var fileData: Data?
-        var innerErr: Error?
-        let coordinator = NSFileCoordinator()
-        coordinator.coordinate(readingItemAt: url, options: .withoutChanges, error: &readErr) { coordinatedURL in
-            do {
-                fileData = try Data(contentsOf: coordinatedURL)
-            } catch {
-                innerErr = error
+private struct DocumentPickerRepresentable: UIViewControllerRepresentable {
+    let onPicked: ([URL]) -> Void
+    let onCancelled: () -> Void
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(onPicked: onPicked, onCancelled: onCancelled)
+    }
+
+    func makeUIViewController(context: Context) -> UIDocumentPickerViewController {
+        // asCopy: true 让系统自动将任意文件/ZIP 复制进沙盒，避开 security-scoped 权限卡顿与回调丢失
+        let picker = UIDocumentPickerViewController(forOpeningContentTypes: [.item], asCopy: true)
+        picker.allowsMultipleSelection = true
+        picker.delegate = context.coordinator
+        return picker
+    }
+
+    func updateUIViewController(_ uiViewController: UIDocumentPickerViewController, context: Context) {}
+
+    final class Coordinator: NSObject, UIDocumentPickerDelegate {
+        let onPicked: ([URL]) -> Void
+        let onCancelled: () -> Void
+
+        init(onPicked: @escaping ([URL]) -> Void, onCancelled: @escaping () -> Void) {
+            self.onPicked = onPicked
+            self.onCancelled = onCancelled
+        }
+
+        func documentPicker(_ controller: UIDocumentPickerViewController, didPickDocumentsAt urls: [URL]) {
+            // 再拷贝一份到受控临时目录，防止 picker 销毁后清理原临时路径
+            var safeCopies: [URL] = []
+            let fm = FileManager.default
+            for url in urls {
+                let dst = fm.temporaryDirectory.appendingPathComponent("\(UUID().uuidString)_\(url.lastPathComponent)")
+                do {
+                    if fm.fileExists(atPath: dst.path) {
+                        try fm.removeItem(at: dst)
+                    }
+                    try fm.copyItem(at: url, to: dst)
+                    safeCopies.append(dst)
+                } catch {
+                    safeCopies.append(url)
+                }
             }
+            onPicked(safeCopies)
         }
-        if let readErr { throw readErr }
-        if let innerErr { throw innerErr }
-        guard let fileData else {
-            throw NSError(domain: "NovelAGY", code: -1, userInfo: [NSLocalizedDescriptionKey: "无法读取文件内容"])
+
+        func documentPickerWasCancelled(_ controller: UIDocumentPickerViewController) {
+            onCancelled()
         }
-        return fileData
     }
 }

@@ -7,5 +7,5 @@ novels/
 ios/NovelAGY.xcodeproj/
 ios/build/
 ios/ipa_stage/
-ios/*.ipa
+*.ipa
 .DS_Store

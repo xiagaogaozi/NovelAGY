@@ -21,8 +21,8 @@ private struct RootContainerView: View {
 
     @State private var activeScreen: ActiveScreen = .chat
     @State private var showOverlay = false
-    @State private var isDrawerOpen = false
-    @State private var isChapterListOpen = false
+    @State private var isProjectDrawerOpen = false
+    @State private var isChapterDrawerOpen = false
     @State private var isSettingsOpen = false
     @State private var isBookshelfOpen = false
 
@@ -103,40 +103,53 @@ private struct RootContainerView: View {
                         .zIndex(10)
                 }
 
-                // 侧边小说项目与对话抽屉
-                if isDrawerOpen {
+                // 侧边小说项目与对话抽屉（仅 AGY 对话页使用）
+                if isProjectDrawerOpen {
                     Color.black.opacity(0.45)
                         .ignoresSafeArea()
                         .onTapGesture {
                             withAnimation(.easeOut(duration: 0.2)) {
-                                isDrawerOpen = false
+                                isProjectDrawerOpen = false
                             }
                         }
                         .zIndex(20)
 
-                    ProjectConversationDrawer(isOpen: $isDrawerOpen)
+                    ProjectConversationDrawer(isOpen: $isProjectDrawerOpen)
                         .frame(width: 295)
                         .transition(.move(edge: .leading))
                         .zIndex(21)
                 }
-            }
-            .background(p.bgCanvas.ignoresSafeArea())
-            .sheet(isPresented: $isChapterListOpen) {
-                ChapterDrawerSheet(
-                    projectName: connection.selectedProjectId ?? "小说",
-                    chapters: connection.chapters,
-                    currentChapterId: readerBridge.currentChapterId
-                ) { ch in
-                    if activeScreen == .reader,
-                       let idx = connection.chapters.firstIndex(where: { $0.id == ch.id }) {
-                        requestedChapterIndex = idx
-                    } else {
-                        targetChapterHint = ch.id
-                        activeScreen = .reader
+
+                // 侧边章节目录抽屉（仅小说阅读页使用，与项目抽屉样式与滑出方向完全一致）
+                if isChapterDrawerOpen {
+                    Color.black.opacity(0.45)
+                        .ignoresSafeArea()
+                        .onTapGesture {
+                            withAnimation(.easeOut(duration: 0.2)) {
+                                isChapterDrawerOpen = false
+                            }
+                        }
+                        .zIndex(20)
+
+                    ChapterSidebarDrawer(
+                        isOpen: $isChapterDrawerOpen,
+                        projectName: connection.selectedProjectId ?? "小说",
+                        chapters: connection.chapters,
+                        currentChapterId: readerBridge.currentChapterId
+                    ) { ch in
+                        if let idx = connection.chapters.firstIndex(where: { $0.id == ch.id }) {
+                            requestedChapterIndex = idx
+                        } else {
+                            targetChapterHint = ch.id
+                        }
+                        showOverlay = false
                     }
-                    showOverlay = false
+                    .frame(width: 295)
+                    .transition(.move(edge: .leading))
+                    .zIndex(21)
                 }
             }
+            .background(p.bgCanvas.ignoresSafeArea())
             .sheet(isPresented: $isSettingsOpen) {
                 ReaderSettingsSheet()
             }
@@ -155,17 +168,27 @@ private struct RootContainerView: View {
     @ViewBuilder
     private func unifiedReaderOverlay(p: AntigravityPalette) -> some View {
         VStack(spacing: 0) {
-            // 悬浮顶栏
+            // 悬浮顶栏：左边为 AGY 对话 / 小说阅读切换按钮，中间为小说与当前标题，右边留空
             HStack(spacing: 12) {
                 Button {
-                    withAnimation(.spring(response: 0.28, dampingFraction: 0.88)) {
+                    withAnimation(.easeInOut(duration: 0.2)) {
+                        activeScreen = (activeScreen == .chat) ? .reader : .chat
                         showOverlay = false
-                        isDrawerOpen = true
+                        isProjectDrawerOpen = false
+                        isChapterDrawerOpen = false
                     }
                 } label: {
-                    Image(systemName: "line.3.horizontal")
-                        .font(.title3)
-                        .foregroundColor(p.textPrimary)
+                    HStack(spacing: 5) {
+                        Image(systemName: activeScreen == .chat ? "book.pages" : "sparkles")
+                            .font(.subheadline.weight(.semibold))
+                        Text(activeScreen == .chat ? "小说阅读" : "AGY 对话")
+                            .font(.subheadline.weight(.medium))
+                    }
+                    .foregroundColor(p.accent)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 6)
+                    .background(p.bgElevated)
+                    .clipShape(Capsule())
                 }
 
                 VStack(alignment: .leading, spacing: 2) {
@@ -185,29 +208,6 @@ private struct RootContainerView: View {
                 }
 
                 Spacer()
-
-                if activeScreen == .chat {
-                    Button {
-                        if let pid = connection.selectedProjectId {
-                            Task {
-                                _ = await connection.createConversation(projectId: pid)
-                                showOverlay = false
-                            }
-                        }
-                    } label: {
-                        Image(systemName: "square.and.pencil")
-                            .font(.body)
-                            .foregroundColor(p.accent)
-                    }
-                }
-
-                Button {
-                    theme.toggleMode()
-                } label: {
-                    Image(systemName: theme.mode == .dark ? "sun.max" : "moon.stars")
-                        .font(.body)
-                        .foregroundColor(p.textPrimary)
-                }
             }
             .padding(.horizontal, 16)
             .padding(.vertical, 12)
@@ -262,48 +262,101 @@ private struct RootContainerView: View {
                     .foregroundColor(p.textPrimary)
                 }
 
-                HStack {
-                    Button {
-                        if let pid = connection.selectedProjectId {
-                            Task { await connection.refreshChapters(projectId: pid) }
+                if activeScreen == .reader {
+                    // 小说阅读页底栏：章节列表（仅小说页显示） | 切换小说 | 排版设置 | 日夜模式
+                    HStack {
+                        Button {
+                            if let pid = connection.selectedProjectId {
+                                Task { await connection.refreshChapters(projectId: pid) }
+                            }
+                            withAnimation(.spring(response: 0.28, dampingFraction: 0.88)) {
+                                showOverlay = false
+                                isChapterDrawerOpen = true
+                            }
+                        } label: {
+                            overlayTabItem(icon: "list.bullet", title: "章节列表")
                         }
-                        isChapterListOpen = true
-                    } label: {
-                        overlayTabItem(icon: "list.bullet", title: "章节列表")
-                    }
 
-                    Spacer()
+                        Spacer()
 
-                    Button {
-                        withAnimation(.easeInOut(duration: 0.2)) {
-                            activeScreen = (activeScreen == .chat) ? .reader : .chat
-                            showOverlay = false
+                        Button {
+                            isBookshelfOpen = true
+                        } label: {
+                            overlayTabItem(icon: "books.vertical", title: "切换小说")
                         }
-                    } label: {
-                        overlayTabItem(
-                            icon: activeScreen == .chat ? "book.pages" : "sparkles",
-                            title: activeScreen == .chat ? "小说阅读" : "AGY 对话"
-                        )
+
+                        Spacer()
+
+                        Button {
+                            isSettingsOpen = true
+                        } label: {
+                            overlayTabItem(icon: "textformat.size", title: "排版设置")
+                        }
+
+                        Spacer()
+
+                        Button {
+                            theme.toggleMode()
+                        } label: {
+                            overlayTabItem(
+                                icon: theme.mode == .dark ? "sun.max" : "moon.stars",
+                                title: theme.mode == .dark ? "白天模式" : "黑夜模式"
+                            )
+                        }
                     }
+                    .foregroundColor(p.textPrimary)
+                    .padding(.horizontal, 12)
+                } else {
+                    // AGY 对话页底栏：项目与对话（仅AGY页显示，占原章节列表位） | 新建对话 | 同步刷新 | 日夜模式
+                    HStack {
+                        Button {
+                            withAnimation(.spring(response: 0.28, dampingFraction: 0.88)) {
+                                showOverlay = false
+                                isProjectDrawerOpen = true
+                            }
+                        } label: {
+                            overlayTabItem(icon: "folder", title: "项目与对话")
+                        }
 
-                    Spacer()
+                        Spacer()
 
-                    Button {
-                        isBookshelfOpen = true
-                    } label: {
-                        overlayTabItem(icon: "books.vertical", title: "切换小说")
+                        Button {
+                            if let pid = connection.selectedProjectId {
+                                Task {
+                                    _ = await connection.createConversation(projectId: pid)
+                                    showOverlay = false
+                                }
+                            }
+                        } label: {
+                            overlayTabItem(icon: "plus.bubble", title: "新建对话")
+                        }
+
+                        Spacer()
+
+                        Button {
+                            Task {
+                                await connection.connectAndBootstrap()
+                                await connection.refreshModels(force: true)
+                                showOverlay = false
+                            }
+                        } label: {
+                            overlayTabItem(icon: "arrow.clockwise", title: "同步刷新")
+                        }
+
+                        Spacer()
+
+                        Button {
+                            theme.toggleMode()
+                        } label: {
+                            overlayTabItem(
+                                icon: theme.mode == .dark ? "sun.max" : "moon.stars",
+                                title: theme.mode == .dark ? "白天模式" : "黑夜模式"
+                            )
+                        }
                     }
-
-                    Spacer()
-
-                    Button {
-                        isSettingsOpen = true
-                    } label: {
-                        overlayTabItem(icon: "textformat.size", title: "排版设置")
-                    }
+                    .foregroundColor(p.textPrimary)
+                    .padding(.horizontal, 12)
                 }
-                .foregroundColor(p.textPrimary)
-                .padding(.horizontal, 12)
             }
             .padding(.horizontal, 16)
             .padding(.vertical, 14)

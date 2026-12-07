@@ -230,10 +230,10 @@ struct ReaderSettingsSheet: View {
     }
 }
 
-struct ChapterDrawerSheet: View {
+struct ChapterSidebarDrawer: View {
     @EnvironmentObject var theme: ThemeManager
-    @Environment(\.dismiss) private var dismiss
 
+    @Binding var isOpen: Bool
     let projectName: String
     let chapters: [ChapterSummary]
     let currentChapterId: String?
@@ -241,39 +241,83 @@ struct ChapterDrawerSheet: View {
 
     var body: some View {
         let p = theme.palette
-        NavigationStack {
-            List(chapters) { ch in
+        VStack(alignment: .leading, spacing: 0) {
+            HStack {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("章节目录")
+                        .font(.headline)
+                        .foregroundColor(p.textPrimary)
+                    Text("《\(projectName)》· 共 \(chapters.count) 章")
+                        .font(.caption)
+                        .foregroundColor(p.textSecondary)
+                        .lineLimit(1)
+                }
+                Spacer()
                 Button {
-                    onSelect(ch)
-                    dismiss()
+                    withAnimation(.easeOut(duration: 0.2)) {
+                        isOpen = false
+                    }
                 } label: {
-                    HStack {
-                        VStack(alignment: .leading, spacing: 4) {
-                            Text(ch.title)
-                                .font(.body)
-                                .foregroundColor(ch.id == currentChapterId ? p.accent : p.textPrimary)
-                            Text("\(ch.charCount) 字")
-                                .font(.caption)
-                                .foregroundColor(p.textSecondary)
-                        }
-                        Spacer()
-                        if ch.id == currentChapterId {
-                            Image(systemName: "checkmark")
-                                .foregroundColor(p.accent)
+                    Image(systemName: "xmark")
+                        .font(.subheadline)
+                        .foregroundColor(p.textSecondary)
+                }
+            }
+            .padding(16)
+            .background(p.bgSurface)
+
+            Divider().background(p.borderSubtle)
+
+            if chapters.isEmpty {
+                VStack(spacing: 8) {
+                    Spacer()
+                    Text("暂无 TXT 章节")
+                        .font(.subheadline)
+                        .foregroundColor(p.textSecondary)
+                    Spacer()
+                }
+                .frame(maxWidth: .infinity)
+            } else {
+                ScrollView {
+                    LazyVStack(alignment: .leading, spacing: 6) {
+                        ForEach(chapters) { ch in
+                            let isCurrent = ch.id == currentChapterId
+                            Button {
+                                onSelect(ch)
+                                withAnimation(.easeOut(duration: 0.2)) {
+                                    isOpen = false
+                                }
+                            } label: {
+                                HStack {
+                                    VStack(alignment: .leading, spacing: 3) {
+                                        Text(ch.title)
+                                            .font(.subheadline.weight(isCurrent ? .semibold : .regular))
+                                            .foregroundColor(isCurrent ? p.accent : p.textPrimary)
+                                            .lineLimit(2)
+                                            .multilineTextAlignment(.leading)
+                                        Text("\(ch.charCount) 字")
+                                            .font(.caption2)
+                                            .foregroundColor(p.textSecondary)
+                                    }
+                                    Spacer()
+                                    if isCurrent {
+                                        Image(systemName: "checkmark")
+                                            .font(.caption.weight(.bold))
+                                            .foregroundColor(p.accent)
+                                    }
+                                }
+                                .padding(.horizontal, 14)
+                                .padding(.vertical, 10)
+                                .background(isCurrent ? p.bgElevated : Color.clear)
+                                .clipShape(RoundedRectangle(cornerRadius: 10))
+                            }
+                            .padding(.horizontal, 8)
                         }
                     }
-                }
-                .listRowBackground(p.bgSurface)
-            }
-            .scrollContentBackground(.hidden)
-            .background(p.bgCanvas)
-            .navigationTitle("《\(projectName)》目录")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
-                    Button("关闭") { dismiss() }
+                    .padding(.vertical, 10)
                 }
             }
         }
+        .background(p.bgCanvas)
     }
 }
