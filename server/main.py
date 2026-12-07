@@ -77,28 +77,80 @@ class ConnectionHub:
                 await self.remove(ws)
 
 
+import ipaddress
+import psutil
+
+
+def _is_virtual_iface(name: str) -> bool:
+    lower = name.lower()
+    virtual_keywords = (
+        "meta",
+        "clash",
+        "mihomo",
+        "sing-box",
+        "tun",
+        "tap",
+        "tailscale",
+        "radmin",
+        "vethernet",
+        "wsl",
+        "hyper-v",
+        "vmware",
+        "virtualbox",
+        "docker",
+        "loopback",
+        "bluetooth",
+        "蓝牙",
+    )
+    return any(k in lower for k in virtual_keywords)
+
+
 def get_lan_ip() -> str:
-    """探测本机局域网 IPv4 地址。"""
+    """探测本机真实局域网 IPv4 地址（排除 Clash/TUN/WSL/Tailscale 等虚拟网卡）。"""
+    candidates: list[tuple[int, str]] = []
+    for iface_name, addrs in psutil.net_if_addrs().items():
+        if _is_virtual_iface(iface_name):
+            continue
+        for addr in addrs:
+            if addr.family != socket.AF_INET:
+                continue
+            ip_str = addr.address
+            try:
+                ip_obj = ipaddress.IPv4Address(ip_str)
+            except ValueError:
+                continue
+            if ip_obj.is_loopback or ip_obj.is_link_local or ip_str.startswith("198.18."):
+                continue
+            if ip_str.startswith("192.168."):
+                priority = 0
+            elif ip_str.startswith("10."):
+                priority = 1
+            elif ip_obj.is_private:
+                priority = 2
+            else:
+                priority = 3
+            if "wlan" in iface_name.lower() or "wi-fi" in iface_name.lower() or "以太网" in iface_name.lower():
+                priority -= 1
+            candidates.append((priority, ip_str))
+
+    if candidates:
+        candidates.sort(key=lambda x: x[0])
+        return candidates[0][1]
+
     try:
         with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
             s.connect(("8.8.8.8", 80))
             ip = s.getsockname()[0]
-            if ip and not ip.startswith("127."):
+            if ip and not ip.startswith("127.") and not ip.startswith("198.18."):
                 return ip
-    except OSError:
-        pass
-    try:
-        ip = socket.gethostbyname(socket.gethostname())
-        if ip:
-            return ip
     except OSError:
         pass
     return "127.0.0.1"
 
 
-def print_pairing_qr(config: ServerConfig) -> None:
+def print_pairing_qr(config: ServerConfig, advertise_ip: str | None = None) -> None:
     """在终端打印扫码配对二维码。"""
-    ip = get_lan_ip()
+    ip = advertise_ip or get_lan_ip()
     payload = json.dumps(
         {
             "host": ip,
