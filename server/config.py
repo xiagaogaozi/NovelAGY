@@ -10,7 +10,7 @@ from pydantic import BaseModel
 
 BASE_DIR = Path(__file__).resolve().parent
 TOKEN_FILE = BASE_DIR / ".pairing_token"
-DEFAULT_NOVELS_ROOT = Path(r"D:\下载\写小说")
+DEFAULT_NOVELS_ROOT = BASE_DIR.parent / "novels"
 
 
 def load_or_create_token(reset: bool = False) -> str:

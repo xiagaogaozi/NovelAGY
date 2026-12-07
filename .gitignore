@@ -3,6 +3,7 @@ __pycache__/
 .pytest_cache/
 server/.pairing_token
 server/.venv/
+novels/
 ios/NovelAGY.xcodeproj/
 ios/build/
 ios/ipa_stage/
