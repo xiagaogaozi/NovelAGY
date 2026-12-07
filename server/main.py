@@ -537,17 +537,32 @@ def create_app(config: ServerConfig | None = None, backend: Any | None = None) -
     return app
 
 
+def pick_available_port(host: str, preferred_port: int, max_tries: int = 20) -> int:
+    """若首选端口被占用（如 Tailscale/WSL 占用），自动顺延寻找可用端口。"""
+    for offset in range(max_tries):
+        candidate = preferred_port + offset
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+            try:
+                s.bind((host, candidate))
+                return candidate
+            except OSError:
+                continue
+    return preferred_port
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="NovelAGY 电脑端 Bridge 服务")
     parser.add_argument("--root", type=Path, default=None, help="小说根目录")
-    parser.add_argument("--port", type=int, default=8765, help="监听端口")
+    parser.add_argument("--port", type=int, default=18765, help="监听端口")
     parser.add_argument("--reset-token", action="store_true", help="重置配对 Token")
     args = parser.parse_args()
 
     token = load_or_create_token(reset=args.reset_token)
+    base_cfg = ServerConfig()
+    actual_port = pick_available_port(base_cfg.host, args.port)
     cfg = ServerConfig(
-        novels_root=args.root or ServerConfig().novels_root,
-        port=args.port,
+        novels_root=args.root or base_cfg.novels_root,
+        port=actual_port,
         pairing_token=token,
     )
     print_pairing_qr(cfg)

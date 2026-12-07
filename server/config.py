@@ -37,7 +37,7 @@ class ServerConfig(BaseModel):
         "node_modules",
     }
     host: str = os.environ.get("NOVELAGY_HOST", "0.0.0.0")
-    port: int = int(os.environ.get("NOVELAGY_PORT", "8765"))
+    port: int = int(os.environ.get("NOVELAGY_PORT", "18765"))
     pairing_token: str = os.environ.get("NOVELAGY_TOKEN", "")
     agy_bin: str = os.environ.get("NOVELAGY_AGY_BIN", "agy")
     default_model: str = os.environ.get("NOVELAGY_MODEL", "flash")
