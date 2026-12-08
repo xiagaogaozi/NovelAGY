@@ -7,6 +7,7 @@ import asyncio
 import json
 import shutil
 import socket
+import sys
 import time
 import uuid
 from contextlib import asynccontextmanager
@@ -174,6 +175,17 @@ def build_pairing_qr_svg(config: ServerConfig) -> tuple[str, dict[str, Any]]:
     return svg_str, info
 
 
+def _ensure_utf8_stdio() -> None:
+    """确保 Windows 管道模式下 stdout/stderr 使用 UTF-8 且不因字符编码崩溃。"""
+    for stream in (sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if callable(reconfigure):
+            try:
+                reconfigure(encoding="utf-8", errors="replace")
+            except Exception:
+                pass
+
+
 def print_pairing_qr(config: ServerConfig, advertise_ip: str | None = None) -> None:
     """在终端打印扫码配对二维码。"""
     ip = advertise_ip or get_lan_ip()
@@ -189,14 +201,17 @@ def print_pairing_qr(config: ServerConfig, advertise_ip: str | None = None) -> N
     qr = qrcode.QRCode(border=1)
     qr.add_data(payload)
     qr.make(fit=True)
-    print("\n" + "=" * 54)
-    print("  NovelAGY 电脑端 Bridge 已就绪 — 请用 iPhone App 扫码连接")
-    print("=" * 54)
-    qr.print_ascii(invert=True)
-    print(f"局域网地址 : http://{ip}:{config.port}")
-    print(f"配对 Token : {config.pairing_token}")
-    print(f"小说根目录 : {config.novels_root}")
-    print("=" * 54 + "\n")
+    try:
+        print("\n" + "=" * 54)
+        print("  NovelAGY 电脑端 Bridge 已就绪 — 请用 iPhone App 扫码连接")
+        print("=" * 54)
+        qr.print_ascii(invert=True)
+        print(f"局域网地址 : http://{ip}:{config.port}")
+        print(f"配对 Token : {config.pairing_token}")
+        print(f"小说根目录 : {config.novels_root}")
+        print("=" * 54 + "\n")
+    except UnicodeEncodeError:
+        print(f"NovelAGY Bridge ready at http://{ip}:{config.port}")
 
 
 def create_app(config: ServerConfig | None = None, backend: Any | None = None) -> FastAPI:
@@ -711,10 +726,12 @@ def pick_available_port(host: str, preferred_port: int, max_tries: int = 20) -> 
 
 
 def main() -> None:
+    _ensure_utf8_stdio()
     parser = argparse.ArgumentParser(description="NovelAGY 电脑端 Bridge 服务")
     parser.add_argument("--root", type=Path, default=None, help="小说根目录")
     parser.add_argument("--port", type=int, default=18765, help="监听端口")
     parser.add_argument("--reset-token", action="store_true", help="重置配对 Token")
+    parser.add_argument("--no-qr", action="store_true", help="跳过终端 ASCII 二维码打印（由插件界面展示）")
     args = parser.parse_args()
 
     token = load_or_create_token(reset=args.reset_token)
@@ -725,7 +742,8 @@ def main() -> None:
         port=actual_port,
         pairing_token=token,
     )
-    print_pairing_qr(cfg)
+    if not args.no_qr:
+        print_pairing_qr(cfg)
     app = create_app(cfg)
     uvicorn.run(app, host=cfg.host, port=cfg.port, log_level="info")
 

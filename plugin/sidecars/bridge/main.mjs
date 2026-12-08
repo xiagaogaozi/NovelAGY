@@ -15,6 +15,7 @@ let bridgeProc = null;
 let bridgePort = PREFERRED_PORT;
 let lastStartError = '';
 let manualStopped = false;
+let stderrTail = '';
 
 function resolveServerDir() {
   if (process.env.NOVELAGY_SERVER_DIR && existsSync(join(process.env.NOVELAGY_SERVER_DIR, 'main.py'))) {
@@ -65,28 +66,50 @@ async function startBridgeProcess() {
 
   manualStopped = false;
   lastStartError = '';
+  stderrTail = '';
 
   if (!bridgeProc || bridgeProc.exitCode !== null) {
-    bridgeProc = spawn('python', ['main.py', '--port', String(PREFERRED_PORT)], {
+    const proc = spawn('python', ['main.py', '--port', String(PREFERRED_PORT), '--no-qr'], {
       cwd: serverDir,
       windowsHide: true,
+      env: {
+        ...process.env,
+        PYTHONIOENCODING: 'utf-8',
+        PYTHONUTF8: '1',
+      },
       stdio: ['ignore', 'pipe', 'pipe'],
     });
-    bridgeProc.stderr?.on('data', (chunk) => {
-      const text = String(chunk || '').trim();
-      if (text.includes('ERROR:') || text.includes('Traceback')) {
-        lastStartError = text.slice(0, 300);
+    bridgeProc = proc;
+    proc.stderr?.on('data', (chunk) => {
+      const text = Buffer.isBuffer(chunk) ? chunk.toString('utf8') : String(chunk || '');
+      if (!text.trim()) return;
+      stderrTail = `${stderrTail}\n${text}`.trim().slice(-1200);
+      if (stderrTail.includes('Traceback') || stderrTail.includes('ERROR:') || stderrTail.includes('Error')) {
+        lastStartError = stderrTail.slice(-400);
       }
     });
-    bridgeProc.on('exit', () => {
-      bridgeProc = null;
+    proc.on('error', (err) => {
+      lastStartError = `无法启动 Python 服务: ${err?.message || String(err)}`;
+      if (bridgeProc === proc) bridgeProc = null;
+    });
+    proc.on('exit', (code) => {
+      if (code && code !== 0 && !manualStopped && !lastStartError) {
+        lastStartError = stderrTail.slice(-400) || `服务异常退出 (code ${code})`;
+      }
+      if (bridgeProc === proc) bridgeProc = null;
     });
   }
 
   for (let i = 0; i < 20; i += 1) {
     await new Promise((r) => setTimeout(r, 300));
     const info = await detectRunningServer();
-    if (info) return info;
+    if (info) {
+      lastStartError = '';
+      return info;
+    }
+    if (!bridgeProc) {
+      break;
+    }
   }
   return null;
 }
