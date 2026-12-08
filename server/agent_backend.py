@@ -75,6 +75,35 @@ def build_novel_prompt(
     return "\n\n".join(parts)
 
 
+def build_history_recovery_prompt(
+    base_prompt: str,
+    project_name: str,
+    project_dir: Path,
+    history_messages: list[dict[str, Any]],
+    max_messages: int = 8,
+) -> str:
+    """当 ACP 旧会话因服务重启或过期失效时，注入项目上下文与最近几轮对话摘要实现无缝续聊。"""
+    snippets: list[str] = []
+    for item in history_messages[-max_messages:]:
+        role = str(item.get("role") or "")
+        text = str(item.get("text") or "").strip()
+        if not text or text.startswith("⚠️"):
+            continue
+        label = "用户" if role == "user" else "助手"
+        if len(text) > 600:
+            text = text[:600] + "...(已截断)"
+        snippets.append(f"{label}：{text}")
+
+    header = (
+        f"[会话自动续接上下文]\n"
+        f"当前小说：《{project_name}》（工作目录：{project_dir}）。\n"
+        f"说明：本机 Antigravity 进程曾重启导致旧会话句柄失效，以下是本对话此前最近几轮记录，请无缝承接继续完成用户的最新指令。"
+    )
+    if snippets:
+        header += "\n\n" + "\n".join(snippets)
+    return f"{header}\n\n[用户最新指令]\n{base_prompt}"
+
+
 def build_agy_subprocess_env() -> dict[str, str]:
     """构造 agy acp 守护进程环境变量：走 TUN 直连避免 7890 卡死，并关闭 Go ML-KEM 大包分片。"""
     env = os.environ.copy()
@@ -198,6 +227,8 @@ class AgyAcpBackend:
         async with self._start_lock:
             if self._proc is not None and self._proc.returncode is None:
                 return
+            # 新启 ACP 进程后，旧进程内存中的 sessionId 均已失效
+            self._local_to_acp_session.clear()
             cmd = [
                 self.resolve_binary(),
                 "acp",
@@ -344,23 +375,7 @@ class AgyAcpBackend:
                 return False
         return False
 
-    async def _ensure_session(self, local_conv_id: str, cwd: Path, saved_session_id: str | None) -> str:
-        existing = self._local_to_acp_session.get(local_conv_id)
-        if existing:
-            return existing
-        if saved_session_id:
-            try:
-                res = await self._rpc(
-                    "session/load",
-                    {"sessionId": saved_session_id, "cwd": str(cwd), "mcpServers": []},
-                    timeout=30.0,
-                )
-                self._update_models_cache(res)
-                self._local_to_acp_session[local_conv_id] = saved_session_id
-                return saved_session_id
-            except Exception:
-                pass
-
+    async def _create_new_session(self, local_conv_id: str, cwd: Path) -> str:
         res = await self._rpc("session/new", {"cwd": str(cwd), "mcpServers": []}, timeout=45.0)
         self._update_models_cache(res)
         sid = str(res.get("sessionId") or "")
@@ -374,6 +389,41 @@ class AgyAcpBackend:
             pass
         return sid
 
+    async def _ensure_session(self, local_conv_id: str, cwd: Path, saved_session_id: str | None) -> tuple[str, bool]:
+        existing = self._local_to_acp_session.get(local_conv_id)
+        if existing:
+            return existing, False
+        if saved_session_id:
+            try:
+                res = await self._rpc(
+                    "session/load",
+                    {"sessionId": saved_session_id, "cwd": str(cwd), "mcpServers": []},
+                    timeout=30.0,
+                )
+                self._update_models_cache(res)
+                loaded_sid = str(res.get("sessionId") or saved_session_id)
+                self._local_to_acp_session[local_conv_id] = loaded_sid
+                return loaded_sid, False
+            except Exception:
+                pass
+
+        sid = await self._create_new_session(local_conv_id, cwd)
+        return sid, bool(saved_session_id)
+
+    @staticmethod
+    def _is_session_not_found(exc: Exception) -> bool:
+        return "session not found" in str(exc).lower()
+
+    async def _apply_model(self, sid: str, model: str) -> None:
+        if not model:
+            return
+        try:
+            await self._rpc("session/set_model", {"sessionId": sid, "modelId": model}, timeout=15.0)
+        except Exception as exc:
+            if self._is_session_not_found(exc):
+                raise
+            print(f"[NovelAGY] 切换模型 {model} 警告（继续使用默认模型）: {exc}")
+
     async def stream_chat(
         self,
         local_conv_id: str,
@@ -382,57 +432,93 @@ class AgyAcpBackend:
         agy_conversation_id: str | None = None,
         model: str = "gemini-4-neon-high",
         effort: str = "medium",
+        recovery_prompt: str | None = None,
     ) -> AsyncIterator[AgentEvent]:
         del effort  # ACP 模型 ID 已内置思考等级后缀
         try:
             await self.start()
-            sid = await self._ensure_session(local_conv_id, cwd, agy_conversation_id)
+            sid, recreated = await self._ensure_session(local_conv_id, cwd, agy_conversation_id)
         except Exception as exc:
             yield AgentEvent("error", {"message": f"启动本机 Antigravity 失败：{exc}"})
             return
 
-        if model:
+        effective_prompt = recovery_prompt if (recreated and recovery_prompt) else prompt
+
+        for attempt in range(2):
             try:
-                await self._rpc("session/set_model", {"sessionId": sid, "modelId": model}, timeout=15.0)
+                await self._apply_model(sid, model)
             except Exception as exc:
-                print(f"[NovelAGY] 切换模型 {model} 警告（继续使用默认模型）: {exc}")
+                if attempt == 0 and self._is_session_not_found(exc):
+                    self._local_to_acp_session.pop(local_conv_id, None)
+                    try:
+                        sid = await self._create_new_session(local_conv_id, cwd)
+                        effective_prompt = recovery_prompt or prompt
+                        continue
+                    except Exception as create_exc:
+                        yield AgentEvent("error", {"message": f"重建 Antigravity 会话失败：{create_exc}"})
+                        return
+                yield AgentEvent("error", {"message": str(exc)})
+                return
 
-        queue: asyncio.Queue[AgentEvent | None] = asyncio.Queue()
-        self._session_queues[sid] = queue
+            queue: asyncio.Queue[AgentEvent | None] = asyncio.Queue()
+            self._session_queues[sid] = queue
 
-        prompt_task = asyncio.create_task(
-            self._rpc(
-                "session/prompt",
-                {"sessionId": sid, "prompt": [{"type": "text", "text": prompt}]},
-                timeout=1800.0,
-            )
-        )
-
-        def _on_done(_t: asyncio.Task[Any]) -> None:
-            queue.put_nowait(None)
-
-        prompt_task.add_done_callback(_on_done)
-
-        try:
-            while True:
-                ev = await queue.get()
-                if ev is None:
-                    break
-                yield ev
-
-            try:
-                result = await prompt_task
-                yield AgentEvent(
-                    "done",
-                    {
-                        "agy_conversation_id": sid,
-                        "response": "",
-                        "usage": result.get("usage", {}),
-                    },
+            prompt_task = asyncio.create_task(
+                self._rpc(
+                    "session/prompt",
+                    {"sessionId": sid, "prompt": [{"type": "text", "text": effective_prompt}]},
+                    timeout=1800.0,
                 )
-            except Exception as exc:
-                yield AgentEvent("error", {"message": str(exc), "agy_conversation_id": sid})
-        finally:
-            self._session_queues.pop(sid, None)
-            if not prompt_task.done():
-                prompt_task.cancel()
+            )
+
+            def _on_done(_t: asyncio.Task[Any], q: asyncio.Queue[AgentEvent | None] = queue) -> None:
+                q.put_nowait(None)
+
+            prompt_task.add_done_callback(_on_done)
+
+            emitted_any = False
+            retry_with_new_session = False
+            try:
+                while True:
+                    ev = await queue.get()
+                    if ev is None:
+                        break
+                    emitted_any = True
+                    yield ev
+
+                try:
+                    result = await prompt_task
+                    yield AgentEvent(
+                        "done",
+                        {
+                            "agy_conversation_id": sid,
+                            "response": "",
+                            "usage": result.get("usage", {}),
+                        },
+                    )
+                    return
+                except Exception as exc:
+                    if attempt == 0 and not emitted_any and self._is_session_not_found(exc):
+                        print(f"[NovelAGY] 旧 ACP 会话 {sid} 已失效，自动新建会话重试...")
+                        self._local_to_acp_session.pop(local_conv_id, None)
+                        retry_with_new_session = True
+                    else:
+                        err_data: dict[str, Any] = {"message": str(exc)}
+                        if not self._is_session_not_found(exc):
+                            err_data["agy_conversation_id"] = sid
+                        else:
+                            self._local_to_acp_session.pop(local_conv_id, None)
+                        yield AgentEvent("error", err_data)
+                        return
+            finally:
+                self._session_queues.pop(sid, None)
+                if not prompt_task.done():
+                    prompt_task.cancel()
+
+            if retry_with_new_session:
+                try:
+                    sid = await self._create_new_session(local_conv_id, cwd)
+                    effective_prompt = recovery_prompt or prompt
+                except Exception as create_exc:
+                    yield AgentEvent("error", {"message": f"重建 Antigravity 会话失败：{create_exc}"})
+                    return

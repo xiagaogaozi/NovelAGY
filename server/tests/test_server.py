@@ -244,3 +244,67 @@ def test_api_auth_crud_and_ws_chat(tmp_path: Path) -> None:
     del_proj_resp = client.delete("/api/projects/新书", headers=headers)
     assert del_proj_resp.status_code == 200
     assert not (tmp_path / "新书").exists()
+
+
+def test_acp_session_not_found_auto_recovery(tmp_path: Path) -> None:
+    """当旧 ACP sessionId 失效报 Session not found 时，应自动新建会话并注入历史上下文重试。"""
+    import asyncio
+    from agent_backend import AgyAcpBackend, build_history_recovery_prompt
+
+    backend = AgyAcpBackend(default_cwd=tmp_path)
+    backend._local_to_acp_session["conv-1"] = "stale-session-uuid"
+    calls: list[tuple[str, dict[str, Any]]] = []
+
+    async def fake_start() -> None:
+        return None
+
+    async def fake_rpc(method: str, params: dict[str, Any], timeout: float = 60.0) -> dict[str, Any]:
+        del timeout
+        calls.append((method, params))
+        if method == "session/set_model":
+            if params.get("sessionId") == "stale-session-uuid":
+                raise RuntimeError("Session not found: stale-session-uuid")
+            return {}
+        if method == "session/new":
+            return {"sessionId": "fresh-session-uuid"}
+        if method == "session/set_mode":
+            return {}
+        if method == "session/prompt":
+            if params.get("sessionId") == "stale-session-uuid":
+                raise RuntimeError("Session not found: stale-session-uuid")
+            q = backend._session_queues.get("fresh-session-uuid")
+            if q is not None:
+                await q.put(AgentEvent("text_delta", {"text": "已自动恢复会话"}))
+            return {"usage": {"total_tokens": 10}}
+        return {}
+
+    backend.start = fake_start  # type: ignore[method-assign]
+    backend._rpc = fake_rpc  # type: ignore[method-assign]
+
+    recovery = build_history_recovery_prompt(
+        "继续写第二章",
+        "测试书",
+        tmp_path,
+        [{"role": "user", "text": "第一章写完了"}, {"role": "assistant", "text": "好的"}],
+    )
+
+    async def run() -> list[AgentEvent]:
+        out: list[AgentEvent] = []
+        async for ev in backend.stream_chat(
+            local_conv_id="conv-1",
+            prompt="继续写第二章",
+            cwd=tmp_path,
+            agy_conversation_id="stale-session-uuid",
+            model="gemini-4-neon-high",
+            recovery_prompt=recovery,
+        ):
+            out.append(ev)
+        return out
+
+    events = asyncio.run(run())
+    assert [e.type for e in events] == ["text_delta", "done"]
+    assert events[-1].data["agy_conversation_id"] == "fresh-session-uuid"
+    assert backend._local_to_acp_session["conv-1"] == "fresh-session-uuid"
+    prompt_calls = [p for m, p in calls if m == "session/prompt"]
+    assert len(prompt_calls) == 1
+    assert "会话自动续接上下文" in prompt_calls[0]["prompt"][0]["text"]

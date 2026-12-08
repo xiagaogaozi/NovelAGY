@@ -19,7 +19,7 @@ import uvicorn
 from fastapi import Depends, FastAPI, File, Header, HTTPException, Query, UploadFile, WebSocket, WebSocketDisconnect
 from pydantic import BaseModel
 
-from agent_backend import AgyAcpBackend, build_novel_prompt
+from agent_backend import AgyAcpBackend, build_history_recovery_prompt, build_novel_prompt
 from config import ServerConfig, load_or_create_token
 from conversation_store import ConversationStore
 from novel_store import NovelStore, NovelStoreError
@@ -548,9 +548,10 @@ def create_app(config: ServerConfig | None = None, backend: Any | None = None) -
             "display_attachments": display_attachments,
             "timestamp": time.time(),
         }
+        prior_messages = list(conv.get("messages", []))
+        is_first_turn = len(prior_messages) == 0
         cs.append_message(conv_id, user_msg_record)
 
-        is_first_turn = len(conv.get("messages", [])) == 0
         prompt = build_novel_prompt(
             user_text=user_text,
             project_name=project_id,
@@ -558,6 +559,11 @@ def create_app(config: ServerConfig | None = None, backend: Any | None = None) -
             is_first_turn=is_first_turn,
             excerpt_context=excerpt_context,
             attachment_paths=attachment_paths,
+        )
+        recovery_prompt = (
+            build_history_recovery_prompt(prompt, project_id, project_dir, prior_messages)
+            if prior_messages
+            else None
         )
 
         thought_buf: list[str] = []
@@ -588,14 +594,17 @@ def create_app(config: ServerConfig | None = None, backend: Any | None = None) -
         )
 
         try:
-            async for ev in agent.stream_chat(
-                local_conv_id=conv_id,
-                prompt=prompt,
-                cwd=project_dir,
-                agy_conversation_id=conv.get("agy_conversation_id"),
-                model=model,
-                effort=effort,
-            ):
+            chat_kwargs: dict[str, Any] = {
+                "local_conv_id": conv_id,
+                "prompt": prompt,
+                "cwd": project_dir,
+                "agy_conversation_id": conv.get("agy_conversation_id"),
+                "model": model,
+                "effort": effort,
+            }
+            if isinstance(agent, AgyAcpBackend):
+                chat_kwargs["recovery_prompt"] = recovery_prompt
+            async for ev in agent.stream_chat(**chat_kwargs):
                 if ev.type == "thought_delta":
                     thought_buf.append(str(ev.data.get("text", "")))
                 elif ev.type == "text_delta":
