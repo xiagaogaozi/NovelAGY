@@ -466,7 +466,7 @@ struct NovelReaderView: View {
         guard let pid = connection.selectedProjectId else { return }
         do {
             let list = try await connection.fetchChapters(projectId: pid)
-            let listChanged = list.map(\.id) != chapters.map(\.id) || list.map(\.wordCount) != chapters.map(\.wordCount)
+            let listChanged = (list != chapters)
             if listChanged {
                 self.chapters = list
                 connection.chapters = list
