@@ -33,45 +33,53 @@ struct AntigravityPalette {
     let bgCanvas: Color
     let bgSurface: Color
     let bgElevated: Color
+    let composerBg: Color
     let textPrimary: Color
     let textSecondary: Color
     let accent: Color
     let borderSubtle: Color
     let userBubble: Color
     let danger: Color
+    let isDark: Bool
 
     let uiBgCanvas: UIColor
     let uiTextPrimary: UIColor
     let uiTextSecondary: UIColor
 
+    // 图 2：Antigravity 2.0 纯中性深黑灰暗色主题（零偏蓝）
     static let dark = AntigravityPalette(
-        bgCanvas: Color(hex: 0x131316),
-        bgSurface: Color(hex: 0x1C1C21),
-        bgElevated: Color(hex: 0x26262D),
-        textPrimary: Color(hex: 0xE8EAED),
-        textSecondary: Color(hex: 0x9AA0A6),
-        accent: Color(hex: 0x8AB4F8),
-        borderSubtle: Color(hex: 0x2E2F36),
-        userBubble: Color(hex: 0x232834),
-        danger: Color(hex: 0xF28B82),
-        uiBgCanvas: UIColor(hex: 0x131316),
-        uiTextPrimary: UIColor(hex: 0xE8EAED),
-        uiTextSecondary: UIColor(hex: 0x9AA0A6)
+        bgCanvas: Color(hex: 0x0F0F10),
+        bgSurface: Color(hex: 0x161617),
+        bgElevated: Color(hex: 0x222224),
+        composerBg: Color(hex: 0x18181A),
+        textPrimary: Color(hex: 0xEDEDEE),
+        textSecondary: Color(hex: 0x9A9A9E),
+        accent: Color(hex: 0x3B82F6),
+        borderSubtle: Color(hex: 0x2A2A2D),
+        userBubble: Color(hex: 0x202022),
+        danger: Color(hex: 0xEF6461),
+        isDark: true,
+        uiBgCanvas: UIColor(hex: 0x0F0F10),
+        uiTextPrimary: UIColor(hex: 0xEDEDEE),
+        uiTextSecondary: UIColor(hex: 0x9A9A9E)
     )
 
+    // 图 3：Antigravity 2.0 纯白 + 极浅中性灰亮色主题
     static let light = AntigravityPalette(
-        bgCanvas: Color(hex: 0xFAFAFB),
-        bgSurface: Color(hex: 0xFFFFFF),
-        bgElevated: Color(hex: 0xF2F3F5),
-        textPrimary: Color(hex: 0x1A1C1E),
-        textSecondary: Color(hex: 0x5F6368),
-        accent: Color(hex: 0x1A73E8),
-        borderSubtle: Color(hex: 0xE3E5E8),
-        userBubble: Color(hex: 0xE8F0FE),
+        bgCanvas: Color(hex: 0xFFFFFF),
+        bgSurface: Color(hex: 0xF7F7F8),
+        bgElevated: Color(hex: 0xEFEFF1),
+        composerBg: Color(hex: 0xFFFFFF),
+        textPrimary: Color(hex: 0x171718),
+        textSecondary: Color(hex: 0x6E6E73),
+        accent: Color(hex: 0x2F7CF6),
+        borderSubtle: Color(hex: 0xE5E5E7),
+        userBubble: Color(hex: 0xF2F2F4),
         danger: Color(hex: 0xD93025),
-        uiBgCanvas: UIColor(hex: 0xFAFAFB),
-        uiTextPrimary: UIColor(hex: 0x1A1C1E),
-        uiTextSecondary: UIColor(hex: 0x5F6368)
+        isDark: false,
+        uiBgCanvas: UIColor(hex: 0xFFFFFF),
+        uiTextPrimary: UIColor(hex: 0x171718),
+        uiTextSecondary: UIColor(hex: 0x6E6E73)
     )
 }
 

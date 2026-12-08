@@ -6,8 +6,6 @@ struct AGYChatRootView: View {
 
     @Binding var pendingRewrite: RewriteDraft?
     let onJumpToReader: (String) -> Void
-    let onOpenProjectDrawer: () -> Void
-    let onSwitchToReader: () -> Void
 
     @State private var selectedEffort = "medium"
     @State private var isSubagentExpanded = false
@@ -30,54 +28,9 @@ struct AGYChatRootView: View {
                     pendingRewrite: $pendingRewrite,
                     isInputFocused: $isComposerFocused
                 )
-
-                // AGY 页常驻底部四键工具栏（位于输入框下方）：项目与对话 | 日夜模式 | 同步刷新 | 小说阅读
-                HStack(spacing: 0) {
-                    BottomBarActionButton(
-                        icon: "folder",
-                        title: "项目与对话",
-                        color: p.textPrimary
-                    ) {
-                        isComposerFocused = false
-                        onOpenProjectDrawer()
-                    }
-
-                    BottomBarActionButton(
-                        icon: theme.mode == .dark ? "sun.max" : "moon.stars",
-                        title: theme.mode == .dark ? "白天模式" : "黑夜模式",
-                        color: p.textPrimary
-                    ) {
-                        theme.toggleMode()
-                    }
-
-                    BottomBarActionButton(
-                        icon: "arrow.clockwise",
-                        title: "同步刷新",
-                        color: p.textPrimary
-                    ) {
-                        Task {
-                            await connection.connectAndBootstrap()
-                            await connection.refreshModels(force: true)
-                        }
-                    }
-
-                    BottomBarActionButton(
-                        icon: "book.pages",
-                        title: "小说阅读",
-                        color: p.textPrimary
-                    ) {
-                        isComposerFocused = false
-                        onSwitchToReader()
-                    }
-                }
-                .padding(.horizontal, 8)
-                .padding(.top, 6)
-                .padding(.bottom, 8)
-                .background(p.bgSurface)
-                .overlay(Rectangle().fill(p.borderSubtle).frame(height: 0.5), alignment: .top)
             }
             .background(p.bgCanvas)
-            // 顶部留出安全区隔离，避免首条消息滚动时撞进 02:42 状态栏区域
+            // 顶部留出安全区隔离，避免首条消息滚动时撞进状态栏区域
             .clipped()
 
             if !connection.currentSubagents.isEmpty {
@@ -206,20 +159,50 @@ struct ProjectConversationDrawer: View {
     var body: some View {
         let p = theme.palette
         VStack(alignment: .leading, spacing: 0) {
-            HStack {
-                Text("小说项目与对话")
-                    .font(.headline)
+            HStack(spacing: 12) {
+                Text("NovelAGY")
+                    .font(.title3.weight(.bold))
                     .foregroundColor(p.textPrimary)
                 Spacer()
+                Button {
+                    theme.toggleMode()
+                } label: {
+                    Image(systemName: theme.mode == .dark ? "sun.max" : "moon.stars")
+                        .font(.system(size: 16, weight: .medium))
+                        .foregroundColor(p.textSecondary)
+                        .frame(width: 30, height: 30)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+
+                Button {
+                    Task {
+                        await connection.connectAndBootstrap()
+                        await connection.refreshModels(force: true)
+                    }
+                } label: {
+                    Image(systemName: "arrow.clockwise")
+                        .font(.system(size: 15, weight: .medium))
+                        .foregroundColor(p.textSecondary)
+                        .frame(width: 30, height: 30)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+
                 Button {
                     isNewProjectSheetOpen = true
                 } label: {
                     Image(systemName: "folder.badge.plus")
+                        .font(.system(size: 16, weight: .medium))
                         .foregroundColor(p.accent)
+                        .frame(width: 30, height: 30)
+                        .contentShape(Rectangle())
                 }
+                .buttonStyle(.plain)
             }
-            .padding(16)
-            .background(p.bgSurface)
+            .padding(.horizontal, 16)
+            .padding(.vertical, 14)
+            .background(p.bgSurface.ignoresSafeArea(edges: .top))
 
             Divider().background(p.borderSubtle)
 
@@ -384,9 +367,9 @@ struct ProjectConversationDrawer: View {
                 }
             }
             .padding(14)
-            .background(p.bgSurface)
+            .background(p.bgSurface.ignoresSafeArea(edges: .bottom))
         }
-        .background(p.bgCanvas)
+        .background(p.bgSurface.ignoresSafeArea())
         .sheet(isPresented: $isNewProjectSheetOpen) {
             NavigationStack {
                 Form {

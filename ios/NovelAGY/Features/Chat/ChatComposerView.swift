@@ -50,81 +50,6 @@ struct ChatComposerView: View {
                 .clipShape(RoundedRectangle(cornerRadius: 8))
             }
 
-            if let draft = pendingRewrite {
-                HStack(alignment: .top, spacing: 8) {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("引用《\(draft.excerpt.chapterTitle)》")
-                            .font(.caption.weight(.semibold))
-                            .foregroundColor(p.accent)
-                        Text(draft.excerpt.selectedText)
-                            .font(.caption)
-                            .foregroundColor(p.textSecondary)
-                            .lineLimit(2)
-                        if !draft.excerpt.instruction.isEmpty {
-                            Text("意见：\(draft.excerpt.instruction)")
-                                .font(.caption2)
-                                .foregroundColor(p.textPrimary)
-                        }
-                    }
-                    Spacer()
-                    Button {
-                        pendingRewrite = nil
-                    } label: {
-                        Image(systemName: "xmark.circle.fill")
-                            .foregroundColor(p.textSecondary)
-                    }
-                }
-                .padding(10)
-                .background(p.bgElevated)
-                .clipShape(RoundedRectangle(cornerRadius: 12))
-            }
-
-            if !pendingAttachments.isEmpty || isUploading {
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 8) {
-                        if isUploading {
-                            HStack(spacing: 6) {
-                                ProgressView().scaleEffect(0.75)
-                                Text(uploadStatusText)
-                                    .font(.caption)
-                                    .foregroundColor(p.textSecondary)
-                            }
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 6)
-                            .background(p.bgElevated)
-                            .clipShape(Capsule())
-                        }
-                        ForEach(pendingAttachments) { att in
-                            HStack(spacing: 6) {
-                                Image(systemName: att.originalName.lowercased().hasSuffix(".zip") ? "doc.zipper" : "doc.fill")
-                                    .font(.caption)
-                                    .foregroundColor(p.accent)
-                                Text(att.originalName)
-                                    .font(.caption)
-                                    .foregroundColor(p.textPrimary)
-                                    .lineLimit(1)
-                                if let count = att.extractedPaths?.count, count > 0 {
-                                    Text("(\(count)文件)")
-                                        .font(.caption2)
-                                        .foregroundColor(p.textSecondary)
-                                }
-                                Button {
-                                    pendingAttachments.removeAll { $0.id == att.id }
-                                } label: {
-                                    Image(systemName: "xmark")
-                                        .font(.caption2)
-                                        .foregroundColor(p.textSecondary)
-                                }
-                            }
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 6)
-                            .background(p.bgElevated)
-                            .clipShape(Capsule())
-                        }
-                    }
-                }
-            }
-
             if showAttachTray {
                 HStack(spacing: 10) {
                     Button {
@@ -135,8 +60,9 @@ struct ChatComposerView: View {
                             .font(.caption.weight(.medium))
                             .foregroundColor(p.textPrimary)
                             .padding(.horizontal, 12)
-                            .padding(.vertical, 8)
+                            .padding(.vertical, 7)
                             .background(p.bgElevated)
+                            .overlay(Capsule().stroke(p.borderSubtle, lineWidth: 0.8))
                             .clipShape(Capsule())
                     }
 
@@ -148,8 +74,9 @@ struct ChatComposerView: View {
                             .font(.caption.weight(.medium))
                             .foregroundColor(p.textPrimary)
                             .padding(.horizontal, 12)
-                            .padding(.vertical, 8)
+                            .padding(.vertical, 7)
                             .background(p.bgElevated)
+                            .overlay(Capsule().stroke(p.borderSubtle, lineWidth: 0.8))
                             .clipShape(Capsule())
                     }
 
@@ -158,25 +85,110 @@ struct ChatComposerView: View {
                 .transition(.move(edge: .bottom).combined(with: .opacity))
             }
 
-            VStack(spacing: 8) {
+            // 图 2 / 图 3：Antigravity 2.0 桌面端同款圆角大输入框卡片
+            VStack(alignment: .leading, spacing: 10) {
+                if let draft = pendingRewrite {
+                    HStack(alignment: .top, spacing: 8) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("引用《\(draft.excerpt.chapterTitle)》")
+                                .font(.caption.weight(.semibold))
+                                .foregroundColor(p.accent)
+                            Text(draft.excerpt.selectedText)
+                                .font(.caption)
+                                .foregroundColor(p.textSecondary)
+                                .lineLimit(2)
+                            if !draft.excerpt.instruction.isEmpty {
+                                Text("意见：\(draft.excerpt.instruction)")
+                                    .font(.caption2)
+                                    .foregroundColor(p.textPrimary)
+                            }
+                        }
+                        Spacer()
+                        Button {
+                            pendingRewrite = nil
+                        } label: {
+                            Image(systemName: "xmark.circle.fill")
+                                .font(.subheadline)
+                                .foregroundColor(p.textSecondary)
+                        }
+                    }
+                    .padding(10)
+                    .background(p.bgElevated)
+                    .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                }
+
+                if !pendingAttachments.isEmpty || isUploading {
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 8) {
+                            if isUploading {
+                                HStack(spacing: 6) {
+                                    ProgressView().scaleEffect(0.72)
+                                    Text(uploadStatusText)
+                                        .font(.caption)
+                                        .foregroundColor(p.textSecondary)
+                                }
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 6)
+                                .background(p.bgElevated)
+                                .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                            }
+                            ForEach(pendingAttachments) { att in
+                                HStack(spacing: 6) {
+                                    Image(systemName: att.originalName.lowercased().hasSuffix(".zip") ? "doc.zipper" : "doc.text.fill")
+                                        .font(.caption)
+                                        .foregroundColor(p.accent)
+                                    Text(att.originalName)
+                                        .font(.caption)
+                                        .foregroundColor(p.textPrimary)
+                                        .lineLimit(1)
+                                    if let count = att.extractedPaths?.count, count > 0 {
+                                        Text("(\(count))")
+                                            .font(.caption2)
+                                            .foregroundColor(p.textSecondary)
+                                    }
+                                    Button {
+                                        pendingAttachments.removeAll { $0.id == att.id }
+                                    } label: {
+                                        Image(systemName: "xmark.circle.fill")
+                                            .font(.caption)
+                                            .foregroundColor(p.textSecondary)
+                                    }
+                                }
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 6)
+                                .background(p.bgElevated)
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                        .stroke(p.borderSubtle, lineWidth: 0.7)
+                                )
+                                .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                            }
+                        }
+                    }
+                }
+
                 TextField("向 Antigravity 下达创作或改稿指令...", text: $inputText, axis: .vertical)
                     .focused(isInputFocused)
                     .lineLimit(1...6)
-                    .font(.body)
+                    .font(.system(size: 15))
                     .foregroundColor(p.textPrimary)
-                    .padding(.horizontal, 4)
+                    .padding(.horizontal, 2)
+                    .padding(.top, 2)
 
-                HStack(spacing: 10) {
+                HStack(spacing: 12) {
                     Button {
                         uploadError = nil
                         withAnimation(.easeOut(duration: 0.18)) {
                             showAttachTray.toggle()
                         }
                     } label: {
-                        Image(systemName: showAttachTray ? "xmark.circle.fill" : "plus.circle.fill")
-                            .font(.title3)
+                        Image(systemName: showAttachTray ? "xmark" : "plus")
+                            .font(.system(size: 16, weight: .medium))
                             .foregroundColor(showAttachTray ? p.accent : p.textSecondary)
+                            .frame(width: 28, height: 28)
+                            .contentShape(Rectangle())
                     }
+                    .buttonStyle(.plain)
 
                     Menu {
                         Section("本机 Antigravity 模型") {
@@ -198,54 +210,73 @@ struct ChatComposerView: View {
                             }
                         }
                     } label: {
-                        HStack(spacing: 4) {
-                            Image(systemName: "cpu")
+                        HStack(spacing: 5) {
+                            Image(systemName: "sparkle")
+                                .font(.system(size: 12, weight: .semibold))
+                                .foregroundColor(p.accent)
                             Text(currentModelLabel)
+                                .font(.system(size: 13, weight: .medium))
+                                .foregroundColor(p.textSecondary)
                                 .lineLimit(1)
                                 .truncationMode(.tail)
+                            Image(systemName: "chevron.down")
+                                .font(.system(size: 10, weight: .medium))
+                                .foregroundColor(p.textSecondary.opacity(0.8))
                         }
-                        .font(.caption.weight(.medium))
-                        .foregroundColor(p.textSecondary)
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 5)
-                        .frame(maxWidth: 210)
-                        .background(p.bgCanvas)
-                        .clipShape(Capsule())
+                        .padding(.vertical, 4)
+                        .frame(maxWidth: 230, alignment: .leading)
+                        .contentShape(Rectangle())
                     }
 
-                    Spacer()
+                    Spacer(minLength: 4)
 
                     if connection.isStreaming {
                         Button {
                             Task { await connection.cancelStreaming() }
                         } label: {
-                            Image(systemName: "stop.circle.fill")
-                                .font(.title2)
-                                .foregroundColor(p.danger)
+                            Image(systemName: "stop.fill")
+                                .font(.system(size: 12, weight: .bold))
+                                .foregroundColor(.white)
+                                .frame(width: 30, height: 30)
+                                .background(p.danger)
+                                .clipShape(Circle())
                         }
+                        .buttonStyle(.plain)
                     } else {
                         Button {
                             sendCurrent()
                         } label: {
-                            Image(systemName: "arrow.up.circle.fill")
-                                .font(.title2)
-                                .foregroundColor(canSend ? p.accent : p.textSecondary.opacity(0.4))
+                            Image(systemName: "arrow.right")
+                                .font(.system(size: 14, weight: .semibold))
+                                .foregroundColor(canSend ? .white : p.textSecondary.opacity(0.65))
+                                .frame(width: 30, height: 30)
+                                .background(canSend ? p.accent : p.bgElevated)
+                                .clipShape(Circle())
                         }
+                        .buttonStyle(.plain)
                         .disabled(!canSend)
                     }
                 }
             }
-            .padding(12)
-            .background(p.bgElevated)
+            .padding(.horizontal, 14)
+            .padding(.top, 12)
+            .padding(.bottom, 10)
+            .background(p.composerBg)
             .overlay(
-                RoundedRectangle(cornerRadius: 18, style: .continuous)
+                RoundedRectangle(cornerRadius: 20, style: .continuous)
                     .stroke(p.borderSubtle, lineWidth: 1)
             )
-            .clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous))
+            .clipShape(RoundedRectangle(cornerRadius: 20, style: .continuous))
+            .shadow(
+                color: p.isDark ? Color.black.opacity(0.28) : Color.black.opacity(0.06),
+                radius: p.isDark ? 6 : 10,
+                y: 2
+            )
         }
         .padding(.horizontal, 12)
-        .padding(.vertical, 8)
-        .background(p.bgSurface)
+        .padding(.top, 6)
+        .padding(.bottom, 8)
+        .background(p.bgCanvas.ignoresSafeArea(edges: .bottom))
         // 挂载在不同子视图层上，彻底避免 SwiftUI presentation 槽位冲突
         .background(
             Color.clear

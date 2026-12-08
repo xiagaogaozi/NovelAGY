@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 
 @main
 struct NovelAGYApp: App {
@@ -26,6 +27,8 @@ private struct RootContainerView: View {
     }()
     @State private var showReaderOverlay = false
     @State private var isProjectDrawerOpen = false
+    @State private var chatHorizontalDrag: CGFloat = 0
+    @State private var isChatHorizontalDragging = false
     @State private var isChapterDrawerOpen = false
     @State private var isSettingsOpen = false
     @State private var isBookshelfOpen = false
@@ -55,27 +58,7 @@ private struct RootContainerView: View {
             ZStack(alignment: .leading) {
                 Group {
                     if activeScreen == .chat {
-                        AGYChatRootView(
-                            pendingRewrite: $pendingRewrite,
-                            onJumpToReader: { chapterHint in
-                                targetChapterHint = chapterHint
-                                withAnimation(.easeInOut(duration: 0.2)) {
-                                    showReaderOverlay = false
-                                    activeScreen = .reader
-                                }
-                            },
-                            onOpenProjectDrawer: {
-                                withAnimation(.spring(response: 0.28, dampingFraction: 0.88)) {
-                                    isProjectDrawerOpen = true
-                                }
-                            },
-                            onSwitchToReader: {
-                                withAnimation(.easeInOut(duration: 0.2)) {
-                                    showReaderOverlay = false
-                                    activeScreen = .reader
-                                }
-                            }
-                        )
+                        chatWithGestureDrawerView(p: p)
                     } else {
                         NovelReaderView(
                             targetChapterHint: $targetChapterHint,
@@ -91,6 +74,7 @@ private struct RootContainerView: View {
                                 pendingRewrite = draft
                                 withAnimation(.easeInOut(duration: 0.2)) {
                                     showReaderOverlay = false
+                                    isProjectDrawerOpen = false
                                     activeScreen = .chat
                                 }
                                 Task {
@@ -100,6 +84,7 @@ private struct RootContainerView: View {
                             onSwitchToChat: {
                                 withAnimation(.easeInOut(duration: 0.2)) {
                                     showReaderOverlay = false
+                                    isProjectDrawerOpen = false
                                     activeScreen = .chat
                                 }
                             },
@@ -120,23 +105,6 @@ private struct RootContainerView: View {
                     readerOverlayView(p: p)
                         .transition(.opacity)
                         .zIndex(10)
-                }
-
-                // 侧边小说项目与对话抽屉（仅 AGY 对话页使用）
-                if isProjectDrawerOpen {
-                    Color.black.opacity(0.45)
-                        .ignoresSafeArea()
-                        .onTapGesture {
-                            withAnimation(.easeOut(duration: 0.2)) {
-                                isProjectDrawerOpen = false
-                            }
-                        }
-                        .zIndex(20)
-
-                    ProjectConversationDrawer(isOpen: $isProjectDrawerOpen)
-                        .frame(width: 295)
-                        .transition(.move(edge: .leading))
-                        .zIndex(21)
                 }
 
                 // 侧边章节目录 & 书签抽屉（仅小说阅读页使用）
@@ -228,6 +196,121 @@ private struct RootContainerView: View {
         }
     }
 
+    /// 图 4 同款推拉式 AGY 页面：右滑拉出左侧「项目与对话」抽屉，左滑丝滑进入「小说阅读」页面。
+    @ViewBuilder
+    private func chatWithGestureDrawerView(p: AntigravityPalette) -> some View {
+        GeometryReader { geo in
+            let drawerWidth = min(geo.size.width * 0.80, 315)
+            let rawOffset = (isProjectDrawerOpen ? drawerWidth : 0) + chatHorizontalDrag
+            // 打开抽屉方向 [0, drawerWidth]；关闭状态向左滑切小说给轻微阻尼跟手反馈 [-72, 0]
+            let visualOffset: CGFloat = {
+                if rawOffset >= 0 {
+                    return min(rawOffset, drawerWidth)
+                } else {
+                    return max(rawOffset * 0.35, -72)
+                }
+            }()
+            let drawerProgress = max(0, min(1, visualOffset / drawerWidth))
+
+            ZStack(alignment: .leading) {
+                // 底层左侧：项目与对话抽屉（类似图 4 ChatGPT 侧边栏，抽屉露出时可见）
+                ProjectConversationDrawer(isOpen: $isProjectDrawerOpen)
+                    .frame(width: drawerWidth)
+                    .opacity(drawerProgress > 0.01 ? 1 : 0)
+                    .allowsHitTesting(isProjectDrawerOpen)
+
+                // 上层主体：AGY 对话页，向右推开时呈现柔和圆角并露出右侧边缘
+                ZStack {
+                    AGYChatRootView(
+                        pendingRewrite: $pendingRewrite,
+                        onJumpToReader: { chapterHint in
+                            targetChapterHint = chapterHint
+                            withAnimation(.easeInOut(duration: 0.22)) {
+                                isProjectDrawerOpen = false
+                                showReaderOverlay = false
+                                activeScreen = .reader
+                            }
+                        }
+                    )
+
+                    if drawerProgress > 0.02 {
+                        Color.black.opacity(Double(drawerProgress) * (p.isDark ? 0.35 : 0.14))
+                            .ignoresSafeArea()
+                            .contentShape(Rectangle())
+                            .onTapGesture {
+                                withAnimation(.spring(response: 0.28, dampingFraction: 0.9)) {
+                                    isProjectDrawerOpen = false
+                                    chatHorizontalDrag = 0
+                                }
+                            }
+                    }
+                }
+                .background(p.bgCanvas.ignoresSafeArea())
+                .clipShape(RoundedRectangle(cornerRadius: drawerProgress * 26, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: drawerProgress * 26, style: .continuous)
+                        .stroke(p.borderSubtle.opacity(Double(drawerProgress)), lineWidth: drawerProgress > 0.01 ? 1 : 0)
+                )
+                .shadow(
+                    color: Color.black.opacity(Double(drawerProgress) * (p.isDark ? 0.45 : 0.16)),
+                    radius: drawerProgress > 0.01 ? 18 : 0,
+                    x: -6,
+                    y: 0
+                )
+                .offset(x: visualOffset)
+            }
+            .background((drawerProgress > 0.01 ? p.bgSurface : p.bgCanvas).ignoresSafeArea())
+            .simultaneousGesture(
+                DragGesture(minimumDistance: 18, coordinateSpace: .global)
+                    .onChanged { value in
+                        let dx = value.translation.width
+                        let dy = value.translation.height
+                        if !isChatHorizontalDragging {
+                            // 仅在明显水平滑动时激活，绝不干扰消息列表上下滚动
+                            guard abs(dx) > abs(dy) * 1.35 else { return }
+                            isChatHorizontalDragging = true
+                            UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
+                        }
+                        chatHorizontalDrag = dx
+                    }
+                    .onEnded { value in
+                        guard isChatHorizontalDragging else { return }
+                        let dx = value.translation.width
+                        let predictedDx = value.predictedEndTranslation.width
+                        isChatHorizontalDragging = false
+
+                        if isProjectDrawerOpen {
+                            // 抽屉已打开：向左滑足够距离则关闭抽屉
+                            let shouldClose = dx < -55 || predictedDx < -110
+                            withAnimation(.spring(response: 0.28, dampingFraction: 0.9)) {
+                                isProjectDrawerOpen = !shouldClose
+                                chatHorizontalDrag = 0
+                            }
+                        } else {
+                            if dx > 65 || predictedDx > 140 {
+                                // 从左向右滑：展开项目与对话抽屉
+                                withAnimation(.spring(response: 0.28, dampingFraction: 0.9)) {
+                                    isProjectDrawerOpen = true
+                                    chatHorizontalDrag = 0
+                                }
+                            } else if dx < -65 || predictedDx < -140 {
+                                // 从右向左滑：进入小说阅读界面
+                                chatHorizontalDrag = 0
+                                withAnimation(.easeInOut(duration: 0.22)) {
+                                    showReaderOverlay = false
+                                    activeScreen = .reader
+                                }
+                            } else {
+                                withAnimation(.spring(response: 0.26, dampingFraction: 0.9)) {
+                                    chatHorizontalDrag = 0
+                                }
+                            }
+                        }
+                    }
+            )
+        }
+    }
+
     @ViewBuilder
     private func readerOverlayView(p: AntigravityPalette) -> some View {
         VStack(spacing: 0) {
@@ -276,7 +359,7 @@ private struct RootContainerView: View {
             }
             .padding(.horizontal, 16)
             .padding(.vertical, 10)
-            .background(p.bgSurface.opacity(0.96))
+            .background(p.bgSurface.ignoresSafeArea(edges: .top))
             .overlay(Rectangle().fill(p.borderSubtle).frame(height: 0.5), alignment: .bottom)
             .gesture(
                 DragGesture(minimumDistance: 16)
@@ -358,7 +441,7 @@ private struct RootContainerView: View {
             }
             .padding(.horizontal, 12)
             .padding(.vertical, 14)
-            .background(p.bgSurface.opacity(0.96))
+            .background(p.bgSurface.ignoresSafeArea(edges: .bottom))
             .overlay(Rectangle().fill(p.borderSubtle).frame(height: 0.5), alignment: .top)
             .gesture(
                 DragGesture(minimumDistance: 16)
