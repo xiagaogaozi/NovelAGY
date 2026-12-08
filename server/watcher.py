@@ -80,6 +80,12 @@ class _TxtDebounceHandler(FileSystemEventHandler):
         if not event.is_directory:
             self._schedule(event.src_path)
 
+    def on_moved(self, event: FileSystemEvent) -> None:
+        if not event.is_directory:
+            dest = getattr(event, "dest_path", "")
+            if dest:
+                self._schedule(dest)
+
 
 class NovelFileWatcher:
     """封装 watchdog Observer 生命周期。"""

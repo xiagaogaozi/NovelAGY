@@ -2,6 +2,7 @@ import SwiftUI
 import UIKit
 
 struct PageCurlContainerView: UIViewControllerRepresentable {
+    let chapterId: String
     let slices: [PageSlice]
     let fullChapterText: String
     let chapterTitle: String
@@ -38,54 +39,88 @@ struct PageCurlContainerView: UIViewControllerRepresentable {
         pvc.dataSource = context.coordinator
         pvc.delegate = context.coordinator
         pvc.view.backgroundColor = palette.uiBgCanvas
-        if let firstVC = context.coordinator.makeVC(for: currentPage) {
+        context.coordinator.pageViewController = pvc
+        let safePage = max(0, min(currentPage, max(0, slices.count - 1)))
+        if let firstVC = context.coordinator.makeVC(for: safePage) {
             pvc.setViewControllers([firstVC], direction: .forward, animated: false)
         }
+        context.coordinator.recordSnapshot(for: self, page: safePage)
         return pvc
     }
 
     func updateUIViewController(_ pvc: UIPageViewController, context: Context) {
         context.coordinator.parent = self
+        context.coordinator.pageViewController = pvc
         pvc.view.backgroundColor = palette.uiBgCanvas
-        let safePage = max(0, min(currentPage, max(0, slices.count - 1)))
-        let sliceHeadHash = slices.first?.attributedText.hash ?? 0
-        let bmFlag = isCurrentPageBookmarked(safePage)
-        let hiSig = highlightGlobalRange.map { "\($0.location)-\($0.length)" } ?? ""
 
-        if let currentVC = pvc.viewControllers?.first as? NovelPageViewController {
-            let needsReload = currentVC.pageIndex != safePage
-                || context.coordinator.lastContentHash != fullChapterText.hashValue
-                || context.coordinator.lastSliceCount != slices.count
-                || context.coordinator.lastStyleSignature != styleSignature
-                || context.coordinator.lastSliceHeadHash != sliceHeadHash
-                || context.coordinator.lastBookmarkFlag != bmFlag
-                || context.coordinator.lastHighlightSig != hiSig
-            if needsReload, let targetVC = context.coordinator.makeVC(for: safePage) {
-                let dir: UIPageViewController.NavigationDirection = (safePage >= currentVC.pageIndex) ? .forward : .reverse
-                pvc.setViewControllers([targetVC], direction: dir, animated: false)
-            }
-        } else if let targetVC = context.coordinator.makeVC(for: safePage) {
-            pvc.setViewControllers([targetVC], direction: .forward, animated: false)
+        let safePage = max(0, min(currentPage, max(0, slices.count - 1)))
+        let needsReload = context.coordinator.needsReload(pvc: pvc, parent: self, safePage: safePage)
+        guard needsReload else { return }
+
+        // 关键保护：用户手势翻页进行中绝对不可调用 setViewControllers，否则 UIPageViewController 状态机会死锁翻不动
+        if context.coordinator.isUserTransitioning {
+            context.coordinator.pendingReloadAfterTransition = true
+            return
         }
-        context.coordinator.lastContentHash = fullChapterText.hashValue
-        context.coordinator.lastSliceCount = slices.count
-        context.coordinator.lastStyleSignature = styleSignature
-        context.coordinator.lastSliceHeadHash = sliceHeadHash
-        context.coordinator.lastBookmarkFlag = bmFlag
-        context.coordinator.lastHighlightSig = hiSig
+
+        context.coordinator.applyReload(pvc: pvc, safePage: safePage)
     }
 
     final class Coordinator: NSObject, UIPageViewControllerDataSource, UIPageViewControllerDelegate {
         var parent: PageCurlContainerView
+        weak var pageViewController: UIPageViewController?
+        var isUserTransitioning: Bool = false
+        var pendingReloadAfterTransition: Bool = false
+
+        var lastChapterId: String = ""
+        var lastContentLength: Int = 0
         var lastContentHash: Int = 0
         var lastSliceCount: Int = 0
         var lastStyleSignature: String = ""
-        var lastSliceHeadHash: Int = 0
         var lastBookmarkFlag: Bool = false
         var lastHighlightSig: String = ""
 
         init(_ parent: PageCurlContainerView) {
             self.parent = parent
+        }
+
+        func recordSnapshot(for p: PageCurlContainerView, page: Int) {
+            lastChapterId = p.chapterId
+            lastContentLength = p.fullChapterText.count
+            lastContentHash = p.fullChapterText.hashValue
+            lastSliceCount = p.slices.count
+            lastStyleSignature = p.styleSignature
+            lastBookmarkFlag = p.isCurrentPageBookmarked(page)
+            lastHighlightSig = p.highlightGlobalRange.map { "\($0.location)-\($0.length)" } ?? ""
+        }
+
+        func needsReload(pvc: UIPageViewController, parent p: PageCurlContainerView, safePage: Int) -> Bool {
+            let bmFlag = p.isCurrentPageBookmarked(safePage)
+            let hiSig = p.highlightGlobalRange.map { "\($0.location)-\($0.length)" } ?? ""
+            guard let currentVC = pvc.viewControllers?.first as? NovelPageViewController else {
+                return true
+            }
+            return currentVC.pageIndex != safePage
+                || lastChapterId != p.chapterId
+                || lastContentLength != p.fullChapterText.count
+                || lastContentHash != p.fullChapterText.hashValue
+                || lastSliceCount != p.slices.count
+                || lastStyleSignature != p.styleSignature
+                || lastBookmarkFlag != bmFlag
+                || lastHighlightSig != hiSig
+        }
+
+        func applyReload(pvc: UIPageViewController, safePage: Int) {
+            guard !isUserTransitioning else {
+                pendingReloadAfterTransition = true
+                return
+            }
+            if let targetVC = makeVC(for: safePage) {
+                let currentIdx = (pvc.viewControllers?.first as? NovelPageViewController)?.pageIndex ?? safePage
+                let dir: UIPageViewController.NavigationDirection = (safePage >= currentIdx) ? .forward : .reverse
+                pvc.setViewControllers([targetVC], direction: dir, animated: false)
+            }
+            recordSnapshot(for: parent, page: safePage)
         }
 
         func makeVC(for index: Int) -> NovelPageViewController? {
@@ -195,17 +230,36 @@ struct PageCurlContainerView: UIViewControllerRepresentable {
             }
         }
 
+        func pageViewController(_ pageViewController: UIPageViewController, willTransitionTo pendingViewControllers: [UIViewController]) {
+            isUserTransitioning = true
+        }
+
         func pageViewController(_ pageViewController: UIPageViewController, didFinishAnimating finished: Bool, previousViewControllers: [UIViewController], transitionCompleted completed: Bool) {
-            guard completed else { return }
-            if let currentVC = pageViewController.viewControllers?.first as? NovelPageViewController {
-                parent.currentPage = currentVC.pageIndex
-            } else if let edgeVC = pageViewController.viewControllers?.first as? ChapterEdgeTransitionVC {
-                DispatchQueue.main.async {
-                    switch edgeVC.direction {
-                    case .previous:
-                        self.parent.onNeedPreviousChapter()
-                    case .next:
-                        self.parent.onNeedNextChapter()
+            isUserTransitioning = false
+            if completed {
+                if let currentVC = pageViewController.viewControllers?.first as? NovelPageViewController {
+                    parent.currentPage = currentVC.pageIndex
+                    recordSnapshot(for: parent, page: currentVC.pageIndex)
+                } else if let edgeVC = pageViewController.viewControllers?.first as? ChapterEdgeTransitionVC {
+                    pendingReloadAfterTransition = false
+                    DispatchQueue.main.async {
+                        switch edgeVC.direction {
+                        case .previous:
+                            self.parent.onNeedPreviousChapter()
+                        case .next:
+                            self.parent.onNeedNextChapter()
+                        }
+                    }
+                    return
+                }
+            }
+            if pendingReloadAfterTransition {
+                pendingReloadAfterTransition = false
+                let safePage = max(0, min(parent.currentPage, max(0, parent.slices.count - 1)))
+                DispatchQueue.main.async { [weak self, weak pageViewController] in
+                    guard let self, let pvc = pageViewController, !self.isUserTransitioning else { return }
+                    if self.needsReload(pvc: pvc, parent: self.parent, safePage: safePage) {
+                        self.applyReload(pvc: pvc, safePage: safePage)
                     }
                 }
             }
@@ -221,7 +275,7 @@ private final class PageBacksideViewController: UIViewController {
 
     init(pageIndex: Int, sourceView: UIView?, isDark: Bool, palette: AntigravityPalette) {
         self.pageIndex = pageIndex
-        self.backColor = isDark ? UIColor(hex: 0x1B1B21) : UIColor(hex: 0xEFEFF2)
+        self.backColor = isDark ? UIColor(hex: 0x161617) : UIColor(hex: 0xEFEFF2)
         if let sourceView, sourceView.bounds.width > 0, sourceView.bounds.height > 0 {
             let renderer = UIGraphicsImageRenderer(bounds: sourceView.bounds)
             self.snapshotImage = renderer.image { ctx in

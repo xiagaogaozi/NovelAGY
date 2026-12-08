@@ -11,6 +11,8 @@ struct MessageListView: View {
     @State private var textSelectionTarget: SelectableTextPayload?
     @State private var autoScrollToBottom = true
     @State private var isBottomVisible = true
+    @State private var lastStreamScrollAt: Date = .distantPast
+    @State private var scrollScheduleToken = UUID()
 
     private let bottomAnchorId = "NOVELAGY_CHAT_BOTTOM_ANCHOR"
 
@@ -19,7 +21,8 @@ struct MessageListView: View {
         ScrollViewReader { proxy in
             ZStack(alignment: .bottomTrailing) {
                 ScrollView {
-                    LazyVStack(alignment: .leading, spacing: 18) {
+                    // 使用 VStack 而非 LazyVStack，避免流式长文本估算高度失真导致滚动条跳进底部空白虚空
+                    VStack(alignment: .leading, spacing: 18) {
                         if connection.messages.isEmpty {
                             emptyPlaceholder(p: p)
                         } else {
@@ -42,7 +45,6 @@ struct MessageListView: View {
                             .id(bottomAnchorId)
                             .onAppear {
                                 isBottomVisible = true
-                                autoScrollToBottom = true
                             }
                             .onDisappear {
                                 isBottomVisible = false
@@ -50,7 +52,7 @@ struct MessageListView: View {
                     }
                     .padding(.horizontal, 16)
                     .padding(.top, 16)
-                    .padding(.bottom, 12)
+                    .padding(.bottom, 14)
                     .frame(maxWidth: .infinity, alignment: .topLeading)
                     .contentShape(Rectangle())
                     .onTapGesture {
@@ -59,37 +61,46 @@ struct MessageListView: View {
                 }
                 .background(p.bgCanvas)
                 .scrollDismissesKeyboard(.interactively)
-                // 用户手动向上翻看历史记录时立刻解除自动置底，绝不强行拉回
+                // 用户手动向上翻看历史记录时立刻解除自动置底，绝不强行拉回；滑到底部或点回底按钮后再恢复
                 .simultaneousGesture(
                     DragGesture(minimumDistance: 10)
                         .onChanged { value in
-                            if value.translation.height > 14 {
+                            if value.translation.height > 14 && abs(value.translation.height) > abs(value.translation.width) {
                                 autoScrollToBottom = false
+                            }
+                        }
+                        .onEnded { value in
+                            if value.translation.height < -14 && isBottomVisible {
+                                autoScrollToBottom = true
                             }
                         }
                 )
                 .onAppear {
-                    scrollToBottom(proxy: proxy, animated: false)
+                    autoScrollToBottom = true
+                    scheduleStableScrollToBottom(proxy: proxy)
                 }
                 .onChange(of: connection.activeConversationId) { _ in
                     autoScrollToBottom = true
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) {
-                        scrollToBottom(proxy: proxy, animated: false)
-                    }
+                    scheduleStableScrollToBottom(proxy: proxy)
                 }
                 .onChange(of: connection.messages.count) { _ in
                     if autoScrollToBottom {
-                        scrollToBottom(proxy: proxy, animated: true)
+                        scheduleStableScrollToBottom(proxy: proxy)
                     }
                 }
-                .onChange(of: connection.messages.last?.text) { _ in
+                .onChange(of: connection.messages.last?.text.count ?? 0) { _ in
                     if autoScrollToBottom {
-                        scrollToBottom(proxy: proxy, animated: false)
+                        throttledStreamScrollToBottom(proxy: proxy)
                     }
                 }
-                .onChange(of: connection.messages.last?.toolCalls.count) { _ in
+                .onChange(of: connection.messages.last?.thought.count ?? 0) { _ in
                     if autoScrollToBottom {
-                        scrollToBottom(proxy: proxy, animated: false)
+                        throttledStreamScrollToBottom(proxy: proxy)
+                    }
+                }
+                .onChange(of: connection.messages.last?.toolCalls.count ?? 0) { _ in
+                    if autoScrollToBottom {
+                        throttledStreamScrollToBottom(proxy: proxy)
                     }
                 }
 
@@ -124,7 +135,34 @@ struct MessageListView: View {
                 proxy.scrollTo(bottomAnchorId, anchor: .bottom)
             }
         } else {
-            proxy.scrollTo(bottomAnchorId, anchor: .bottom)
+            var tx = Transaction()
+            tx.disablesAnimations = true
+            withTransaction(tx) {
+                proxy.scrollTo(bottomAnchorId, anchor: .bottom)
+            }
+        }
+    }
+
+    /// 切回 AGY 页面或切换会话时，等待 VStack 排版完成后稳稳滚回底部
+    private func scheduleStableScrollToBottom(proxy: ScrollViewProxy) {
+        let token = UUID()
+        scrollScheduleToken = token
+        for delay in [0.02, 0.12, 0.28] {
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay) {
+                guard scrollScheduleToken == token, autoScrollToBottom else { return }
+                scrollToBottom(proxy: proxy, animated: false)
+            }
+        }
+    }
+
+    /// 流式生成期间节流置底，等本帧布局测量完成后滚动，防止动画冲突或跳入空白
+    private func throttledStreamScrollToBottom(proxy: ScrollViewProxy) {
+        let now = Date()
+        guard now.timeIntervalSince(lastStreamScrollAt) >= 0.12 else { return }
+        lastStreamScrollAt = now
+        DispatchQueue.main.async {
+            guard autoScrollToBottom else { return }
+            scrollToBottom(proxy: proxy, animated: false)
         }
     }
 

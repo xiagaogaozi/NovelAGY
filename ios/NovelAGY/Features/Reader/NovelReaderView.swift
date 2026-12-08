@@ -75,6 +75,7 @@ struct NovelReaderView: View {
                             scrollReaderView(detail: detail, p: p)
                         } else if !slices.isEmpty {
                             PageCurlContainerView(
+                                chapterId: detail.id,
                                 slices: slices,
                                 fullChapterText: detail.content,
                                 chapterTitle: detail.title,
@@ -189,12 +190,19 @@ struct NovelReaderView: View {
         .onChange(of: theme.firstLineIndent) { _ in repaginate(keepProgress: true) }
         .onChange(of: theme.horizontalPadding) { _ in repaginate(keepProgress: true) }
         .onChange(of: theme.mode) { _ in repaginate(keepProgress: true) }
-        .onReceive(connection.chapterUpdatedSubject) { pid, cid in
+        .onReceive(connection.chapterUpdatedSubject) { pid, _ in
             guard pid == connection.selectedProjectId else { return }
-            if let current = chapterDetail, current.id == cid {
-                Task { await loadChapter(at: currentChapterIndex, keepPage: true) }
-            } else {
-                Task { await loadCurrentProjectChapters(preserveCurrent: true) }
+            Task { await syncChaptersSilently() }
+        }
+        .task(id: connection.isStreaming) {
+            if connection.isStreaming {
+                while !Task.isCancelled && connection.isStreaming {
+                    try? await Task.sleep(nanoseconds: 3_000_000_000)
+                    guard !Task.isCancelled else { break }
+                    await syncChaptersSilently()
+                }
+            } else if chapterDetail != nil || chapters.isEmpty {
+                await syncChaptersSilently()
             }
         }
         .sheet(item: Binding(
@@ -453,11 +461,56 @@ struct NovelReaderView: View {
         }
     }
 
+    /// 静默后台同步章节列表与当前章内容：不闪烁 loading、不打断翻页，仅在正文真实变化时重新分页
+    private func syncChaptersSilently() async {
+        guard let pid = connection.selectedProjectId else { return }
+        do {
+            let list = try await connection.fetchChapters(projectId: pid)
+            let listChanged = list.map(\.id) != chapters.map(\.id) || list.map(\.wordCount) != chapters.map(\.wordCount)
+            if listChanged {
+                self.chapters = list
+                connection.chapters = list
+            }
+            if list.isEmpty {
+                return
+            }
+            if let curId = chapterDetail?.id, let idx = list.firstIndex(where: { $0.id == curId }) {
+                currentChapterIndex = idx
+                let detail = try await connection.fetchChapterDetail(projectId: pid, chapterId: curId)
+                if detail.content != chapterDetail?.content || detail.title != chapterDetail?.title {
+                    chapterDetail = detail
+                    repaginate(keepProgress: true)
+                } else if listChanged {
+                    syncBridge()
+                }
+            } else if chapterDetail == nil {
+                await loadChapter(at: 0, keepPage: false)
+            } else {
+                let safeIdx = min(currentChapterIndex, list.count - 1)
+                await loadChapter(at: safeIdx, keepPage: true)
+            }
+        } catch {
+            // 静默同步失败时保留当前正在阅读的内容，绝不清空页面
+        }
+    }
+
     private func loadChapter(at index: Int, keepPage: Bool, jumpToEnd: Bool = false, restoredPage: Int? = nil, targetCharOffset: Int? = nil) async {
         guard let pid = connection.selectedProjectId, index >= 0, index < chapters.count else { return }
         currentChapterIndex = index
         do {
             let detail = try await connection.fetchChapterDetail(projectId: pid, chapterId: chapters[index].id)
+            if keepPage,
+               targetCharOffset == nil,
+               !jumpToEnd,
+               restoredPage == nil,
+               let existing = chapterDetail,
+               existing.id == detail.id,
+               existing.content == detail.content,
+               existing.title == detail.title,
+               !slices.isEmpty {
+                syncBridge()
+                return
+            }
             chapterDetail = detail
             repaginate(keepProgress: keepPage, jumpToEnd: jumpToEnd, restoredPage: restoredPage, targetCharOffset: targetCharOffset)
         } catch {}
