@@ -40,7 +40,7 @@ class ServerConfig(BaseModel):
     port: int = int(os.environ.get("NOVELAGY_PORT", "18765"))
     pairing_token: str = os.environ.get("NOVELAGY_TOKEN", "")
     agy_bin: str = os.environ.get("NOVELAGY_AGY_BIN", "agy")
-    default_model: str = os.environ.get("NOVELAGY_MODEL", "flash")
+    default_model: str = os.environ.get("NOVELAGY_MODEL", "gemini-4-neon-high")
     default_effort: str = os.environ.get("NOVELAGY_EFFORT", "medium")
     allowed_upload_exts: set[str] = {
         ".txt",

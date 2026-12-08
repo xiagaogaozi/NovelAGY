@@ -1,4 +1,4 @@
-"""Antigravity Agent 后端抽象与本机 `agy.exe` stream-json 驱动实现。"""
+"""Antigravity 常驻 ACP（Agent Client Protocol）后端：直接驱动本机 `agy acp` 守护进程。"""
 
 from __future__ import annotations
 
@@ -6,6 +6,7 @@ import asyncio
 import json
 import os
 import shutil
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, AsyncIterator
@@ -17,6 +18,14 @@ class AgentEvent:
 
     type: str  # thought_delta | text_delta | tool_call | tool_result | done | error
     data: dict[str, Any] = field(default_factory=dict)
+
+
+DEFAULT_FALLBACK_MODELS: list[dict[str, str]] = [
+    {"id": "gemini-4-neon-high", "name": "Gemini 4 Neon (High)"},
+    {"id": "gemini-4-neon-medium", "name": "Gemini 4 Neon (Medium)"},
+    {"id": "gemini-4-hydrogen-high", "name": "Gemini 4 Hydrogen (High)"},
+    {"id": "claude-sonnet-5-5-high", "name": "Claude Sonnet 5.5 (High)"},
+]
 
 
 def build_novel_prompt(
@@ -66,267 +75,258 @@ def build_novel_prompt(
     return "\n\n".join(parts)
 
 
-def parse_agy_stream_line(line: str) -> list[AgentEvent]:
-    """解析 `agy --output-format stream-json` 单行 NDJSON，产出标准化事件列表。"""
-    raw = line.strip()
-    if not raw:
-        return []
-    try:
-        obj = json.loads(raw)
-    except json.JSONDecodeError:
-        # 非 JSON 诊断日志直接忽略或透传
-        return []
+def build_agy_subprocess_env() -> dict[str, str]:
+    """构造 agy acp 守护进程环境变量：走 TUN 直连避免 7890 卡死，并关闭 Go ML-KEM 大包分片。"""
+    env = os.environ.copy()
+    env.setdefault("PYTHONIOENCODING", "utf-8")
+    for key in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"):
+        env.pop(key, None)
+    env["NO_PROXY"] = "localhost,127.0.0.1,::1"
+    env["no_proxy"] = "localhost,127.0.0.1,::1"
+    env["GODEBUG"] = "tlsmlkem=0"
+    return env
 
-    if not isinstance(obj, dict):
-        return []
 
-    event_name = str(obj.get("event") or obj.get("type") or "").lower()
+def parse_acp_session_update(update: dict[str, Any]) -> list[AgentEvent]:
+    """将 ACP `session/update` 通知的 `update` 对象转换为标准 AgentEvent。"""
+    kind = str(update.get("sessionUpdate") or "").lower()
     events: list[AgentEvent] = []
 
-    # 1. 最终汇总事件（实测结构）
-    if event_name == "result":
-        res = obj.get("result") or obj
-        status = str(res.get("status", "")).upper()
-        conv_id = res.get("conversation_id") or ""
-        if status == "ERROR" or res.get("error"):
-            err_msg = str(res.get("error") or "AGY 执行失败")
-            events.append(AgentEvent("error", {"message": err_msg, "agy_conversation_id": conv_id}))
-        else:
-            events.append(
-                AgentEvent(
-                    "done",
-                    {
-                        "agy_conversation_id": conv_id,
-                        "response": res.get("response", ""),
-                        "usage": res.get("usage", {}),
-                    },
-                )
-            )
-        return events
-
-    # 2. 思考过程增量
-    if event_name in ("thought", "thought_delta", "thinking", "thinking_delta"):
-        text = obj.get("delta") or obj.get("text") or obj.get("thinking") or obj.get("thought") or ""
+    if kind == "agent_thought_chunk":
+        content = update.get("content") or {}
+        text = content.get("text") if isinstance(content, dict) else str(content)
         if text:
             events.append(AgentEvent("thought_delta", {"text": str(text)}))
         return events
 
-    # 3. 文本输出增量
-    if event_name in ("text", "text_delta", "delta", "assistant_delta", "content_delta"):
-        text = obj.get("delta") or obj.get("text") or obj.get("content") or ""
+    if kind == "agent_message_chunk":
+        content = update.get("content") or {}
+        text = content.get("text") if isinstance(content, dict) else str(content)
         if text:
             events.append(AgentEvent("text_delta", {"text": str(text)}))
         return events
 
-    # 4. 工具调用与结果
-    if event_name in ("tool_call", "tool_use", "function_call"):
-        name = obj.get("name") or obj.get("tool") or "tool"
-        args = obj.get("args") or obj.get("arguments") or obj.get("input") or {}
-        call_id = obj.get("id") or obj.get("call_id") or ""
-        events.append(AgentEvent("tool_call", {"id": call_id, "name": name, "args": args}))
+    if kind == "tool_call":
+        call_id = str(update.get("toolCallId") or update.get("id") or "")
+        title = str(update.get("title") or update.get("name") or update.get("kind") or "tool")
+        raw_input = update.get("rawInput") or update.get("input") or {}
+        if not isinstance(raw_input, dict):
+            raw_input = {"value": str(raw_input)}
+        events.append(AgentEvent("tool_call", {"id": call_id, "name": title, "args": raw_input}))
         return events
 
-    if event_name in ("tool_result", "function_result"):
-        name = obj.get("name") or obj.get("tool") or "tool"
-        call_id = obj.get("id") or obj.get("call_id") or ""
-        ok = not bool(obj.get("is_error") or obj.get("error"))
-        events.append(AgentEvent("tool_result", {"id": call_id, "name": name, "ok": ok}))
+    if kind == "tool_call_update":
+        status = str(update.get("status") or "").lower()
+        if status in ("completed", "failed", "error"):
+            call_id = str(update.get("toolCallId") or update.get("id") or "")
+            title = str(update.get("title") or update.get("name") or "tool")
+            events.append(AgentEvent("tool_result", {"id": call_id, "name": title, "ok": status == "completed"}))
         return events
-
-    # 5. 复合 message / assistant 块（部分 CLI 版本把内容包在 message.content 里）
-    if event_name in ("assistant", "message"):
-        msg = obj.get("message") or obj
-        content = msg.get("content")
-        if isinstance(content, str) and content:
-            events.append(AgentEvent("text_delta", {"text": content}))
-        elif isinstance(content, list):
-            for block in content:
-                if not isinstance(block, dict):
-                    continue
-                btype = str(block.get("type", "")).lower()
-                if btype in ("thinking", "thought"):
-                    t = block.get("thinking") or block.get("thought") or block.get("text") or ""
-                    if t:
-                        events.append(AgentEvent("thought_delta", {"text": str(t)}))
-                elif btype == "text":
-                    t = block.get("text") or ""
-                    if t:
-                        events.append(AgentEvent("text_delta", {"text": str(t)}))
-                elif btype in ("tool_use", "tool_call"):
-                    events.append(
-                        AgentEvent(
-                            "tool_call",
-                            {
-                                "id": block.get("id", ""),
-                                "name": block.get("name", "tool"),
-                                "args": block.get("input") or block.get("args") or {},
-                            },
-                        )
-                    )
-        return events
-
-    # 6. 错误事件
-    if event_name == "error":
-        err = obj.get("error") or obj.get("message") or "未知错误"
-        if isinstance(err, dict):
-            err = err.get("message") or json.dumps(err, ensure_ascii=False)
-        events.append(AgentEvent("error", {"message": str(err)}))
 
     return events
 
 
-import re
-import time
+class AgyAcpBackend:
+    """常驻 `agy acp` 守护进程驱动：零冷启动、完整模型同步、多会话并发流式输出。"""
 
-
-DEFAULT_FALLBACK_MODELS: list[dict[str, str]] = [
-    {"id": "flash", "name": "flash (自动默认)"},
-    {"id": "pro", "name": "pro"},
-    {"id": "flash_lite", "name": "flash_lite"},
-]
-
-
-def parse_agy_models_output(raw: str) -> list[dict[str, str]]:
-    """解析 `agy models` 文本输出为标准模型列表 `[{"id": ..., "name": ...}]`。"""
-    models: list[dict[str, str]] = []
-    seen: set[str] = set()
-    for line in raw.splitlines():
-        s = line.strip()
-        if not s:
-            continue
-        lower = s.lower()
-        if lower.startswith("fetching") or lower.startswith("available") or lower.startswith("error:") or set(s) <= {"-", "=", " ", "|"}:
-            continue
-        if lower.startswith("model") and ("id" in lower or "name" in lower or "alias" in lower):
-            continue
-        s = re.sub(r"^[-*•]\s+", "", s)
-        parts = re.split(r"\s{2,}|\s*\|\s*|\s+-\s+", s, maxsplit=1)
-        model_id = parts[0].strip().strip("`")
-        if not model_id or (" " in model_id and len(parts) == 1):
-            tokens = s.split()
-            if not tokens:
-                continue
-            model_id = tokens[0].strip("`")
-            label = s[len(tokens[0]) :].strip(" -|") or model_id
-        else:
-            label = parts[1].strip() if len(parts) > 1 and parts[1].strip() else model_id
-
-        # 去掉 label 中多余重复的 model_id 前缀
-        if label.lower().startswith(model_id.lower()) and len(label) > len(model_id):
-            rest = label[len(model_id) :].strip(" -|()")
-            if rest:
-                label = rest
-
-        if model_id and model_id not in seen:
-            seen.add(model_id)
-            models.append({"id": model_id, "name": label})
-    return models
-
-
-def _read_windows_system_proxy() -> str | None:
-    """读取 Windows 系统代理设置（如 127.0.0.1:7890），避免 agy 子进程直连超时。"""
-    if os.name != "nt":
-        return None
-    try:
-        import winreg
-
-        with winreg.OpenKey(
-            winreg.HKEY_CURRENT_USER,
-            r"Software\Microsoft\Windows\CurrentVersion\Internet Settings",
-        ) as key:
-            enabled, _ = winreg.QueryValueEx(key, "ProxyEnable")
-            if not enabled:
-                return None
-            server, _ = winreg.QueryValueEx(key, "ProxyServer")
-            server_str = str(server).strip()
-            if not server_str:
-                return None
-            if "=" in server_str:
-                for part in server_str.split(";"):
-                    if part.lower().startswith("https=") or part.lower().startswith("http="):
-                        server_str = part.split("=", 1)[1].strip()
-                        break
-            if "://" not in server_str:
-                server_str = f"http://{server_str}"
-            return server_str
-    except OSError:
-        return None
-
-
-def build_agy_subprocess_env() -> dict[str, str]:
-    """构造 agy.exe 运行环境变量，确保 UTF-8 编码、继承系统代理并绕过本地回环代理。"""
-    env = os.environ.copy()
-    env.setdefault("PYTHONIOENCODING", "utf-8")
-    # 关键：必须设置 NO_PROXY 防止 agy 内部通信走 127.0.0.1:7890 导致 EOF
-    env.setdefault("NO_PROXY", "localhost,127.0.0.1,::1")
-    env.setdefault("no_proxy", "localhost,127.0.0.1,::1")
-    if not (env.get("HTTPS_PROXY") or env.get("https_proxy") or env.get("HTTP_PROXY") or env.get("http_proxy")):
-        proxy_url = _read_windows_system_proxy()
-        if proxy_url:
-            env["HTTP_PROXY"] = proxy_url
-            env["HTTPS_PROXY"] = proxy_url
-            env["http_proxy"] = proxy_url
-            env["https_proxy"] = proxy_url
-    return env
-
-
-def _should_pass_effort(model: str, effort: str) -> bool:
-    if not effort:
-        return False
-    lower = model.lower()
-    if any(lower.endswith(suffix) for suffix in ("-low", "-medium", "-high", "-xhigh", "-max")):
-        return False
-    return True
-
-
-class AgyCliBackend:
-    """调用本机 `agy.exe` 进行流式对话与本地小说文件操作。"""
-
-    def __init__(self, agy_bin: str = "agy") -> None:
+    def __init__(self, agy_bin: str = "agy", default_cwd: Path | None = None) -> None:
         self.agy_bin = agy_bin
-        self._active_procs: dict[str, asyncio.subprocess.Process] = {}
+        self.default_cwd = default_cwd or Path.cwd()
+        self._proc: asyncio.subprocess.Process | None = None
+        self._reader_task: asyncio.Task[None] | None = None
+        self._write_lock = asyncio.Lock()
+        self._start_lock = asyncio.Lock()
+        self._next_id = 1
+        self._pending: dict[int, asyncio.Future[dict[str, Any]]] = {}
+        self._session_queues: dict[str, asyncio.Queue[AgentEvent | None]] = {}
+        self._local_to_acp_session: dict[str, str] = {}
         self._cached_models: list[dict[str, str]] = []
-        self._models_fetched_at: float = 0.0
+        self._default_model: str = "gemini-4-neon-high"
 
     def resolve_binary(self) -> str:
         found = shutil.which(self.agy_bin)
         return found or self.agy_bin
 
-    async def list_models(self, force_refresh: bool = False) -> list[dict[str, str]]:
-        """调用本机 `agy models` 同步可用模型列表（带 5 分钟缓存）。"""
-        now = time.time()
-        if not force_refresh and self._cached_models and (now - self._models_fetched_at < 300):
-            return self._cached_models
-
-        try:
-            proc = await asyncio.create_subprocess_exec(
+    async def start(self) -> None:
+        """启动并初始化常驻 `agy acp` 进程（幂等）。"""
+        async with self._start_lock:
+            if self._proc is not None and self._proc.returncode is None:
+                return
+            cmd = [
                 self.resolve_binary(),
-                "models",
+                "acp",
+                "--dangerously-skip-permissions",
+                "--include-default-customizations=false",
+                "--disable-telemetry",
+            ]
+            env = build_agy_subprocess_env()
+            print(f"[NovelAGY] 正在启动常驻 Antigravity ACP 引擎: {' '.join(cmd)}")
+            self._proc = await asyncio.create_subprocess_exec(
+                *cmd,
+                cwd=str(self.default_cwd if self.default_cwd.exists() else Path.cwd()),
+                stdin=asyncio.subprocess.PIPE,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
-                env=build_agy_subprocess_env(),
+                env=env,
             )
-            stdout, _ = await asyncio.wait_for(proc.communicate(), timeout=15.0)
-            text = stdout.decode("utf-8", errors="replace")
-            parsed = parse_agy_models_output(text)
-            if parsed:
-                self._cached_models = parsed
-                self._models_fetched_at = now
-                return parsed
-        except (OSError, asyncio.TimeoutError):
-            pass
+            self._reader_task = asyncio.create_task(self._read_loop())
+            await self._rpc(
+                "initialize",
+                {"protocolVersion": 1, "clientCapabilities": {}},
+                timeout=30.0,
+            )
+            print("[NovelAGY] Antigravity ACP 引擎已就绪")
+
+    async def stop(self) -> None:
+        """停止常驻 ACP 进程。"""
+        if self._reader_task:
+            self._reader_task.cancel()
+            self._reader_task = None
+        if self._proc and self._proc.returncode is None:
+            self._proc.terminate()
+            try:
+                await asyncio.wait_for(self._proc.wait(), timeout=3.0)
+            except asyncio.TimeoutError:
+                self._proc.kill()
+        self._proc = None
+
+    async def _send_raw(self, payload: dict[str, Any]) -> None:
+        assert self._proc is not None and self._proc.stdin is not None
+        line = (json.dumps(payload, ensure_ascii=False) + "\n").encode("utf-8")
+        async with self._write_lock:
+            self._proc.stdin.write(line)
+            await self._proc.stdin.drain()
+
+    async def _rpc(self, method: str, params: dict[str, Any], timeout: float = 60.0) -> dict[str, Any]:
+        req_id = self._next_id
+        self._next_id += 1
+        fut: asyncio.Future[dict[str, Any]] = asyncio.get_running_loop().create_future()
+        self._pending[req_id] = fut
+        await self._send_raw({"jsonrpc": "2.0", "id": req_id, "method": method, "params": params})
+        try:
+            resp = await asyncio.wait_for(fut, timeout=timeout)
+        finally:
+            self._pending.pop(req_id, None)
+        if "error" in resp and resp["error"]:
+            err = resp["error"]
+            msg = err.get("message") if isinstance(err, dict) else str(err)
+            raise RuntimeError(msg or f"ACP RPC {method} 失败")
+        return resp.get("result") or {}
+
+    async def _notify(self, method: str, params: dict[str, Any]) -> None:
+        await self._send_raw({"jsonrpc": "2.0", "method": method, "params": params})
+
+    async def _read_loop(self) -> None:
+        assert self._proc is not None and self._proc.stdout is not None
+        try:
+            while True:
+                raw_line = await self._proc.stdout.readline()
+                if not raw_line:
+                    break
+                line = raw_line.decode("utf-8", errors="replace").strip()
+                if not line:
+                    continue
+                try:
+                    obj = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                if not isinstance(obj, dict):
+                    continue
+
+                if "id" in obj and obj["id"] in self._pending:
+                    fut = self._pending.get(obj["id"])
+                    if fut and not fut.done():
+                        fut.set_result(obj)
+                    continue
+
+                if obj.get("method") == "session/update":
+                    params = obj.get("params") or {}
+                    sid = str(params.get("sessionId") or "")
+                    update = params.get("update") or {}
+                    q = self._session_queues.get(sid)
+                    if q is not None:
+                        for ev in parse_acp_session_update(update):
+                            await q.put(ev)
+        except asyncio.CancelledError:
+            raise
+        finally:
+            for fut in list(self._pending.values()):
+                if not fut.done():
+                    fut.set_exception(RuntimeError("Antigravity ACP 进程已退出"))
+            for q in list(self._session_queues.values()):
+                await q.put(None)
+
+    def _update_models_cache(self, session_result: dict[str, Any]) -> None:
+        models_block = session_result.get("models") or {}
+        avail = models_block.get("availableModels") or []
+        parsed: list[dict[str, str]] = []
+        for item in avail:
+            if not isinstance(item, dict):
+                continue
+            mid = str(item.get("modelId") or "").strip()
+            name = str(item.get("name") or mid).strip()
+            if mid:
+                parsed.append({"id": mid, "name": name})
+        if parsed:
+            self._cached_models = parsed
+        cur = str(models_block.get("currentModelId") or "").strip()
+        if cur:
+            self._default_model = cur
+
+    async def list_models(self, force_refresh: bool = False) -> list[dict[str, str]]:
+        """通过常驻 ACP 获取本机 Antigravity 真实模型列表。"""
+        if not force_refresh and self._cached_models:
+            return self._cached_models
+        try:
+            await self.start()
+            cwd = self.default_cwd if self.default_cwd.exists() else Path.cwd()
+            res = await self._rpc("session/new", {"cwd": str(cwd), "mcpServers": []}, timeout=45.0)
+            self._update_models_cache(res)
+            if self._cached_models:
+                return self._cached_models
+        except Exception as exc:
+            print(f"[NovelAGY] 拉取 ACP 模型列表失败: {exc}")
         return self._cached_models or DEFAULT_FALLBACK_MODELS
 
     async def cancel(self, local_conv_id: str) -> bool:
-        proc = self._active_procs.get(local_conv_id)
-        if proc and proc.returncode is None:
-            proc.terminate()
+        sid = self._local_to_acp_session.get(local_conv_id)
+        if sid and self._proc and self._proc.returncode is None:
             try:
-                await asyncio.wait_for(proc.wait(), timeout=3.0)
-            except asyncio.TimeoutError:
-                proc.kill()
-            return True
+                await self._notify("session/cancel", {"sessionId": sid})
+                return True
+            except Exception:
+                return False
         return False
+
+    async def _ensure_session(self, local_conv_id: str, cwd: Path, saved_session_id: str | None) -> str:
+        existing = self._local_to_acp_session.get(local_conv_id)
+        if existing:
+            return existing
+        if saved_session_id:
+            try:
+                res = await self._rpc(
+                    "session/load",
+                    {"sessionId": saved_session_id, "cwd": str(cwd), "mcpServers": []},
+                    timeout=30.0,
+                )
+                self._update_models_cache(res)
+                self._local_to_acp_session[local_conv_id] = saved_session_id
+                return saved_session_id
+            except Exception:
+                pass
+
+        res = await self._rpc("session/new", {"cwd": str(cwd), "mcpServers": []}, timeout=45.0)
+        self._update_models_cache(res)
+        sid = str(res.get("sessionId") or "")
+        if not sid:
+            raise RuntimeError("ACP session/new 未返回 sessionId")
+        self._local_to_acp_session[local_conv_id] = sid
+        # 默认切换为 accept-edits，确保写作/改稿时可直接读写本地小说文件
+        try:
+            await self._rpc("session/set_mode", {"sessionId": sid, "modeId": "accept-edits"}, timeout=10.0)
+        except Exception:
+            pass
+        return sid
 
     async def stream_chat(
         self,
@@ -334,83 +334,59 @@ class AgyCliBackend:
         prompt: str,
         cwd: Path,
         agy_conversation_id: str | None = None,
-        model: str = "flash",
+        model: str = "gemini-4-neon-high",
         effort: str = "medium",
     ) -> AsyncIterator[AgentEvent]:
-        cmd = [
-            self.resolve_binary(),
-            "--output-format",
-            "stream-json",
-            "--dangerously-skip-permissions",
-            "--mode",
-            "accept-edits",
-            "--model",
-            model,
-        ]
-        if _should_pass_effort(model, effort):
-            cmd.extend(["--effort", effort])
-        if agy_conversation_id:
-            cmd.extend(["--conversation", agy_conversation_id])
-        cmd.extend(["--print", prompt])
+        del effort  # ACP 模型 ID 已内置思考等级后缀
+        try:
+            await self.start()
+            sid = await self._ensure_session(local_conv_id, cwd, agy_conversation_id)
+        except Exception as exc:
+            yield AgentEvent("error", {"message": f"启动本机 Antigravity 失败：{exc}"})
+            return
 
-        env = build_agy_subprocess_env()
-        max_attempts = 2
-        for attempt in range(1, max_attempts + 1):
-            print(f"[NovelAGY] 启动 agy (第{attempt}次): model={model}, cwd={cwd}, proxy={env.get('HTTPS_PROXY', 'none')}")
+        if model:
+            try:
+                await self._rpc("session/set_model", {"sessionId": sid, "modelId": model}, timeout=15.0)
+            except Exception as exc:
+                print(f"[NovelAGY] 切换模型 {model} 警告（继续使用默认模型）: {exc}")
 
-            proc = await asyncio.create_subprocess_exec(
-                *cmd,
-                cwd=str(cwd),
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
-                env=env,
+        queue: asyncio.Queue[AgentEvent | None] = asyncio.Queue()
+        self._session_queues[sid] = queue
+
+        prompt_task = asyncio.create_task(
+            self._rpc(
+                "session/prompt",
+                {"sessionId": sid, "prompt": [{"type": "text", "text": prompt}]},
+                timeout=300.0,
             )
-            self._active_procs[local_conv_id] = proc
-            emitted_text = False
-            saw_terminal = False
-            retryable_eof = False
+        )
+
+        def _on_done(_t: asyncio.Task[Any]) -> None:
+            queue.put_nowait(None)
+
+        prompt_task.add_done_callback(_on_done)
+
+        try:
+            while True:
+                ev = await queue.get()
+                if ev is None:
+                    break
+                yield ev
 
             try:
-                assert proc.stdout is not None
-                while True:
-                    raw_line = await proc.stdout.readline()
-                    if not raw_line:
-                        break
-                    line = raw_line.decode("utf-8", errors="replace")
-                    events = parse_agy_stream_line(line)
-                    for ev in events:
-                        if ev.type == "text_delta":
-                            emitted_text = True
-                        elif ev.type == "done":
-                            saw_terminal = True
-                            full_resp = str(ev.data.get("response") or "")
-                            if not emitted_text and full_resp:
-                                yield AgentEvent("text_delta", {"text": full_resp})
-                        elif ev.type == "error":
-                            err_msg = str(ev.data.get("message", ""))
-                            if attempt < max_attempts and not emitted_text and ("EOF" in err_msg or "TLS handshake timeout" in err_msg):
-                                retryable_eof = True
-                                break
-                            saw_terminal = True
-                        if not retryable_eof:
-                            yield ev
-                    if retryable_eof:
-                        break
-
-                rc = await proc.wait()
-                if retryable_eof:
-                    print("[NovelAGY] 检测到代理瞬时 EOF，1.5 秒后自动重试...")
-                    await asyncio.sleep(1.5)
-                    continue
-
-                if not saw_terminal:
-                    stderr_text = ""
-                    if proc.stderr is not None:
-                        stderr_text = (await proc.stderr.read()).decode("utf-8", errors="replace").strip()
-                    if rc != 0:
-                        yield AgentEvent("error", {"message": stderr_text or f"agy 进程异常退出 (code={rc})"})
-                    else:
-                        yield AgentEvent("done", {"agy_conversation_id": agy_conversation_id or "", "response": ""})
-                break
-            finally:
-                self._active_procs.pop(local_conv_id, None)
+                result = await prompt_task
+                yield AgentEvent(
+                    "done",
+                    {
+                        "agy_conversation_id": sid,
+                        "response": "",
+                        "usage": result.get("usage", {}),
+                    },
+                )
+            except Exception as exc:
+                yield AgentEvent("error", {"message": str(exc), "agy_conversation_id": sid})
+        finally:
+            self._session_queues.pop(sid, None)
+            if not prompt_task.done():
+                prompt_task.cancel()

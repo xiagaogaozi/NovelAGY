@@ -20,11 +20,12 @@ final class ConnectionManager: ObservableObject {
     @Published var isStreaming: Bool = false
     @Published var lastError: String?
     @Published var availableModels: [AGYModelOption] = [
-        AGYModelOption(id: "flash", name: "flash"),
-        AGYModelOption(id: "pro", name: "pro"),
-        AGYModelOption(id: "flash_lite", name: "flash_lite"),
+        AGYModelOption(id: "gemini-4-neon-high", name: "Gemini 4 Neon (High)"),
+        AGYModelOption(id: "gemini-4-neon-medium", name: "Gemini 4 Neon (Medium)"),
+        AGYModelOption(id: "gemini-4-hydrogen-high", name: "Gemini 4 Hydrogen (High)"),
+        AGYModelOption(id: "claude-sonnet-5-5-high", name: "Claude Sonnet 5.5 (High)"),
     ]
-    @Published var selectedModel: String = UserDefaults.standard.string(forKey: "novelagy.selectedModel") ?? "flash" {
+    @Published var selectedModel: String = UserDefaults.standard.string(forKey: "novelagy.selectedModel") ?? "gemini-4-neon-high" {
         didSet { UserDefaults.standard.set(selectedModel, forKey: "novelagy.selectedModel") }
     }
     @Published var chapters: [ChapterSummary] = []
@@ -183,6 +184,42 @@ final class ConnectionManager: ObservableObject {
         await refreshProjects()
         selectedProjectId = created.id
         return created
+    }
+
+    func deleteProject(projectId: String) async throws {
+        let encodedPid = projectId.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? projectId
+        let req = try authorizedRequest(path: "/api/projects/\(encodedPid)", method: "DELETE")
+        let (data, resp) = try await session.data(for: req)
+        if let http = resp as? HTTPURLResponse, http.statusCode >= 400 {
+            throw NSError(domain: "NovelAGY", code: http.statusCode, userInfo: [NSLocalizedDescriptionKey: extractError(data)])
+        }
+        if selectedProjectId == projectId {
+            selectedProjectId = nil
+            activeConversationId = nil
+            conversations = []
+            messages = []
+            chapters = []
+        }
+        await refreshProjects()
+    }
+
+    func deleteConversation(projectId: String, convId: String) async throws {
+        let encodedPid = projectId.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? projectId
+        let encodedCid = convId.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? convId
+        let req = try authorizedRequest(path: "/api/projects/\(encodedPid)/conversations/\(encodedCid)", method: "DELETE")
+        let (data, resp) = try await session.data(for: req)
+        if let http = resp as? HTTPURLResponse, http.statusCode >= 400 {
+            throw NSError(domain: "NovelAGY", code: http.statusCode, userInfo: [NSLocalizedDescriptionKey: extractError(data)])
+        }
+        conversations.removeAll { $0.id == convId }
+        if activeConversationId == convId {
+            activeConversationId = conversations.first?.id
+            if let nextId = activeConversationId {
+                await loadConversationHistory(projectId: projectId, convId: nextId)
+            } else {
+                messages = []
+            }
+        }
     }
 
     func fetchChapters(projectId: String) async throws -> [ChapterSummary] {

@@ -195,6 +195,13 @@ class NovelStore:
             updated_at=now,
         )
 
+    def delete_project(self, project_id: str) -> None:
+        """安全删除指定小说项目目录。"""
+        import shutil
+
+        project_dir = self._safe_project_dir(project_id)
+        shutil.rmtree(project_dir)
+
     def get_project_dir(self, project_id: str) -> Path:
         return self._safe_project_dir(project_id)
 

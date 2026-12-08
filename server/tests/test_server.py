@@ -13,7 +13,7 @@ SERVER_DIR = Path(__file__).resolve().parent.parent
 if str(SERVER_DIR) not in sys.path:
     sys.path.insert(0, str(SERVER_DIR))
 
-from agent_backend import AgentEvent, parse_agy_models_output, parse_agy_stream_line  # noqa: E402
+from agent_backend import AgentEvent, parse_acp_session_update  # noqa: E402
 from config import ServerConfig  # noqa: E402
 from main import create_app  # noqa: E402
 from novel_store import NovelStore  # noqa: E402
@@ -95,26 +95,20 @@ def test_novel_store_sort_encoding_and_replace(tmp_path: Path) -> None:
     assert updated == "夜色降临。\n暴雨倾盆。\n主角推开门。"
 
 
-def test_parse_agy_stream_line() -> None:
-    evs1 = parse_agy_stream_line('{"event":"thought","delta":"思考中"}')
+def test_parse_acp_session_update() -> None:
+    evs1 = parse_acp_session_update({"sessionUpdate": "agent_thought_chunk", "content": {"type": "text", "text": "思考中"}})
     assert len(evs1) == 1 and evs1[0].type == "thought_delta" and evs1[0].data["text"] == "思考中"
 
-    evs2 = parse_agy_stream_line(
-        '{"event":"result","result":{"conversation_id":"c1","status":"SUCCESS","response":"完成"}}'
-    )
-    assert len(evs2) == 1 and evs2[0].type == "done" and evs2[0].data["agy_conversation_id"] == "c1"
+    evs2 = parse_acp_session_update({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "你好"}})
+    assert len(evs2) == 1 and evs2[0].type == "text_delta" and evs2[0].data["text"] == "你好"
 
-    evs3 = parse_agy_stream_line(
-        '{"event":"result","result":{"conversation_id":"","status":"ERROR","error":"EOF"}}'
+    evs3 = parse_acp_session_update(
+        {"sessionUpdate": "tool_call", "toolCallId": "tc1", "title": "read_file", "rawInput": {"path": "正文/001.txt"}}
     )
-    assert len(evs3) == 1 and evs3[0].type == "error" and evs3[0].data["message"] == "EOF"
+    assert len(evs3) == 1 and evs3[0].type == "tool_call" and evs3[0].data["name"] == "read_file"
 
-    parsed_models = parse_agy_models_output(
-        "Fetching available models...\n"
-        "flash   Gemini Flash\n"
-        "claude-sonnet-4-5 | Claude Sonnet 4.5\n"
-    )
-    assert [m["id"] for m in parsed_models] == ["flash", "claude-sonnet-4-5"]
+    evs4 = parse_acp_session_update({"sessionUpdate": "tool_call_update", "toolCallId": "tc1", "status": "completed"})
+    assert len(evs4) == 1 and evs4[0].type == "tool_result" and evs4[0].data["ok"] is True
 
 
 def test_api_auth_crud_and_ws_chat(tmp_path: Path) -> None:
@@ -207,7 +201,7 @@ def test_api_auth_crud_and_ws_chat(tmp_path: Path) -> None:
     assert len(hist["messages"]) == 2
     assert hist["messages"][0]["display_attachments"] == ["lore.zip (1文件)"]
 
-    # 测试撤回单条消息
+    # 测试撤回单条消息与删除对话、删除小说项目
     del_resp = client.delete(
         f"/api/projects/新书/conversations/{conv_id}/messages/msg-user-1",
         headers=headers,
@@ -215,3 +209,11 @@ def test_api_auth_crud_and_ws_chat(tmp_path: Path) -> None:
     assert del_resp.status_code == 200
     hist_after = client.get(f"/api/projects/新书/conversations/{conv_id}", headers=headers).json()["conversation"]
     assert len(hist_after["messages"]) == 1
+
+    del_conv_resp = client.delete(f"/api/projects/新书/conversations/{conv_id}", headers=headers)
+    assert del_conv_resp.status_code == 200
+    assert client.get("/api/projects/新书/conversations", headers=headers).json()["conversations"] == []
+
+    del_proj_resp = client.delete("/api/projects/新书", headers=headers)
+    assert del_proj_resp.status_code == 200
+    assert not (tmp_path / "新书").exists()

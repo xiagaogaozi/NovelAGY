@@ -18,7 +18,7 @@ import uvicorn
 from fastapi import Depends, FastAPI, File, Header, HTTPException, Query, UploadFile, WebSocket, WebSocketDisconnect
 from pydantic import BaseModel
 
-from agent_backend import AgyCliBackend, build_novel_prompt
+from agent_backend import AgyAcpBackend, build_novel_prompt
 from config import ServerConfig, load_or_create_token
 from conversation_store import ConversationStore
 from novel_store import NovelStore, NovelStoreError
@@ -176,7 +176,7 @@ def print_pairing_qr(config: ServerConfig, advertise_ip: str | None = None) -> N
 def create_app(config: ServerConfig | None = None, backend: Any | None = None) -> FastAPI:
     cfg = config or ServerConfig()
     store = NovelStore(cfg.novels_root, cfg.ignored_dirs)
-    agent = backend or AgyCliBackend(cfg.agy_bin)
+    agent = backend or AgyAcpBackend(cfg.agy_bin, default_cwd=cfg.novels_root)
     hub = ConnectionHub()
     active_tasks: dict[str, asyncio.Task[Any]] = {}
 
@@ -206,12 +206,17 @@ def create_app(config: ServerConfig | None = None, backend: Any | None = None) -
 
         watcher = NovelFileWatcher(cfg.novels_root, cfg.ignored_dirs, loop, on_chapter_changed)
         watcher.start()
+        # 后台预热常驻 ACP 引擎与真实模型列表，不阻塞端口监听
+        warmup_task = asyncio.create_task(agent.list_models(force_refresh=True))
         try:
             yield
         finally:
+            warmup_task.cancel()
             watcher.stop()
             for t in list(active_tasks.values()):
                 t.cancel()
+            if hasattr(agent, "stop"):
+                await agent.stop()
 
     app = FastAPI(title="NovelAGY Bridge", version="0.1.0", lifespan=lifespan)
 
@@ -262,6 +267,14 @@ def create_app(config: ServerConfig | None = None, backend: Any | None = None) -
                 "updated_at": p.updated_at,
             }
         }
+
+    @app.delete("/api/projects/{project_id}", dependencies=[Depends(verify_token)])
+    async def delete_project(project_id: str) -> dict[str, Any]:
+        try:
+            store.delete_project(project_id)
+        except NovelStoreError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        return {"deleted": True}
 
     @app.get("/api/projects/{project_id}/chapters", dependencies=[Depends(verify_token)])
     async def list_chapters(project_id: str) -> dict[str, Any]:

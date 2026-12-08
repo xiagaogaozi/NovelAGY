@@ -72,6 +72,8 @@ struct ProjectConversationDrawer: View {
     @Binding var isOpen: Bool
     @State private var isNewProjectSheetOpen = false
     @State private var newProjectName = ""
+    @State private var projectPendingDelete: NovelProject?
+    @State private var convPendingDelete: ConversationSummary?
 
     var body: some View {
         let p = theme.palette
@@ -102,30 +104,49 @@ struct ProjectConversationDrawer: View {
                         .padding(.top, 12)
 
                     ForEach(connection.projects) { proj in
-                        Button {
-                            connection.selectedProjectId = proj.id
-                            Task {
-                                await connection.refreshConversations(projectId: proj.id)
-                                await connection.refreshChapters(projectId: proj.id)
-                            }
-                        } label: {
-                            HStack {
-                                Image(systemName: connection.selectedProjectId == proj.id ? "folder.fill" : "folder")
-                                    .foregroundColor(connection.selectedProjectId == proj.id ? p.accent : p.textSecondary)
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text(proj.name)
-                                        .font(.subheadline.weight(.medium))
-                                        .foregroundColor(p.textPrimary)
-                                    Text("\(proj.chapterCount) 章")
-                                        .font(.caption2)
-                                        .foregroundColor(p.textSecondary)
+                        HStack(spacing: 4) {
+                            Button {
+                                connection.selectedProjectId = proj.id
+                                Task {
+                                    await connection.refreshConversations(projectId: proj.id)
+                                    await connection.refreshChapters(projectId: proj.id)
                                 }
-                                Spacer()
+                            } label: {
+                                HStack {
+                                    Image(systemName: connection.selectedProjectId == proj.id ? "folder.fill" : "folder")
+                                        .foregroundColor(connection.selectedProjectId == proj.id ? p.accent : p.textSecondary)
+                                    VStack(alignment: .leading, spacing: 2) {
+                                        Text(proj.name)
+                                            .font(.subheadline.weight(.medium))
+                                            .foregroundColor(p.textPrimary)
+                                            .lineLimit(1)
+                                        Text("\(proj.chapterCount) 章")
+                                            .font(.caption2)
+                                            .foregroundColor(p.textSecondary)
+                                    }
+                                    Spacer()
+                                }
                             }
-                            .padding(.horizontal, 14)
-                            .padding(.vertical, 8)
-                            .background(connection.selectedProjectId == proj.id ? p.bgElevated : Color.clear)
-                            .clipShape(RoundedRectangle(cornerRadius: 10))
+                            Button {
+                                projectPendingDelete = proj
+                            } label: {
+                                Image(systemName: "trash")
+                                    .font(.caption)
+                                    .foregroundColor(p.textSecondary.opacity(0.75))
+                                    .padding(6)
+                            }
+                        }
+                        .padding(.leading, 14)
+                        .padding(.trailing, 6)
+                        .padding(.vertical, 6)
+                        .background(connection.selectedProjectId == proj.id ? p.bgElevated : Color.clear)
+                        .clipShape(RoundedRectangle(cornerRadius: 10))
+                        .contextMenu {
+                            Button(role: .destructive) {
+                                projectPendingDelete = proj
+                            } label: {
+                                Label("删除小说项目", systemImage: "trash")
+                            }
                         }
                         .padding(.horizontal, 8)
                     }
@@ -151,27 +172,45 @@ struct ProjectConversationDrawer: View {
                     .padding(.horizontal, 16)
 
                     ForEach(connection.conversations) { conv in
-                        Button {
-                            connection.activeConversationId = conv.id
-                            if let pid = connection.selectedProjectId {
-                                Task { await connection.loadConversationHistory(projectId: pid, convId: conv.id) }
+                        HStack(spacing: 4) {
+                            Button {
+                                connection.activeConversationId = conv.id
+                                if let pid = connection.selectedProjectId {
+                                    Task { await connection.loadConversationHistory(projectId: pid, convId: conv.id) }
+                                }
+                                withAnimation { isOpen = false }
+                            } label: {
+                                HStack {
+                                    Image(systemName: "bubble.left")
+                                        .font(.caption)
+                                        .foregroundColor(connection.activeConversationId == conv.id ? p.accent : p.textSecondary)
+                                    Text(conv.title)
+                                        .font(.subheadline)
+                                        .foregroundColor(p.textPrimary)
+                                        .lineLimit(1)
+                                    Spacer()
+                                }
                             }
-                            withAnimation { isOpen = false }
-                        } label: {
-                            HStack {
-                                Image(systemName: "bubble.left")
+                            Button {
+                                convPendingDelete = conv
+                            } label: {
+                                Image(systemName: "trash")
                                     .font(.caption)
-                                    .foregroundColor(connection.activeConversationId == conv.id ? p.accent : p.textSecondary)
-                                Text(conv.title)
-                                    .font(.subheadline)
-                                    .foregroundColor(p.textPrimary)
-                                    .lineLimit(1)
-                                Spacer()
+                                    .foregroundColor(p.textSecondary.opacity(0.75))
+                                    .padding(6)
                             }
-                            .padding(.horizontal, 14)
-                            .padding(.vertical, 8)
-                            .background(connection.activeConversationId == conv.id ? p.bgElevated : Color.clear)
-                            .clipShape(RoundedRectangle(cornerRadius: 10))
+                        }
+                        .padding(.leading, 14)
+                        .padding(.trailing, 6)
+                        .padding(.vertical, 6)
+                        .background(connection.activeConversationId == conv.id ? p.bgElevated : Color.clear)
+                        .clipShape(RoundedRectangle(cornerRadius: 10))
+                        .contextMenu {
+                            Button(role: .destructive) {
+                                convPendingDelete = conv
+                            } label: {
+                                Label("删除对话", systemImage: "trash")
+                            }
                         }
                         .padding(.horizontal, 8)
                     }
@@ -226,6 +265,34 @@ struct ProjectConversationDrawer: View {
                     }
                 }
             }
+        }
+        .alert("删除小说项目", isPresented: Binding(
+            get: { projectPendingDelete != nil },
+            set: { if !$0 { projectPendingDelete = nil } }
+        ), presenting: projectPendingDelete) { proj in
+            Button("取消", role: .cancel) { projectPendingDelete = nil }
+            Button("确认删除", role: .destructive) {
+                let targetId = proj.id
+                projectPendingDelete = nil
+                Task { try? await connection.deleteProject(projectId: targetId) }
+            }
+        } message: { proj in
+            Text("确定永久删除《\(proj.name)》及其本地目录中的所有章节、设定与历史对话吗？此操作不可撤销。")
+        }
+        .alert("删除历史对话", isPresented: Binding(
+            get: { convPendingDelete != nil },
+            set: { if !$0 { convPendingDelete = nil } }
+        ), presenting: convPendingDelete) { conv in
+            Button("取消", role: .cancel) { convPendingDelete = nil }
+            Button("删除", role: .destructive) {
+                let targetConvId = conv.id
+                convPendingDelete = nil
+                if let pid = connection.selectedProjectId {
+                    Task { try? await connection.deleteConversation(projectId: pid, convId: targetConvId) }
+                }
+            }
+        } message: { conv in
+            Text("确定删除对话“\(conv.title)”吗？")
         }
     }
 }

@@ -179,7 +179,7 @@ struct ChatComposerView: View {
                     }
 
                     Menu {
-                        Section("电脑端 AGY 可用模型") {
+                        Section("本机 Antigravity 模型") {
                             ForEach(connection.availableModels) { m in
                                 Button {
                                     connection.selectedModel = m.id
@@ -197,25 +197,12 @@ struct ChatComposerView: View {
                                 Label("刷新模型列表", systemImage: "arrow.clockwise")
                             }
                         }
-                        Section("思考深度") {
-                            ForEach(efforts, id: \.self) { ef in
-                                Button {
-                                    selectedEffort = ef
-                                } label: {
-                                    if selectedEffort == ef {
-                                        Label(ef, systemImage: "checkmark")
-                                    } else {
-                                        Text(ef)
-                                    }
-                                }
-                            }
-                        }
                     } label: {
                         HStack(spacing: 4) {
                             Image(systemName: "cpu")
-                            Text("\(currentModelLabel) · \(selectedEffort)")
+                            Text(currentModelLabel)
                                 .lineLimit(1)
-                                .truncationMode(.middle)
+                                .truncationMode(.tail)
                         }
                         .font(.caption.weight(.medium))
                         .foregroundColor(p.textSecondary)
