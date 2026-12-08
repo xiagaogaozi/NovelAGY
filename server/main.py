@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
+import os
 import shutil
 import socket
 import sys
@@ -16,7 +17,7 @@ from typing import Any
 
 import qrcode
 import uvicorn
-from fastapi import Depends, FastAPI, File, Header, HTTPException, Query, UploadFile, WebSocket, WebSocketDisconnect
+from fastapi import Depends, FastAPI, File, Header, HTTPException, Query, Request, UploadFile, WebSocket, WebSocketDisconnect
 from pydantic import BaseModel
 
 from agent_backend import AgyAcpBackend, build_history_recovery_prompt, build_novel_prompt
@@ -274,17 +275,39 @@ def create_app(config: ServerConfig | None = None, backend: Any | None = None) -
         }
 
     @app.get("/api/local/pairing_info")
-    async def local_pairing_info() -> dict[str, Any]:
+    async def local_pairing_info(request: Request) -> dict[str, Any]:
         """仅限本机桌面插件访问：返回当前二维码 SVG、连接地址、Token 与状态。"""
+        host = request.client.host if request.client else ""
+        if host and host not in ("127.0.0.1", "::1", "localhost", "testclient"):
+            raise HTTPException(status_code=403, detail="仅限本机访问")
         svg_str, info = build_pairing_qr_svg(cfg)
         return {
             "status": "ok",
+            "pid": os.getpid(),
             "pairing": info,
             "qr_svg": svg_str,
             "novels_root": str(cfg.novels_root),
             "active_tasks": len(active_tasks),
             "online_clients": len(hub._clients),
         }
+
+    @app.post("/api/local/shutdown")
+    async def local_shutdown(request: Request) -> dict[str, str]:
+        """仅限本机桌面插件调用：优雅关闭 Bridge 服务及常驻 ACP 引擎。"""
+        host = request.client.host if request.client else ""
+        if host not in ("127.0.0.1", "::1", "localhost"):
+            raise HTTPException(status_code=403, detail="仅限本机访问")
+
+        async def _exit_soon() -> None:
+            await asyncio.sleep(0.15)
+            try:
+                if hasattr(agent, "stop"):
+                    await agent.stop()
+            finally:
+                os._exit(0)
+
+        asyncio.create_task(_exit_soon())
+        return {"status": "stopping"}
 
     @app.get("/api/models", dependencies=[Depends(verify_token)])
     async def list_models(refresh: bool = Query(default=False)) -> dict[str, Any]:

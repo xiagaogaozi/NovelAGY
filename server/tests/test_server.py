@@ -265,6 +265,8 @@ def test_acp_session_not_found_auto_recovery(tmp_path: Path) -> None:
             if params.get("sessionId") == "stale-session-uuid":
                 raise RuntimeError("Session not found: stale-session-uuid")
             return {}
+        if method == "session/load":
+            raise RuntimeError("not found on disk")
         if method == "session/new":
             return {"sessionId": "fresh-session-uuid"}
         if method == "session/set_mode":
@@ -308,3 +310,44 @@ def test_acp_session_not_found_auto_recovery(tmp_path: Path) -> None:
     prompt_calls = [p for m, p in calls if m == "session/prompt"]
     assert len(prompt_calls) == 1
     assert "会话自动续接上下文" in prompt_calls[0]["prompt"][0]["text"]
+
+    # 场景 2：硬盘上仍保留该会话时，应优先通过 session/load 完整恢复原 sessionId
+    backend2 = AgyAcpBackend(default_cwd=tmp_path)
+    backend2._local_to_acp_session["conv-2"] = "persisted-uuid"
+    loaded = {"done": False}
+
+    async def fake_rpc_load_ok(method: str, params: dict[str, Any], timeout: float = 60.0) -> dict[str, Any]:
+        del timeout
+        if method == "session/set_model":
+            if not loaded["done"]:
+                raise RuntimeError("Session not found: persisted-uuid")
+            return {}
+        if method == "session/load":
+            loaded["done"] = True
+            return {"sessionId": "persisted-uuid"}
+        if method == "session/prompt":
+            q = backend2._session_queues.get("persisted-uuid")
+            if q is not None:
+                await q.put(AgentEvent("text_delta", {"text": "原会话已恢复"}))
+            return {"usage": {"total_tokens": 5}}
+        return {}
+
+    backend2.start = fake_start  # type: ignore[method-assign]
+    backend2._rpc = fake_rpc_load_ok  # type: ignore[method-assign]
+
+    async def run2() -> list[AgentEvent]:
+        out: list[AgentEvent] = []
+        async for ev in backend2.stream_chat(
+            local_conv_id="conv-2",
+            prompt="接着聊",
+            cwd=tmp_path,
+            agy_conversation_id="persisted-uuid",
+            model="gemini-4-neon-high",
+            recovery_prompt=recovery,
+        ):
+            out.append(ev)
+        return out
+
+    events2 = asyncio.run(run2())
+    assert [e.type for e in events2] == ["text_delta", "done"]
+    assert events2[-1].data["agy_conversation_id"] == "persisted-uuid"

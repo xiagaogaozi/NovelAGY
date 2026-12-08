@@ -444,18 +444,39 @@ class AgyAcpBackend:
 
         effective_prompt = recovery_prompt if (recreated and recovery_prompt) else prompt
 
+        async def _recover_session(stale_sid: str) -> tuple[str, bool]:
+            """旧句柄报 Session not found 时，先尝试 session/load 从硬盘恢复原对话，失败再新建。"""
+            self._local_to_acp_session.pop(local_conv_id, None)
+            target_id = agy_conversation_id or stale_sid
+            if target_id:
+                try:
+                    res = await self._rpc(
+                        "session/load",
+                        {"sessionId": target_id, "cwd": str(cwd), "mcpServers": []},
+                        timeout=30.0,
+                    )
+                    self._update_models_cache(res)
+                    loaded_sid = str(res.get("sessionId") or target_id)
+                    self._local_to_acp_session[local_conv_id] = loaded_sid
+                    print(f"[NovelAGY] 已从本地持久化记录恢复 ACP 会话: {loaded_sid}")
+                    return loaded_sid, False
+                except Exception:
+                    pass
+            new_sid = await self._create_new_session(local_conv_id, cwd)
+            return new_sid, True
+
         for attempt in range(2):
             try:
                 await self._apply_model(sid, model)
             except Exception as exc:
                 if attempt == 0 and self._is_session_not_found(exc):
-                    self._local_to_acp_session.pop(local_conv_id, None)
                     try:
-                        sid = await self._create_new_session(local_conv_id, cwd)
-                        effective_prompt = recovery_prompt or prompt
+                        sid, newly_created = await _recover_session(sid)
+                        if newly_created and recovery_prompt:
+                            effective_prompt = recovery_prompt
                         continue
                     except Exception as create_exc:
-                        yield AgentEvent("error", {"message": f"重建 Antigravity 会话失败：{create_exc}"})
+                        yield AgentEvent("error", {"message": f"恢复 Antigravity 会话失败：{create_exc}"})
                         return
                 yield AgentEvent("error", {"message": str(exc)})
                 return
@@ -477,7 +498,7 @@ class AgyAcpBackend:
             prompt_task.add_done_callback(_on_done)
 
             emitted_any = False
-            retry_with_new_session = False
+            retry_with_recovery = False
             try:
                 while True:
                     ev = await queue.get()
@@ -499,9 +520,8 @@ class AgyAcpBackend:
                     return
                 except Exception as exc:
                     if attempt == 0 and not emitted_any and self._is_session_not_found(exc):
-                        print(f"[NovelAGY] 旧 ACP 会话 {sid} 已失效，自动新建会话重试...")
-                        self._local_to_acp_session.pop(local_conv_id, None)
-                        retry_with_new_session = True
+                        print(f"[NovelAGY] ACP 会话 {sid} 不在当前内存，尝试从本地恢复...")
+                        retry_with_recovery = True
                     else:
                         err_data: dict[str, Any] = {"message": str(exc)}
                         if not self._is_session_not_found(exc):
@@ -515,10 +535,11 @@ class AgyAcpBackend:
                 if not prompt_task.done():
                     prompt_task.cancel()
 
-            if retry_with_new_session:
+            if retry_with_recovery:
                 try:
-                    sid = await self._create_new_session(local_conv_id, cwd)
-                    effective_prompt = recovery_prompt or prompt
+                    sid, newly_created = await _recover_session(sid)
+                    if newly_created and recovery_prompt:
+                        effective_prompt = recovery_prompt
                 except Exception as create_exc:
-                    yield AgentEvent("error", {"message": f"重建 Antigravity 会话失败：{create_exc}"})
+                    yield AgentEvent("error", {"message": f"恢复 Antigravity 会话失败：{create_exc}"})
                     return

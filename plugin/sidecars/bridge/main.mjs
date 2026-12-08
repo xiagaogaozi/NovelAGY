@@ -114,8 +114,56 @@ async function startBridgeProcess() {
   return null;
 }
 
+async function requestLocalShutdown(port) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 1500);
+  try {
+    const res = await fetch(`http://127.0.0.1:${port}/api/local/shutdown`, {
+      method: 'POST',
+      signal: controller.signal,
+    });
+    return res.ok;
+  } catch {
+    return false;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+function killPidTree(pid) {
+  if (!pid) return;
+  if (process.platform === 'win32') {
+    try {
+      spawn('taskkill', ['/PID', String(pid), '/T', '/F'], { windowsHide: true, stdio: 'ignore' });
+    } catch {
+      // ignore
+    }
+  } else {
+    try {
+      process.kill(Number(pid), 'SIGTERM');
+    } catch {
+      // ignore
+    }
+  }
+}
+
 async function stopBridgeProcess() {
   manualStopped = true;
+  const info = await detectRunningServer();
+  const knownPid = (bridgeProc && bridgeProc.exitCode === null ? bridgeProc.pid : null) || info?.pid || null;
+
+  if (info) {
+    await requestLocalShutdown(bridgePort);
+    for (let i = 0; i < 8; i += 1) {
+      await new Promise((r) => setTimeout(r, 150));
+      const alive = await fetchPairingInfoFromPort(bridgePort);
+      if (!alive) {
+        bridgeProc = null;
+        return;
+      }
+    }
+  }
+
   if (bridgeProc && bridgeProc.exitCode === null) {
     const proc = bridgeProc;
     bridgeProc = null;
@@ -124,16 +172,27 @@ async function stopBridgeProcess() {
     } catch {
       // ignore
     }
-    if (process.platform === 'win32' && proc.pid) {
-      try {
-        spawn('taskkill', ['/PID', String(proc.pid), '/T', '/F'], { windowsHide: true, stdio: 'ignore' });
-      } catch {
-        // ignore
-      }
+    killPidTree(proc.pid);
+  } else if (knownPid) {
+    killPidTree(knownPid);
+  } else if (info && process.platform === 'win32') {
+    // 兼容极早期未暴露 pid / shutdown 的旧版 python main.py 进程
+    try {
+      const psCmd = `Get-NetTCPConnection -LocalPort ${bridgePort} -State Listen -ErrorAction SilentlyContinue | ForEach-Object { $p = Get-CimInstance Win32_Process -Filter "ProcessId=$($_.OwningProcess)"; if ($p.CommandLine -like '*main.py*') { Stop-Process -Id $p.ProcessId -Force -ErrorAction SilentlyContinue } }`;
+      spawn('powershell', ['-NoProfile', '-WindowStyle', 'Hidden', '-Command', psCmd], {
+        windowsHide: true,
+        stdio: 'ignore',
+      });
+    } catch {
+      // ignore
     }
   }
-  // 若外部黑框启动了服务，也可继续在面板上指示是否仍在运行
-  await new Promise((r) => setTimeout(r, 300));
+
+  for (let i = 0; i < 10; i += 1) {
+    await new Promise((r) => setTimeout(r, 150));
+    const alive = await fetchPairingInfoFromPort(bridgePort);
+    if (!alive) break;
+  }
 }
 
 function jsonResponse(obj, status = 200) {
