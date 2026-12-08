@@ -18,6 +18,7 @@ struct NovelAGYApp: App {
 private struct RootContainerView: View {
     @EnvironmentObject var connection: ConnectionManager
     @EnvironmentObject var theme: ThemeManager
+    @Environment(\.scenePhase) private var scenePhase
 
     @State private var activeScreen: ActiveScreen = {
         let saved = UserDefaults.standard.string(forKey: "novelagy.lastActiveScreen") ?? ActiveScreen.chat.rawValue
@@ -182,6 +183,13 @@ private struct RootContainerView: View {
             .background(p.bgCanvas.ignoresSafeArea())
             .onChange(of: activeScreen) { newScreen in
                 UserDefaults.standard.set(newScreen.rawValue, forKey: "novelagy.lastActiveScreen")
+            }
+            .onChange(of: scenePhase) { newPhase in
+                if newPhase == .active && connection.pairing != nil {
+                    Task {
+                        await connection.resumeOnForeground()
+                    }
+                }
             }
             .sheet(isPresented: $isSettingsOpen) {
                 ReaderSettingsSheet()

@@ -30,6 +30,10 @@ targets:
         NSCameraUsageDescription: "用于扫描电脑端 NovelAGY 二维码以建立局域网连接"
         NSLocalNetworkUsageDescription: "用于在家庭局域网内连接电脑端的 NovelAGY 与 Antigravity 服务"
         NSPhotoLibraryUsageDescription: "用于向 Antigravity 对话发送参考图片或角色卡"
+        NSLocationWhenInUseUsageDescription: "用于保持 NovelAGY 在后台运行时不断连并在锁屏更新写作进度"
+        NSLocationAlwaysAndWhenInUseUsageDescription: "开启防杀后台保活后，将在锁屏和后台持续同步电脑端写作进度与通知"
+        UIBackgroundModes:
+          - location
         NSAppTransportSecurity:
           NSAllowsArbitraryLoads: true
           NSAllowsLocalNetworking: true

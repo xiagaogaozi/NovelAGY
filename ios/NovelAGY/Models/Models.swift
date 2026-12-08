@@ -110,12 +110,20 @@ struct ToolCallItem: Codable, Identifiable, Hashable {
     }
 }
 
+struct SubagentTaskItem: Codable, Identifiable, Hashable {
+    let id: String
+    var role: String
+    var summary: String
+    var status: String // "running" | "completed" | "failed"
+}
+
 struct ChatMessageItem: Identifiable, Hashable {
     let id: String
     let role: String // "user" | "assistant"
     var text: String
     var thought: String
     var toolCalls: [ToolCallItem]
+    var subagents: [SubagentTaskItem]
     var excerptContext: ExcerptContext?
     var attachmentNames: [String]
     var isStreaming: Bool

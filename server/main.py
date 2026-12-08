@@ -153,6 +153,27 @@ def get_lan_ip() -> str:
     return "127.0.0.1"
 
 
+def build_pairing_qr_svg(config: ServerConfig) -> tuple[str, dict[str, Any]]:
+    """生成局域网配对信息及高清 SVG 二维码。"""
+    import io
+    import qrcode.image.svg
+
+    ip = get_lan_ip()
+    info = {
+        "host": ip,
+        "port": config.port,
+        "token": config.pairing_token,
+        "name": socket.gethostname(),
+    }
+    payload = json.dumps(info, ensure_ascii=False)
+    factory = qrcode.image.svg.SvgPathImage
+    img = qrcode.make(payload, image_factory=factory, box_size=10, border=2)
+    buf = io.BytesIO()
+    img.save(buf)
+    svg_str = buf.getvalue().decode("utf-8")
+    return svg_str, info
+
+
 def print_pairing_qr(config: ServerConfig, advertise_ip: str | None = None) -> None:
     """在终端打印扫码配对二维码。"""
     ip = advertise_ip or get_lan_ip()
@@ -184,6 +205,7 @@ def create_app(config: ServerConfig | None = None, backend: Any | None = None) -
     agent = backend or AgyAcpBackend(cfg.agy_bin, default_cwd=cfg.novels_root)
     hub = ConnectionHub()
     active_tasks: dict[str, asyncio.Task[Any]] = {}
+    live_snapshots: dict[str, dict[str, Any]] = {}
 
     def verify_token(
         authorization: str | None = Header(default=None),
@@ -232,6 +254,21 @@ def create_app(config: ServerConfig | None = None, backend: Any | None = None) -
             "host_name": socket.gethostname(),
             "novels_root": str(cfg.novels_root),
             "agy_available": bool(shutil.which(cfg.agy_bin)),
+            "active_tasks": len(active_tasks),
+            "online_clients": len(hub._clients),
+        }
+
+    @app.get("/api/local/pairing_info")
+    async def local_pairing_info() -> dict[str, Any]:
+        """仅限本机桌面插件访问：返回当前二维码 SVG、连接地址、Token 与状态。"""
+        svg_str, info = build_pairing_qr_svg(cfg)
+        return {
+            "status": "ok",
+            "pairing": info,
+            "qr_svg": svg_str,
+            "novels_root": str(cfg.novels_root),
+            "active_tasks": len(active_tasks),
+            "online_clients": len(hub._clients),
         }
 
     @app.get("/api/models", dependencies=[Depends(verify_token)])
@@ -405,7 +442,13 @@ def create_app(config: ServerConfig | None = None, backend: Any | None = None) -
         conv = cs.get_conversation(conv_id)
         if not conv:
             raise HTTPException(status_code=404, detail="对话不存在")
-        return {"conversation": conv}
+        live = live_snapshots.get(conv_id)
+        return {"conversation": conv, "live": live}
+
+    @app.get("/api/projects/{project_id}/conversations/{conv_id}/live", dependencies=[Depends(verify_token)])
+    async def get_conversation_live(project_id: str, conv_id: str) -> dict[str, Any]:
+        _ = _conv_store(project_id)
+        return {"live": live_snapshots.get(conv_id)}
 
     @app.delete("/api/projects/{project_id}/conversations/{conv_id}", dependencies=[Depends(verify_token)])
     async def delete_conversation(project_id: str, conv_id: str) -> dict[str, Any]:
@@ -505,6 +548,18 @@ def create_app(config: ServerConfig | None = None, backend: Any | None = None) -
         thought_buf: list[str] = []
         text_buf: list[str] = []
         tool_calls: list[dict[str, Any]] = []
+        subagents: dict[str, dict[str, Any]] = {}
+
+        live_snapshots[conv_id] = {
+            "project_id": project_id,
+            "conversation_id": conv_id,
+            "assistant_message_id": assistant_msg_id,
+            "thought": "",
+            "text": "",
+            "tool_calls": [],
+            "subagents": [],
+            "started_at": time.time(),
+        }
 
         # 立即告知手机端后台任务已启动，避免冷启动期间误以为无响应
         await hub.broadcast(
@@ -532,6 +587,27 @@ def create_app(config: ServerConfig | None = None, backend: Any | None = None) -
                     text_buf.append(str(ev.data.get("text", "")))
                 elif ev.type == "tool_call":
                     tool_calls.append(ev.data)
+                elif ev.type == "tool_result":
+                    tid = str(ev.data.get("id") or "")
+                    for tc in tool_calls:
+                        if tid and tc.get("id") == tid:
+                            tc["completed"] = True
+                            tc["ok"] = bool(ev.data.get("ok", True))
+                elif ev.type == "subagent_update":
+                    sid = str(ev.data.get("id") or "")
+                    if sid:
+                        if "role" in ev.data:
+                            subagents[sid] = {
+                                "id": sid,
+                                "role": ev.data.get("role", "子代理"),
+                                "summary": ev.data.get("summary", ""),
+                                "status": ev.data.get("status", "running"),
+                            }
+                        elif sid in subagents:
+                            subagents[sid]["status"] = ev.data.get("status", "completed")
+                        else:
+                            # 普通 tool_call_update 也会发 subagent_update；仅匹配真实已注册的子代理
+                            continue
                 elif ev.type == "done":
                     new_agy_id = str(ev.data.get("agy_conversation_id") or "")
                     if new_agy_id:
@@ -543,6 +619,12 @@ def create_app(config: ServerConfig | None = None, backend: Any | None = None) -
                     if not text_buf:
                         text_buf.append(f"⚠️ {ev.data.get('message', '执行失败')}")
 
+                if conv_id in live_snapshots:
+                    live_snapshots[conv_id]["thought"] = "".join(thought_buf)
+                    live_snapshots[conv_id]["text"] = "".join(text_buf)
+                    live_snapshots[conv_id]["tool_calls"] = list(tool_calls)
+                    live_snapshots[conv_id]["subagents"] = list(subagents.values())
+
                 await hub.broadcast(
                     {
                         "type": "chat.event",
@@ -553,6 +635,7 @@ def create_app(config: ServerConfig | None = None, backend: Any | None = None) -
                     },
                 )
         finally:
+            live_snapshots.pop(conv_id, None)
             if text_buf or thought_buf or tool_calls:
                 cs.append_message(
                     conv_id,
@@ -562,6 +645,7 @@ def create_app(config: ServerConfig | None = None, backend: Any | None = None) -
                         "text": "".join(text_buf),
                         "thought": "".join(thought_buf),
                         "tool_calls": tool_calls,
+                        "subagents": list(subagents.values()),
                         "timestamp": time.time(),
                     },
                 )

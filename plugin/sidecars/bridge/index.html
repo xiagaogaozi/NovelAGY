@@ -1,0 +1,43 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>NovelAGY</title>
+  <script src="/preload.js"></script>
+  <link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+  <div id="root">
+    <div class="card header-card">
+      <div class="title-row">
+        <div>
+          <div class="title">NovelAGY 手机桥接</div>
+          <div class="subtitle" id="status-text">检测状态中...</div>
+        </div>
+        <label class="switch">
+          <input type="checkbox" id="toggle-switch">
+          <span class="slider"></span>
+        </label>
+      </div>
+      <div class="error-banner hidden" id="error-banner"></div>
+    </div>
+
+    <div class="card qr-card hidden" id="qr-card">
+      <div class="qr-title">使用 iPhone NovelAGY 扫码连接</div>
+      <div class="qr-box" id="qr-box"></div>
+      <div class="meta-list">
+        <div class="meta-item"><span>局域网地址</span><code id="meta-url">-</code></div>
+        <div class="meta-item"><span>配对 Token</span><code id="meta-token">-</code></div>
+        <div class="meta-item"><span>小说目录</span><code id="meta-root">-</code></div>
+        <div class="meta-item"><span>在线设备 / 活跃任务</span><code id="meta-stats">0 / 0</code></div>
+      </div>
+    </div>
+
+    <div class="card hint-card" id="off-card">
+      <div class="hint-text">打开上方开关即可启动手机桥接服务并在当前面板显示扫码二维码；手机下发指令后即使手机息屏或关机，电脑端仍会持续运行直到生成完毕。</div>
+    </div>
+  </div>
+  <script src="/app.js"></script>
+</body>
+</html>

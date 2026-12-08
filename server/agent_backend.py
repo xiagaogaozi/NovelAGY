@@ -87,6 +87,37 @@ def build_agy_subprocess_env() -> dict[str, str]:
     return env
 
 
+SUBAGENT_TOOL_KEYWORDS = (
+    "invoke_subagent",
+    "run_workflow",
+    "swarm",
+    "subagent",
+)
+
+
+def _extract_subagent_info(title: str, raw_input: dict[str, Any]) -> tuple[str, str] | None:
+    lower_title = title.lower()
+    is_subagent = any(kw in lower_title for kw in SUBAGENT_TOOL_KEYWORDS)
+    if not is_subagent and "Role" not in raw_input and "role" not in raw_input and "TypeName" not in raw_input:
+        return None
+    role = str(
+        raw_input.get("Role")
+        or raw_input.get("role")
+        or raw_input.get("TypeName")
+        or raw_input.get("name")
+        or title
+    ).strip()
+    summary = str(
+        raw_input.get("Prompt")
+        or raw_input.get("prompt")
+        or raw_input.get("Description")
+        or raw_input.get("brief")
+        or raw_input.get("title")
+        or ""
+    ).strip()
+    return role or "子代理", summary[:120]
+
+
 def parse_acp_session_update(update: dict[str, Any]) -> list[AgentEvent]:
     """将 ACP `session/update` 通知的 `update` 对象转换为标准 AgentEvent。"""
     kind = str(update.get("sessionUpdate") or "").lower()
@@ -112,6 +143,14 @@ def parse_acp_session_update(update: dict[str, Any]) -> list[AgentEvent]:
         raw_input = update.get("rawInput") or update.get("input") or {}
         if not isinstance(raw_input, dict):
             raw_input = {"value": str(raw_input)}
+        sub_info = _extract_subagent_info(title, raw_input)
+        if sub_info:
+            events.append(
+                AgentEvent(
+                    "subagent_update",
+                    {"id": call_id, "role": sub_info[0], "summary": sub_info[1], "status": "running"},
+                )
+            )
         events.append(AgentEvent("tool_call", {"id": call_id, "name": title, "args": raw_input}))
         return events
 
@@ -120,7 +159,14 @@ def parse_acp_session_update(update: dict[str, Any]) -> list[AgentEvent]:
         if status in ("completed", "failed", "error"):
             call_id = str(update.get("toolCallId") or update.get("id") or "")
             title = str(update.get("title") or update.get("name") or "tool")
-            events.append(AgentEvent("tool_result", {"id": call_id, "name": title, "ok": status == "completed"}))
+            ok = status == "completed"
+            events.append(AgentEvent("tool_result", {"id": call_id, "name": title, "ok": ok}))
+            events.append(
+                AgentEvent(
+                    "subagent_update",
+                    {"id": call_id, "status": "completed" if ok else "failed"},
+                )
+            )
         return events
 
     return events
@@ -358,7 +404,7 @@ class AgyAcpBackend:
             self._rpc(
                 "session/prompt",
                 {"sessionId": sid, "prompt": [{"type": "text", "text": prompt}]},
-                timeout=300.0,
+                timeout=1800.0,
             )
         )
 

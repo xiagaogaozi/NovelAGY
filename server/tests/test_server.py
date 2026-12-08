@@ -108,7 +108,17 @@ def test_parse_acp_session_update() -> None:
     assert len(evs3) == 1 and evs3[0].type == "tool_call" and evs3[0].data["name"] == "read_file"
 
     evs4 = parse_acp_session_update({"sessionUpdate": "tool_call_update", "toolCallId": "tc1", "status": "completed"})
-    assert len(evs4) == 1 and evs4[0].type == "tool_result" and evs4[0].data["ok"] is True
+    assert len(evs4) == 2 and evs4[0].type == "tool_result" and evs4[0].data["ok"] is True
+
+    evs5 = parse_acp_session_update(
+        {
+            "sessionUpdate": "tool_call",
+            "toolCallId": "sub1",
+            "title": "invoke_subagent",
+            "rawInput": {"Role": "剧情梳理员", "Prompt": "通读史莱克天团"},
+        }
+    )
+    assert evs5[0].type == "subagent_update" and evs5[0].data["role"] == "剧情梳理员"
 
 
 def test_api_auth_crud_and_ws_chat(tmp_path: Path) -> None:
@@ -121,6 +131,8 @@ def test_api_auth_crud_and_ws_chat(tmp_path: Path) -> None:
 
     headers = {"Authorization": "Bearer secret-token-123"}
     assert client.get("/api/health", headers=headers).status_code == 200
+    pair_info = client.get("/api/local/pairing_info")
+    assert pair_info.status_code == 200 and "<svg" in pair_info.json()["qr_svg"]
     models_resp = client.get("/api/models", headers=headers)
     assert models_resp.status_code == 200
     assert models_resp.json()["models"][0]["id"] == "gemini-3-pro"

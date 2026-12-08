@@ -31,6 +31,15 @@ final class ConnectionManager: ObservableObject {
         return streamingConversationIds.contains(cid)
     }
 
+    var currentSubagents: [SubagentTaskItem] {
+        for msg in messages.reversed() {
+            if msg.role == "assistant" && !msg.subagents.isEmpty {
+                return msg.subagents
+            }
+        }
+        return []
+    }
+
     private var liveMessagesByConv: [String: [ChatMessageItem]] = [:]
     @Published var availableModels: [AGYModelOption] = [
         AGYModelOption(id: "gemini-4-neon-high", name: "Gemini 4 Neon (High)"),
@@ -429,7 +438,19 @@ final class ConnectionManager: ObservableObject {
                     let tName = t["name"] as? String ?? "tool"
                     let argsObj = t["args"] as? [String: Any] ?? [:]
                     let summary = argsObj.values.first.map { "\($0)" } ?? ""
-                    return ToolCallItem(id: tId, name: tName, argsSummary: summary, isCompleted: true, isSuccess: true)
+                    let completed = t["completed"] as? Bool ?? true
+                    let ok = t["ok"] as? Bool ?? true
+                    return ToolCallItem(id: tId, name: tName, argsSummary: summary, isCompleted: completed, isSuccess: ok)
+                }
+
+                let rawSubs = item["subagents"] as? [[String: Any]] ?? []
+                let subItems = rawSubs.map { s in
+                    SubagentTaskItem(
+                        id: s["id"] as? String ?? UUID().uuidString,
+                        role: s["role"] as? String ?? "子代理",
+                        summary: s["summary"] as? String ?? "",
+                        status: s["status"] as? String ?? "completed"
+                    )
                 }
 
                 return ChatMessageItem(
@@ -438,11 +459,57 @@ final class ConnectionManager: ObservableObject {
                     text: text,
                     thought: thought,
                     toolCalls: toolItems,
+                    subagents: subItems,
                     excerptContext: excerpt,
                     attachmentNames: attachNames,
                     isStreaming: false,
                     timestamp: ts
                 )
+            }
+
+            // 如果电脑端此时仍在后台运行该会话（手机关机/杀后台重连恢复）
+            if let live = root["live"] as? [String: Any] {
+                let aid = live["assistant_message_id"] as? String ?? UUID().uuidString
+                let liveThought = live["thought"] as? String ?? ""
+                let liveText = live["text"] as? String ?? ""
+                let rawLiveTools = live["tool_calls"] as? [[String: Any]] ?? []
+                let liveTools = rawLiveTools.map { t in
+                    let tId = t["id"] as? String ?? UUID().uuidString
+                    let tName = t["name"] as? String ?? "tool"
+                    let argsObj = t["args"] as? [String: Any] ?? [:]
+                    let summary = argsObj.values.first.map { "\($0)" } ?? ""
+                    return ToolCallItem(
+                        id: tId,
+                        name: tName,
+                        argsSummary: summary,
+                        isCompleted: t["completed"] as? Bool ?? false,
+                        isSuccess: t["ok"] as? Bool ?? true
+                    )
+                }
+                let rawLiveSubs = live["subagents"] as? [[String: Any]] ?? []
+                let liveSubs = rawLiveSubs.map { s in
+                    SubagentTaskItem(
+                        id: s["id"] as? String ?? UUID().uuidString,
+                        role: s["role"] as? String ?? "子代理",
+                        summary: s["summary"] as? String ?? "",
+                        status: s["status"] as? String ?? "running"
+                    )
+                }
+                let liveMsg = ChatMessageItem(
+                    id: aid,
+                    role: "assistant",
+                    text: liveText,
+                    thought: liveThought,
+                    toolCalls: liveTools,
+                    subagents: liveSubs,
+                    excerptContext: nil,
+                    attachmentNames: [],
+                    isStreaming: true,
+                    timestamp: Date().timeIntervalSince1970
+                )
+                messages.append(liveMsg)
+                streamingConversationIds.insert(convId)
+                liveMessagesByConv[convId] = messages
             }
         } catch {
             lastError = error.localizedDescription
@@ -536,6 +603,11 @@ final class ConnectionManager: ObservableObject {
             if let pid = json["project_id"] as? String,
                let cid = json["chapter_id"] as? String {
                 chapterUpdatedSubject.send((pid, cid))
+                BackgroundKeepAliveManager.shared.notifyProgress(
+                    title: "《\(pid)》章节已更新",
+                    body: "电脑端刚刚保存了 \(cid)",
+                    throttle: false
+                )
             }
             return
         }
@@ -544,6 +616,7 @@ final class ConnectionManager: ObservableObject {
             let convId = json["conversation_id"] as? String ?? ""
             let event = json["event"] as? String ?? ""
             let evData = json["data"] as? [String: Any] ?? [:]
+            let pid = json["project_id"] as? String ?? (selectedProjectId ?? "小说")
             guard !convId.isEmpty else { return }
 
             var targetList = (convId == activeConversationId) ? messages : (liveMessagesByConv[convId] ?? [])
@@ -559,6 +632,7 @@ final class ConnectionManager: ObservableObject {
                         text: "",
                         thought: "",
                         toolCalls: [],
+                        subagents: [],
                         excerptContext: nil,
                         attachmentNames: [],
                         isStreaming: true,
@@ -580,12 +654,18 @@ final class ConnectionManager: ObservableObject {
                         text: existing.text,
                         thought: existing.thought,
                         toolCalls: existing.toolCalls,
+                        subagents: existing.subagents,
                         excerptContext: existing.excerptContext,
                         attachmentNames: existing.attachmentNames,
                         isStreaming: existing.isStreaming,
                         timestamp: existing.timestamp
                     )
                 }
+                BackgroundKeepAliveManager.shared.notifyProgress(
+                    title: "《\(pid)》正在创作中",
+                    body: "电脑端 Antigravity 已开始执行任务",
+                    throttle: true
+                )
 
             case "thought_delta":
                 streamingConversationIds.insert(convId)
@@ -598,6 +678,11 @@ final class ConnectionManager: ObservableObject {
                 ensureAssistant()
                 let delta = evData["text"] as? String ?? ""
                 targetList[targetList.count - 1].text += delta
+                BackgroundKeepAliveManager.shared.notifyProgress(
+                    title: "《\(pid)》正在输出正文",
+                    body: "已生成 \(targetList[targetList.count - 1].text.count) 字",
+                    throttle: true
+                )
 
             case "tool_call":
                 streamingConversationIds.insert(convId)
@@ -608,6 +693,11 @@ final class ConnectionManager: ObservableObject {
                 let summary = argsObj.values.first.map { "\($0)" } ?? ""
                 targetList[targetList.count - 1].toolCalls.append(
                     ToolCallItem(id: tId, name: tName, argsSummary: summary, isCompleted: false)
+                )
+                BackgroundKeepAliveManager.shared.notifyProgress(
+                    title: "《\(pid)》执行工具中",
+                    body: "正在调用：\(tName.prefix(40))",
+                    throttle: true
                 )
 
             case "tool_result":
@@ -624,11 +714,43 @@ final class ConnectionManager: ObservableObject {
                     }
                 }
 
+            case "subagent_update":
+                streamingConversationIds.insert(convId)
+                ensureAssistant()
+                let sid = evData["id"] as? String ?? ""
+                if !sid.isEmpty, let lastIdx = targetList.indices.last {
+                    if let role = evData["role"] as? String {
+                        let summary = evData["summary"] as? String ?? ""
+                        let status = evData["status"] as? String ?? "running"
+                        if let existingIdx = targetList[lastIdx].subagents.firstIndex(where: { $0.id == sid }) {
+                            targetList[lastIdx].subagents[existingIdx].role = role
+                            targetList[lastIdx].subagents[existingIdx].summary = summary
+                            targetList[lastIdx].subagents[existingIdx].status = status
+                        } else {
+                            targetList[lastIdx].subagents.append(
+                                SubagentTaskItem(id: sid, role: role, summary: summary, status: status)
+                            )
+                        }
+                        BackgroundKeepAliveManager.shared.notifyProgress(
+                            title: "《\(pid)》子代理运行中",
+                            body: "\(role)：\(summary.prefix(36))",
+                            throttle: false
+                        )
+                    } else if let status = evData["status"] as? String,
+                              let existingIdx = targetList[lastIdx].subagents.firstIndex(where: { $0.id == sid }) {
+                        targetList[lastIdx].subagents[existingIdx].status = status
+                    }
+                }
+
             case "done":
                 if let lastIdx = targetList.indices.last, targetList[lastIdx].role == "assistant" {
                     targetList[lastIdx].isStreaming = false
                 }
                 streamingConversationIds.remove(convId)
+                BackgroundKeepAliveManager.shared.notifyFinished(
+                    title: "《\(pid)》Antigravity 已完成",
+                    body: targetList.last?.text.prefix(60).description ?? "本轮生成已完成，点击查看"
+                )
 
             case "error":
                 ensureAssistant()
@@ -640,6 +762,10 @@ final class ConnectionManager: ObservableObject {
                 }
                 targetList[targetList.count - 1].isStreaming = false
                 streamingConversationIds.remove(convId)
+                BackgroundKeepAliveManager.shared.notifyFinished(
+                    title: "《\(pid)》任务异常",
+                    body: String(msg.prefix(80))
+                )
 
             default:
                 break
@@ -666,12 +792,23 @@ final class ConnectionManager: ObservableObject {
                 text: "",
                 thought: "",
                 toolCalls: [],
+                subagents: [],
                 excerptContext: nil,
                 attachmentNames: [],
                 isStreaming: true,
                 timestamp: Date().timeIntervalSince1970
             )
         )
+    }
+
+    func resumeOnForeground() async {
+        guard let pairing else { return }
+        if webSocketTask == nil || !isConnected {
+            connectWebSocket(pairing: pairing)
+        }
+        if let pid = selectedProjectId, let cid = activeConversationId {
+            await loadConversationHistory(projectId: pid, convId: cid)
+        }
     }
 
     func sendChatMessage(
@@ -701,6 +838,7 @@ final class ConnectionManager: ObservableObject {
             text: text,
             thought: "",
             toolCalls: [],
+            subagents: [],
             excerptContext: excerptContext,
             attachmentNames: displayNames,
             isStreaming: false,

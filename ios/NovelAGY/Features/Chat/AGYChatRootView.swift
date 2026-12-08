@@ -10,70 +10,160 @@ struct AGYChatRootView: View {
     let onSwitchToReader: () -> Void
 
     @State private var selectedEffort = "medium"
+    @State private var isSubagentExpanded = false
     @FocusState private var isComposerFocused: Bool
 
     var body: some View {
         let p = theme.palette
-        VStack(spacing: 0) {
-            MessageListView(
-                onJumpToReader: onJumpToReader,
-                onTapCanvas: {
-                    isComposerFocused = false
-                }
-            )
+        ZStack(alignment: .top) {
+            VStack(spacing: 0) {
+                MessageListView(
+                    onJumpToReader: onJumpToReader,
+                    onTapCanvas: {
+                        isComposerFocused = false
+                    }
+                )
+                .padding(.top, connection.currentSubagents.isEmpty ? 4 : 42)
 
-            ChatComposerView(
-                selectedEffort: $selectedEffort,
-                pendingRewrite: $pendingRewrite,
-                isInputFocused: $isComposerFocused
-            )
+                ChatComposerView(
+                    selectedEffort: $selectedEffort,
+                    pendingRewrite: $pendingRewrite,
+                    isInputFocused: $isComposerFocused
+                )
 
-            // AGY 页常驻底部四键工具栏（位于输入框下方）：项目与对话 | 日夜模式 | 同步刷新 | 小说阅读
-            HStack(spacing: 0) {
-                BottomBarActionButton(
-                    icon: "folder",
-                    title: "项目与对话",
-                    color: p.textPrimary
-                ) {
-                    isComposerFocused = false
-                    onOpenProjectDrawer()
-                }
+                // AGY 页常驻底部四键工具栏（位于输入框下方）：项目与对话 | 日夜模式 | 同步刷新 | 小说阅读
+                HStack(spacing: 0) {
+                    BottomBarActionButton(
+                        icon: "folder",
+                        title: "项目与对话",
+                        color: p.textPrimary
+                    ) {
+                        isComposerFocused = false
+                        onOpenProjectDrawer()
+                    }
 
-                BottomBarActionButton(
-                    icon: theme.mode == .dark ? "sun.max" : "moon.stars",
-                    title: theme.mode == .dark ? "白天模式" : "黑夜模式",
-                    color: p.textPrimary
-                ) {
-                    theme.toggleMode()
-                }
+                    BottomBarActionButton(
+                        icon: theme.mode == .dark ? "sun.max" : "moon.stars",
+                        title: theme.mode == .dark ? "白天模式" : "黑夜模式",
+                        color: p.textPrimary
+                    ) {
+                        theme.toggleMode()
+                    }
 
-                BottomBarActionButton(
-                    icon: "arrow.clockwise",
-                    title: "同步刷新",
-                    color: p.textPrimary
-                ) {
-                    Task {
-                        await connection.connectAndBootstrap()
-                        await connection.refreshModels(force: true)
+                    BottomBarActionButton(
+                        icon: "arrow.clockwise",
+                        title: "同步刷新",
+                        color: p.textPrimary
+                    ) {
+                        Task {
+                            await connection.connectAndBootstrap()
+                            await connection.refreshModels(force: true)
+                        }
+                    }
+
+                    BottomBarActionButton(
+                        icon: "book.pages",
+                        title: "小说阅读",
+                        color: p.textPrimary
+                    ) {
+                        isComposerFocused = false
+                        onSwitchToReader()
                     }
                 }
-
-                BottomBarActionButton(
-                    icon: "book.pages",
-                    title: "小说阅读",
-                    color: p.textPrimary
-                ) {
-                    isComposerFocused = false
-                    onSwitchToReader()
-                }
+                .padding(.horizontal, 8)
+                .padding(.top, 6)
+                .padding(.bottom, 8)
+                .background(p.bgSurface)
+                .overlay(Rectangle().fill(p.borderSubtle).frame(height: 0.5), alignment: .top)
             }
-            .padding(.horizontal, 8)
-            .padding(.top, 6)
-            .padding(.bottom, 8)
-            .background(p.bgSurface)
-            .overlay(Rectangle().fill(p.borderSubtle).frame(height: 0.5), alignment: .top)
+            .background(p.bgCanvas)
+            // 顶部留出安全区隔离，避免首条消息滚动时撞进 02:42 状态栏区域
+            .clipped()
+
+            if !connection.currentSubagents.isEmpty {
+                SubagentFloatingCapsule(
+                    subagents: connection.currentSubagents,
+                    isExpanded: $isSubagentExpanded,
+                    palette: p
+                )
+                .padding(.top, 6)
+                .padding(.horizontal, 14)
+            }
         }
-        .background(p.bgCanvas)
+        .background(p.bgCanvas.ignoresSafeArea())
+    }
+}
+
+private struct SubagentFloatingCapsule: View {
+    let subagents: [SubagentTaskItem]
+    @Binding var isExpanded: Bool
+    let palette: AntigravityPalette
+
+    private var runningCount: Int {
+        subagents.filter { $0.status == "running" }.count
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Button {
+                withAnimation(.easeInOut(duration: 0.2)) {
+                    isExpanded.toggle()
+                }
+            } label: {
+                HStack(spacing: 7) {
+                    Image(systemName: runningCount > 0 ? "person.2.wave.2.fill" : "checkmark.seal.fill")
+                        .font(.caption)
+                        .foregroundColor(runningCount > 0 ? palette.accent : .green)
+                    Text(runningCount > 0 ? "子代理 · \(runningCount) 运行中" : "子代理 · \(subagents.count) 项已完成")
+                        .font(.caption.weight(.semibold))
+                        .foregroundColor(palette.textPrimary)
+                    Image(systemName: isExpanded ? "chevron.up" : "chevron.down")
+                        .font(.caption2)
+                        .foregroundColor(palette.textSecondary)
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 7)
+                .background(palette.bgSurface.opacity(0.96))
+                .overlay(Capsule().stroke(palette.borderSubtle, lineWidth: 1))
+                .clipShape(Capsule())
+                .shadow(color: .black.opacity(0.22), radius: 6, y: 2)
+            }
+            .buttonStyle(.plain)
+
+            if isExpanded {
+                VStack(alignment: .leading, spacing: 8) {
+                    ForEach(subagents) { sub in
+                        HStack(alignment: .top, spacing: 8) {
+                            Image(systemName: sub.status == "running" ? "circle.dotted" : (sub.status == "completed" ? "checkmark.circle.fill" : "xmark.circle.fill"))
+                                .font(.caption)
+                                .foregroundColor(sub.status == "running" ? palette.accent : (sub.status == "completed" ? .green : palette.danger))
+                                .padding(.top, 2)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(sub.role)
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundColor(palette.textPrimary)
+                                if !sub.summary.isEmpty {
+                                    Text(sub.summary)
+                                        .font(.caption2)
+                                        .foregroundColor(palette.textSecondary)
+                                        .lineLimit(2)
+                                }
+                            }
+                            Spacer(minLength: 0)
+                        }
+                        .padding(10)
+                        .background(palette.bgElevated)
+                        .clipShape(RoundedRectangle(cornerRadius: 10))
+                    }
+                }
+                .padding(10)
+                .background(palette.bgSurface.opacity(0.98))
+                .overlay(RoundedRectangle(cornerRadius: 14).stroke(palette.borderSubtle, lineWidth: 1))
+                .clipShape(RoundedRectangle(cornerRadius: 14))
+                .shadow(color: .black.opacity(0.25), radius: 10, y: 4)
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .center)
     }
 }
 
@@ -107,6 +197,7 @@ struct ProjectConversationDrawer: View {
     @EnvironmentObject var theme: ThemeManager
 
     @Binding var isOpen: Bool
+    @ObservedObject private var keepAlive = BackgroundKeepAliveManager.shared
     @State private var isNewProjectSheetOpen = false
     @State private var newProjectName = ""
     @State private var projectPendingDelete: NovelProject?
@@ -256,22 +347,41 @@ struct ProjectConversationDrawer: View {
 
             Divider().background(p.borderSubtle)
 
-            HStack {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(connection.serverHostName.isEmpty ? "已连接电脑" : connection.serverHostName)
-                        .font(.caption.weight(.semibold))
-                        .foregroundColor(p.textPrimary)
-                    Text(connection.pairing?.host ?? "")
-                        .font(.caption2)
-                        .foregroundColor(p.textSecondary)
+            VStack(spacing: 10) {
+                Toggle(isOn: Binding(
+                    get: { keepAlive.isKeepAliveEnabled },
+                    set: { keepAlive.toggleKeepAlive($0) }
+                )) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("防杀后台保活")
+                            .font(.caption.weight(.semibold))
+                            .foregroundColor(p.textPrimary)
+                        Text("定位保活并在锁屏同步进度")
+                            .font(.caption2)
+                            .foregroundColor(p.textSecondary)
+                    }
                 }
-                Spacer()
-                Button("断开") {
-                    connection.disconnectAndClear()
-                    isOpen = false
+                .tint(p.accent)
+
+                Divider().background(p.borderSubtle)
+
+                HStack {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(connection.serverHostName.isEmpty ? "已连接电脑" : connection.serverHostName)
+                            .font(.caption.weight(.semibold))
+                            .foregroundColor(p.textPrimary)
+                        Text(connection.pairing?.host ?? "")
+                            .font(.caption2)
+                            .foregroundColor(p.textSecondary)
+                    }
+                    Spacer()
+                    Button("断开") {
+                        connection.disconnectAndClear()
+                        isOpen = false
+                    }
+                    .font(.caption)
+                    .foregroundColor(p.danger)
                 }
-                .font(.caption)
-                .foregroundColor(p.danger)
             }
             .padding(14)
             .background(p.bgSurface)
