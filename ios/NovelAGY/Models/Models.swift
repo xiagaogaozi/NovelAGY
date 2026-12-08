@@ -147,3 +147,42 @@ struct RewriteDraft: Identifiable, Equatable {
     let projectId: String
     let excerpt: ExcerptContext
 }
+
+struct BookmarkItem: Codable, Identifiable, Hashable {
+    let id: String
+    let chapterId: String
+    let chapterTitle: String
+    let charOffset: Int
+    let excerpt: String
+    let createdAt: Double
+}
+
+struct SearchResultItem: Codable, Identifiable, Hashable {
+    var id: String { "\(chapterId)#\(offset)" }
+    let chapterId: String
+    let chapterTitle: String
+    let offset: Int
+    let length: Int
+    let snippet: String
+
+    enum CodingKeys: String, CodingKey {
+        case offset, length, snippet
+        case chapterId = "chapter_id"
+        case chapterTitle = "chapter_title"
+    }
+}
+
+struct GlobalReplaceResult: Codable {
+    let replacedCount: Int
+    let modifiedChapters: [String]
+
+    enum CodingKeys: String, CodingKey {
+        case replacedCount = "replaced_count"
+        case modifiedChapters = "modified_chapters"
+    }
+}
+
+struct SavedReadingPosition: Equatable {
+    let chapterId: String
+    let charOffset: Int
+}

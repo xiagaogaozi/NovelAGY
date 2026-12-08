@@ -142,6 +142,21 @@ def test_api_auth_crud_and_ws_chat(tmp_path: Path) -> None:
     assert patch_resp.status_code == 200
     assert patch_resp.json()["chapter"]["content"] == "风吹过古树。"
 
+    # 全文搜索与全局替换
+    search_resp = client.get("/api/projects/新书/search?q=古树", headers=headers)
+    assert search_resp.status_code == 200
+    assert len(search_resp.json()["results"]) == 1
+    assert search_resp.json()["results"][0]["offset"] == 3
+
+    rep_all = client.post(
+        "/api/projects/新书/replace_all",
+        json={"find_text": "古树", "replace_text": "竹林"},
+        headers=headers,
+    )
+    assert rep_all.status_code == 200
+    assert rep_all.json()["replaced_count"] == 1
+    assert (tmp_path / "新书" / "正文" / "001_开篇.txt").read_text(encoding="utf-8") == "风吹过竹林。"
+
     # 上传附件（普通文件 + zip 压缩包自动解压）
     up_resp = client.post(
         "/api/projects/新书/attachments",

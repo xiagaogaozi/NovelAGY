@@ -8,7 +8,7 @@ struct TextSelectionPayload {
     let contextAfter: String
 }
 
-final class NovelPageViewController: UIViewController, UITextViewDelegate {
+final class NovelPageViewController: UIViewController, UITextViewDelegate, UIGestureRecognizerDelegate {
     let pageIndex: Int
     private let slice: PageSlice
     private let fullChapterText: String
@@ -16,10 +16,13 @@ final class NovelPageViewController: UIViewController, UITextViewDelegate {
     private let chapterTitle: String
     private let totalPages: Int
     private let horizontalPadding: CGFloat
+    private let isBookmarked: Bool
+    private let highlightGlobalRange: NSRange?
 
     var onManualEdit: ((TextSelectionPayload) -> Void)?
     var onSendToAGY: ((TextSelectionPayload) -> Void)?
     var onTapZone: ((TapZone) -> Void)?
+    var onSwipeDownBookmark: (() -> Void)?
 
     enum TapZone {
         case left
@@ -28,6 +31,7 @@ final class NovelPageViewController: UIViewController, UITextViewDelegate {
     }
 
     private let headerLabel = UILabel()
+    private let bookmarkIcon = UIImageView()
     private let footerLabel = UILabel()
     private let textView = UITextView()
 
@@ -38,7 +42,9 @@ final class NovelPageViewController: UIViewController, UITextViewDelegate {
         chapterTitle: String,
         totalPages: Int,
         horizontalPadding: CGFloat,
-        palette: AntigravityPalette
+        palette: AntigravityPalette,
+        isBookmarked: Bool = false,
+        highlightGlobalRange: NSRange? = nil
     ) {
         self.pageIndex = pageIndex
         self.slice = slice
@@ -47,6 +53,8 @@ final class NovelPageViewController: UIViewController, UITextViewDelegate {
         self.totalPages = totalPages
         self.horizontalPadding = horizontalPadding
         self.palette = palette
+        self.isBookmarked = isBookmarked
+        self.highlightGlobalRange = highlightGlobalRange
         super.init(nibName: nil, bundle: nil)
     }
 
@@ -61,15 +69,30 @@ final class NovelPageViewController: UIViewController, UITextViewDelegate {
         headerLabel.textColor = palette.uiTextSecondary
         headerLabel.translatesAutoresizingMaskIntoConstraints = false
 
+        bookmarkIcon.image = UIImage(systemName: "bookmark.fill")
+        bookmarkIcon.tintColor = UIColor(hex: 0xE57373)
+        bookmarkIcon.contentMode = .scaleAspectFit
+        bookmarkIcon.isHidden = !isBookmarked
+        bookmarkIcon.translatesAutoresizingMaskIntoConstraints = false
+
         footerLabel.text = "\(pageIndex + 1) / \(max(totalPages, 1))"
         footerLabel.font = .monospacedDigitSystemFont(ofSize: 12, weight: .regular)
         footerLabel.textColor = palette.uiTextSecondary
         footerLabel.textAlignment = .right
         footerLabel.translatesAutoresizingMaskIntoConstraints = false
 
-        // 强制使用当前最新主题文字色，彻底杜绝日夜切换瞬间黑底黑字/白底白字
+        // 强制同步最新文字前景色，避免日夜切换时颜色延迟；若本页含搜索命中项则高亮标注
         let styled = NSMutableAttributedString(attributedString: slice.attributedText)
         styled.addAttribute(.foregroundColor, value: palette.uiTextPrimary, range: NSRange(location: 0, length: styled.length))
+        if let hi = highlightGlobalRange {
+            let intersection = NSIntersectionRange(slice.range, hi)
+            if intersection.length > 0 {
+                let localRange = NSRange(location: intersection.location - slice.range.location, length: intersection.length)
+                if NSMaxRange(localRange) <= styled.length {
+                    styled.addAttribute(.backgroundColor, value: UIColor(hex: 0x8AB4F8, alpha: 0.35), range: localRange)
+                }
+            }
+        }
         textView.attributedText = styled
         textView.backgroundColor = .clear
         textView.isEditable = false
@@ -81,14 +104,20 @@ final class NovelPageViewController: UIViewController, UITextViewDelegate {
         textView.translatesAutoresizingMaskIntoConstraints = false
 
         view.addSubview(headerLabel)
+        view.addSubview(bookmarkIcon)
         view.addSubview(textView)
         view.addSubview(footerLabel)
 
         NSLayoutConstraint.activate([
             headerLabel.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor, constant: 4),
             headerLabel.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: horizontalPadding),
-            headerLabel.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -horizontalPadding),
+            headerLabel.trailingAnchor.constraint(equalTo: bookmarkIcon.leadingAnchor, constant: -8),
             headerLabel.heightAnchor.constraint(equalToConstant: 18),
+
+            bookmarkIcon.centerYAnchor.constraint(equalTo: headerLabel.centerYAnchor),
+            bookmarkIcon.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -horizontalPadding),
+            bookmarkIcon.widthAnchor.constraint(equalToConstant: 16),
+            bookmarkIcon.heightAnchor.constraint(equalToConstant: 16),
 
             footerLabel.bottomAnchor.constraint(equalTo: view.safeAreaLayoutGuide.bottomAnchor, constant: -4),
             footerLabel.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: horizontalPadding),
@@ -104,6 +133,21 @@ final class NovelPageViewController: UIViewController, UITextViewDelegate {
         let tap = UITapGestureRecognizer(target: self, action: #selector(handleTap(_:)))
         tap.cancelsTouchesInView = false
         view.addGestureRecognizer(tap)
+
+        // 垂直向下滑手势触发添加/取消当前页书签，不干扰左右翻页
+        let swipeDown = UISwipeGestureRecognizer(target: self, action: #selector(handleSwipeDown(_:)))
+        swipeDown.direction = .down
+        swipeDown.delegate = self
+        view.addGestureRecognizer(swipeDown)
+    }
+
+    func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldRecognizeSimultaneouslyWith otherGestureRecognizer: UIGestureRecognizer) -> Bool {
+        return true
+    }
+
+    @objc private func handleSwipeDown(_ gesture: UISwipeGestureRecognizer) {
+        if textView.selectedRange.length > 0 { return }
+        onSwipeDownBookmark?()
     }
 
     @objc private func handleTap(_ gesture: UITapGestureRecognizer) {

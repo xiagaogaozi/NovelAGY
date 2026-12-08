@@ -10,12 +10,16 @@ struct PageCurlContainerView: UIViewControllerRepresentable {
     let horizontalPadding: CGFloat
     let palette: AntigravityPalette
     let styleSignature: String
+    let isDark: Bool
     let hasPreviousChapter: Bool
     let hasNextChapter: Bool
+    let isCurrentPageBookmarked: (Int) -> Bool
+    let highlightGlobalRange: NSRange?
 
     let onNeedPreviousChapter: () -> Void
     let onNeedNextChapter: () -> Void
     let onToggleOverlay: () -> Void
+    let onSwipeDownBookmark: () -> Void
     let onManualEdit: (TextSelectionPayload) -> Void
     let onSendToAGY: (TextSelectionPayload) -> Void
 
@@ -24,8 +28,13 @@ struct PageCurlContainerView: UIViewControllerRepresentable {
     }
 
     func makeUIViewController(context: Context) -> UIPageViewController {
-        let style: UIPageViewController.TransitionStyle = (transitionMode == .curl) ? .pageCurl : .scroll
-        let pvc = UIPageViewController(transitionStyle: style, navigationOrientation: .horizontal)
+        let isCurl = (transitionMode == .curl)
+        let pvc = UIPageViewController(
+            transitionStyle: isCurl ? .pageCurl : .scroll,
+            navigationOrientation: .horizontal
+        )
+        // 开启双面渲染以自定义暗黑模式翻页纸背色，彻底消除白背刺眼问题
+        pvc.isDoubleSided = isCurl
         pvc.dataSource = context.coordinator
         pvc.delegate = context.coordinator
         pvc.view.backgroundColor = palette.uiBgCanvas
@@ -40,12 +49,17 @@ struct PageCurlContainerView: UIViewControllerRepresentable {
         pvc.view.backgroundColor = palette.uiBgCanvas
         let safePage = max(0, min(currentPage, max(0, slices.count - 1)))
         let sliceHeadHash = slices.first?.attributedText.hash ?? 0
+        let bmFlag = isCurrentPageBookmarked(safePage)
+        let hiSig = highlightGlobalRange.map { "\($0.location)-\($0.length)" } ?? ""
+
         if let currentVC = pvc.viewControllers?.first as? NovelPageViewController {
             let needsReload = currentVC.pageIndex != safePage
                 || context.coordinator.lastContentHash != fullChapterText.hashValue
                 || context.coordinator.lastSliceCount != slices.count
                 || context.coordinator.lastStyleSignature != styleSignature
                 || context.coordinator.lastSliceHeadHash != sliceHeadHash
+                || context.coordinator.lastBookmarkFlag != bmFlag
+                || context.coordinator.lastHighlightSig != hiSig
             if needsReload, let targetVC = context.coordinator.makeVC(for: safePage) {
                 let dir: UIPageViewController.NavigationDirection = (safePage >= currentVC.pageIndex) ? .forward : .reverse
                 pvc.setViewControllers([targetVC], direction: dir, animated: false)
@@ -57,6 +71,8 @@ struct PageCurlContainerView: UIViewControllerRepresentable {
         context.coordinator.lastSliceCount = slices.count
         context.coordinator.lastStyleSignature = styleSignature
         context.coordinator.lastSliceHeadHash = sliceHeadHash
+        context.coordinator.lastBookmarkFlag = bmFlag
+        context.coordinator.lastHighlightSig = hiSig
     }
 
     final class Coordinator: NSObject, UIPageViewControllerDataSource, UIPageViewControllerDelegate {
@@ -65,6 +81,8 @@ struct PageCurlContainerView: UIViewControllerRepresentable {
         var lastSliceCount: Int = 0
         var lastStyleSignature: String = ""
         var lastSliceHeadHash: Int = 0
+        var lastBookmarkFlag: Bool = false
+        var lastHighlightSig: String = ""
 
         init(_ parent: PageCurlContainerView) {
             self.parent = parent
@@ -79,10 +97,13 @@ struct PageCurlContainerView: UIViewControllerRepresentable {
                 chapterTitle: parent.chapterTitle,
                 totalPages: parent.slices.count,
                 horizontalPadding: parent.horizontalPadding,
-                palette: parent.palette
+                palette: parent.palette,
+                isBookmarked: parent.isCurrentPageBookmarked(index),
+                highlightGlobalRange: parent.highlightGlobalRange
             )
             vc.onManualEdit = parent.onManualEdit
             vc.onSendToAGY = parent.onSendToAGY
+            vc.onSwipeDownBookmark = parent.onSwipeDownBookmark
             vc.onTapZone = { [weak self, weak vc] zone in
                 guard let self, let vc else { return }
                 switch zone {
@@ -105,26 +126,73 @@ struct PageCurlContainerView: UIViewControllerRepresentable {
             return vc
         }
 
+        private func makeBacksideVC(for frontVC: NovelPageViewController) -> PageBacksideViewController {
+            PageBacksideViewController(
+                pageIndex: frontVC.pageIndex,
+                sourceView: frontVC.view,
+                isDark: parent.isDark,
+                palette: parent.palette
+            )
+        }
+
         func pageViewController(_ pageViewController: UIPageViewController, viewControllerBefore viewController: UIViewController) -> UIViewController? {
+            if let backVC = viewController as? PageBacksideViewController {
+                if backVC.pageIndex >= 0 && backVC.pageIndex < parent.slices.count {
+                    return makeVC(for: backVC.pageIndex)
+                }
+                if backVC.pageIndex < 0 && parent.hasPreviousChapter {
+                    return ChapterEdgeTransitionVC(direction: .previous, palette: parent.palette)
+                }
+                return nil
+            }
             guard let vc = viewController as? NovelPageViewController else { return nil }
-            if vc.pageIndex > 0 {
-                return makeVC(for: vc.pageIndex - 1)
+            if pageViewController.isDoubleSided {
+                if vc.pageIndex > 0, let prevFront = makeVC(for: vc.pageIndex - 1) {
+                    prevFront.view.frame = vc.view.bounds
+                    prevFront.view.layoutIfNeeded()
+                    return makeBacksideVC(for: prevFront)
+                }
+                if parent.hasPreviousChapter {
+                    return PageBacksideViewController(pageIndex: -1, sourceView: nil, isDark: parent.isDark, palette: parent.palette)
+                }
+                return nil
+            } else {
+                if vc.pageIndex > 0 {
+                    return makeVC(for: vc.pageIndex - 1)
+                }
+                if parent.hasPreviousChapter {
+                    return ChapterEdgeTransitionVC(direction: .previous, palette: parent.palette)
+                }
+                return nil
             }
-            if parent.hasPreviousChapter {
-                return ChapterEdgeTransitionVC(direction: .previous, palette: parent.palette)
-            }
-            return nil
         }
 
         func pageViewController(_ pageViewController: UIPageViewController, viewControllerAfter viewController: UIViewController) -> UIViewController? {
+            if let backVC = viewController as? PageBacksideViewController {
+                let nextIdx = backVC.pageIndex + 1
+                if nextIdx >= 0 && nextIdx < parent.slices.count {
+                    return makeVC(for: nextIdx)
+                }
+                if parent.hasNextChapter {
+                    return ChapterEdgeTransitionVC(direction: .next, palette: parent.palette)
+                }
+                return nil
+            }
             guard let vc = viewController as? NovelPageViewController else { return nil }
-            if vc.pageIndex + 1 < parent.slices.count {
-                return makeVC(for: vc.pageIndex + 1)
+            if pageViewController.isDoubleSided {
+                if vc.pageIndex + 1 < parent.slices.count || parent.hasNextChapter {
+                    return makeBacksideVC(for: vc)
+                }
+                return nil
+            } else {
+                if vc.pageIndex + 1 < parent.slices.count {
+                    return makeVC(for: vc.pageIndex + 1)
+                }
+                if parent.hasNextChapter {
+                    return ChapterEdgeTransitionVC(direction: .next, palette: parent.palette)
+                }
+                return nil
             }
-            if parent.hasNextChapter {
-                return ChapterEdgeTransitionVC(direction: .next, palette: parent.palette)
-            }
-            return nil
         }
 
         func pageViewController(_ pageViewController: UIPageViewController, didFinishAnimating finished: Bool, previousViewControllers: [UIViewController], transitionCompleted completed: Bool) {
@@ -141,6 +209,44 @@ struct PageCurlContainerView: UIViewControllerRepresentable {
                     }
                 }
             }
+        }
+    }
+}
+
+/// 仿真翻页纸背控制器：在黑夜模式下渲染深暗纸张色+微弱镜像背透字，消除白背
+private final class PageBacksideViewController: UIViewController {
+    let pageIndex: Int
+    private let snapshotImage: UIImage?
+    private let backColor: UIColor
+
+    init(pageIndex: Int, sourceView: UIView?, isDark: Bool, palette: AntigravityPalette) {
+        self.pageIndex = pageIndex
+        self.backColor = isDark ? UIColor(hex: 0x1B1B21) : UIColor(hex: 0xEFEFF2)
+        if let sourceView, sourceView.bounds.width > 0, sourceView.bounds.height > 0 {
+            let renderer = UIGraphicsImageRenderer(bounds: sourceView.bounds)
+            self.snapshotImage = renderer.image { ctx in
+                sourceView.layer.render(in: ctx.cgContext)
+            }
+        } else {
+            self.snapshotImage = nil
+        }
+        super.init(nibName: nil, bundle: nil)
+    }
+
+    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+    override func viewDidLoad() {
+        super.viewDidLoad()
+        view.backgroundColor = backColor
+        if let snapshotImage {
+            let iv = UIImageView(image: snapshotImage)
+            iv.frame = view.bounds
+            iv.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+            iv.contentMode = .scaleToFill
+            // 水平镜像并调低透明度模拟真实纸张背面透印
+            iv.transform = CGAffineTransform(scaleX: -1, y: 1)
+            iv.alpha = 0.14
+            view.addSubview(iv)
         }
     }
 }

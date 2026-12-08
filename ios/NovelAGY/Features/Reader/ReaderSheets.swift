@@ -29,6 +29,8 @@ struct ManualEditSheet: View {
 
                 TextEditor(text: $editedText)
                     .font(.body)
+                    .foregroundColor(p.textPrimary)
+                    .scrollContentBackground(.hidden)
                     .padding(10)
                     .background(p.bgElevated)
                     .clipShape(RoundedRectangle(cornerRadius: 12))
@@ -41,7 +43,8 @@ struct ManualEditSheet: View {
                 }
             }
             .padding()
-            .background(p.bgCanvas)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .background(p.bgCanvas.ignoresSafeArea())
             .navigationTitle("手动修改正文")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -66,102 +69,7 @@ struct ManualEditSheet: View {
                 }
             }
         }
-    }
-}
-
-struct AGYRewriteSheet: View {
-    @EnvironmentObject var theme: ThemeManager
-    @Environment(\.dismiss) private var dismiss
-
-    let chapterTitle: String
-    let selectedText: String
-    let onSubmit: (String) -> Void
-
-    @State private var instruction = ""
-
-    private let quickTags = [
-        "增强画面感与细节描写",
-        "精简节奏，删除冗余",
-        "加强人物对话张力",
-        "贴合参考文风重写",
-        "扩写心理活动",
-    ]
-
-    var body: some View {
-        let p = theme.palette
-        NavigationStack {
-            VStack(alignment: .leading, spacing: 14) {
-                VStack(alignment: .leading, spacing: 4) {
-                    Text("选中原文（《\(chapterTitle)》）")
-                        .font(.caption.weight(.semibold))
-                        .foregroundColor(p.accent)
-                    Text(selectedText)
-                        .font(.caption)
-                        .foregroundColor(p.textSecondary)
-                        .lineLimit(4)
-                }
-                .padding(12)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .background(p.bgElevated)
-                .clipShape(RoundedRectangle(cornerRadius: 12))
-
-                Text("快捷修改指令")
-                    .font(.caption.weight(.semibold))
-                    .foregroundColor(p.textSecondary)
-
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 8) {
-                        ForEach(quickTags, id: \.self) { tag in
-                            Button {
-                                if instruction.isEmpty {
-                                    instruction = tag
-                                } else {
-                                    instruction += "；\(tag)"
-                                }
-                            } label: {
-                                Text(tag)
-                                    .font(.caption)
-                                    .foregroundColor(p.accent)
-                                    .padding(.horizontal, 10)
-                                    .padding(.vertical, 6)
-                                    .background(p.bgElevated)
-                                    .clipShape(Capsule())
-                            }
-                        }
-                    }
-                }
-
-                Text("你的具体修改意见")
-                    .font(.caption.weight(.semibold))
-                    .foregroundColor(p.textSecondary)
-
-                TextEditor(text: $instruction)
-                    .font(.body)
-                    .frame(minHeight: 110)
-                    .padding(10)
-                    .background(p.bgElevated)
-                    .clipShape(RoundedRectangle(cornerRadius: 12))
-                    .overlay(RoundedRectangle(cornerRadius: 12).stroke(p.borderSubtle, lineWidth: 1))
-
-                Spacer()
-            }
-            .padding()
-            .background(p.bgCanvas)
-            .navigationTitle("发给 AGY 重写")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
-                    Button("取消") { dismiss() }
-                }
-                ToolbarItem(placement: .confirmationAction) {
-                    Button("发送给 AGY") {
-                        onSubmit(instruction.trimmingCharacters(in: .whitespacesAndNewlines))
-                        dismiss()
-                    }
-                    .disabled(instruction.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                }
-            }
-        }
+        .preferredColorScheme(theme.preferredColorScheme)
     }
 }
 
@@ -176,13 +84,26 @@ struct ReaderSettingsSheet: View {
                     .font(.headline)
                     .foregroundColor(p.textPrimary)
                 Spacer()
-                Picker("模式", selection: $theme.mode) {
+                // 自定义黑白切换胶囊（规避系统 Picker(.segmented) 在动态切色时白字灰底失真）
+                HStack(spacing: 4) {
                     ForEach(AppColorSchemeMode.allCases) { m in
-                        Text(m.displayName).tag(m)
+                        let selected = theme.mode == m
+                        Button {
+                            theme.mode = m
+                        } label: {
+                            Text(m.displayName)
+                                .font(.caption.weight(selected ? .semibold : .regular))
+                                .foregroundColor(selected ? (theme.mode == .dark ? .black : .white) : p.textSecondary)
+                                .frame(width: 56, height: 28)
+                                .background(selected ? p.textPrimary : Color.clear)
+                                .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+                        }
+                        .buttonStyle(.plain)
                     }
                 }
-                .pickerStyle(.segmented)
-                .frame(width: 140)
+                .padding(3)
+                .background(p.bgElevated)
+                .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
             }
 
             HStack {
@@ -199,7 +120,7 @@ struct ReaderSettingsSheet: View {
                     .font(.subheadline)
                     .foregroundColor(p.textSecondary)
                     .frame(width: 72, alignment: .leading)
-                Slider(value: $theme.lineSpacing, in: 4...24, step: 1)
+                Slider(value: $theme.lineSpacing, in: 2...24, step: 1)
                     .tint(p.accent)
             }
 
@@ -208,7 +129,7 @@ struct ReaderSettingsSheet: View {
                     .font(.subheadline)
                     .foregroundColor(p.textSecondary)
                     .frame(width: 72, alignment: .leading)
-                Slider(value: $theme.paragraphSpacing, in: 0...36, step: 2)
+                Slider(value: $theme.paragraphSpacing, in: 0...36, step: 1)
                     .tint(p.accent)
             }
 
@@ -232,17 +153,48 @@ struct ReaderSettingsSheet: View {
                 Text("翻页方式")
                     .font(.subheadline)
                     .foregroundColor(p.textSecondary)
-                Picker("翻页方式", selection: $theme.pageTransition) {
+                HStack(spacing: 4) {
                     ForEach(PageTransitionMode.allCases) { mode in
-                        Text(mode.displayName).tag(mode)
+                        let selected = theme.pageTransition == mode
+                        Button {
+                            theme.pageTransition = mode
+                        } label: {
+                            Text(mode.displayName)
+                                .font(.caption.weight(selected ? .semibold : .regular))
+                                .foregroundColor(selected ? (theme.mode == .dark ? .black : .white) : p.textSecondary)
+                                .frame(maxWidth: .infinity)
+                                .frame(height: 32)
+                                .background(selected ? p.textPrimary : Color.clear)
+                                .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                        }
+                        .buttonStyle(.plain)
                     }
                 }
-                .pickerStyle(.segmented)
+                .padding(3)
+                .background(p.bgElevated)
+                .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
             }
+
+            Spacer(minLength: 0)
         }
         .padding(20)
-        .background(p.bgSurface)
-        .presentationDetents([.height(430)])
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+        .background(p.bgSurface.ignoresSafeArea())
+        .preferredColorScheme(theme.preferredColorScheme)
+        .presentationDetents([.height(440)])
+        .modifier(SheetBackgroundCompat(color: p.bgSurface))
+    }
+}
+
+private struct SheetBackgroundCompat: ViewModifier {
+    let color: Color
+
+    func body(content: Content) -> some View {
+        if #available(iOS 16.4, *) {
+            content.presentationBackground(color)
+        } else {
+            content.background(color.ignoresSafeArea())
+        }
     }
 }
 
@@ -253,87 +205,369 @@ struct ChapterSidebarDrawer: View {
     let projectName: String
     let chapters: [ChapterSummary]
     let currentChapterId: String?
-    let onSelect: (ChapterSummary) -> Void
+    let bookmarks: [BookmarkItem]
+    let onSelectChapter: (ChapterSummary) -> Void
+    let onSelectBookmark: (BookmarkItem) -> Void
+    let onDeleteBookmark: (BookmarkItem) -> Void
+
+    enum SidebarTab: String, CaseIterable {
+        case chapters = "章节"
+        case bookmarks = "书签"
+    }
+
+    @State private var selectedTab: SidebarTab = .chapters
 
     var body: some View {
         let p = theme.palette
         VStack(alignment: .leading, spacing: 0) {
-            HStack {
+            VStack(alignment: .leading, spacing: 12) {
                 VStack(alignment: .leading, spacing: 2) {
-                    Text("章节目录")
+                    Text(projectName)
                         .font(.headline)
                         .foregroundColor(p.textPrimary)
-                    Text("《\(projectName)》· 共 \(chapters.count) 章")
+                        .lineLimit(1)
+                    Text("共 \(chapters.count) 章 · \(bookmarks.count) 个书签")
                         .font(.caption)
                         .foregroundColor(p.textSecondary)
-                        .lineLimit(1)
                 }
-                Spacer()
-                Button {
-                    withAnimation(.easeOut(duration: 0.2)) {
-                        isOpen = false
+
+                // 章节 / 书签切换滑块（无右上角关闭按钮，点空白遮罩关闭）
+                HStack(spacing: 4) {
+                    ForEach(SidebarTab.allCases, id: \.self) { tab in
+                        let active = selectedTab == tab
+                        Button {
+                            withAnimation(.easeInOut(duration: 0.16)) {
+                                selectedTab = tab
+                            }
+                        } label: {
+                            Text(tab.rawValue)
+                                .font(.caption.weight(active ? .semibold : .regular))
+                                .foregroundColor(active ? (theme.mode == .dark ? .black : .white) : p.textSecondary)
+                                .frame(maxWidth: .infinity)
+                                .frame(height: 30)
+                                .background(active ? p.textPrimary : Color.clear)
+                                .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+                        }
+                        .buttonStyle(.plain)
                     }
-                } label: {
-                    Image(systemName: "xmark")
-                        .font(.subheadline)
-                        .foregroundColor(p.textSecondary)
                 }
+                .padding(3)
+                .background(p.bgElevated)
+                .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
             }
             .padding(16)
             .background(p.bgSurface)
 
             Divider().background(p.borderSubtle)
 
-            if chapters.isEmpty {
-                VStack(spacing: 8) {
-                    Spacer()
-                    Text("暂无 TXT 章节")
-                        .font(.subheadline)
-                        .foregroundColor(p.textSecondary)
-                    Spacer()
-                }
-                .frame(maxWidth: .infinity)
-            } else {
-                ScrollView {
-                    LazyVStack(alignment: .leading, spacing: 6) {
-                        ForEach(chapters) { ch in
-                            let isCurrent = ch.id == currentChapterId
-                            Button {
-                                onSelect(ch)
-                                withAnimation(.easeOut(duration: 0.2)) {
-                                    isOpen = false
-                                }
-                            } label: {
-                                HStack {
-                                    VStack(alignment: .leading, spacing: 3) {
-                                        Text(ch.title)
-                                            .font(.subheadline.weight(isCurrent ? .semibold : .regular))
-                                            .foregroundColor(isCurrent ? p.accent : p.textPrimary)
-                                            .lineLimit(2)
-                                            .multilineTextAlignment(.leading)
-                                        Text("\(ch.charCount) 字")
-                                            .font(.caption2)
-                                            .foregroundColor(p.textSecondary)
+            if selectedTab == .chapters {
+                if chapters.isEmpty {
+                    emptyLabel("暂无 TXT 章节", p: p)
+                } else {
+                    ScrollView {
+                        LazyVStack(alignment: .leading, spacing: 6) {
+                            ForEach(chapters) { ch in
+                                let isCurrent = ch.id == currentChapterId
+                                Button {
+                                    onSelectChapter(ch)
+                                    withAnimation(.easeOut(duration: 0.2)) { isOpen = false }
+                                } label: {
+                                    HStack {
+                                        VStack(alignment: .leading, spacing: 3) {
+                                            Text(ch.title)
+                                                .font(.subheadline.weight(isCurrent ? .semibold : .regular))
+                                                .foregroundColor(isCurrent ? p.accent : p.textPrimary)
+                                                .lineLimit(2)
+                                                .multilineTextAlignment(.leading)
+                                            Text("\(ch.charCount) 字")
+                                                .font(.caption2)
+                                                .foregroundColor(p.textSecondary)
+                                        }
+                                        Spacer()
+                                        if isCurrent {
+                                            Image(systemName: "checkmark")
+                                                .font(.caption.weight(.bold))
+                                                .foregroundColor(p.accent)
+                                        }
                                     }
-                                    Spacer()
-                                    if isCurrent {
-                                        Image(systemName: "checkmark")
-                                            .font(.caption.weight(.bold))
-                                            .foregroundColor(p.accent)
-                                    }
+                                    .padding(.horizontal, 14)
+                                    .padding(.vertical, 10)
+                                    .background(isCurrent ? p.bgElevated : Color.clear)
+                                    .clipShape(RoundedRectangle(cornerRadius: 10))
                                 }
-                                .padding(.horizontal, 14)
-                                .padding(.vertical, 10)
-                                .background(isCurrent ? p.bgElevated : Color.clear)
-                                .clipShape(RoundedRectangle(cornerRadius: 10))
+                                .padding(.horizontal, 8)
                             }
-                            .padding(.horizontal, 8)
                         }
+                        .padding(.vertical, 10)
                     }
-                    .padding(.vertical, 10)
+                }
+            } else {
+                if bookmarks.isEmpty {
+                    emptyLabel("暂无书签\n在阅读页向下滑动即可添加书签", p: p)
+                } else {
+                    ScrollView {
+                        LazyVStack(alignment: .leading, spacing: 8) {
+                            ForEach(bookmarks) { bm in
+                                HStack(alignment: .top, spacing: 6) {
+                                    Button {
+                                        onSelectBookmark(bm)
+                                        withAnimation(.easeOut(duration: 0.2)) { isOpen = false }
+                                    } label: {
+                                        VStack(alignment: .leading, spacing: 4) {
+                                            HStack(spacing: 5) {
+                                                Image(systemName: "bookmark.fill")
+                                                    .font(.caption2)
+                                                    .foregroundColor(Color(hex: 0xE57373))
+                                                Text(bm.chapterTitle)
+                                                    .font(.caption.weight(.semibold))
+                                                    .foregroundColor(p.accent)
+                                                    .lineLimit(1)
+                                            }
+                                            Text(bm.excerpt)
+                                                .font(.caption)
+                                                .foregroundColor(p.textPrimary)
+                                                .lineLimit(2)
+                                                .multilineTextAlignment(.leading)
+                                        }
+                                        .frame(maxWidth: .infinity, alignment: .leading)
+                                    }
+                                    .buttonStyle(.plain)
+
+                                    Button {
+                                        onDeleteBookmark(bm)
+                                    } label: {
+                                        Image(systemName: "trash")
+                                            .font(.caption)
+                                            .foregroundColor(p.textSecondary.opacity(0.8))
+                                            .padding(6)
+                                    }
+                                }
+                                .padding(.horizontal, 12)
+                                .padding(.vertical, 10)
+                                .background(p.bgElevated)
+                                .clipShape(RoundedRectangle(cornerRadius: 10))
+                                .contextMenu {
+                                    Button(role: .destructive) {
+                                        onDeleteBookmark(bm)
+                                    } label: {
+                                        Label("删除书签", systemImage: "trash")
+                                    }
+                                }
+                                .padding(.horizontal, 8)
+                            }
+                        }
+                        .padding(.vertical, 10)
+                    }
                 }
             }
         }
         .background(p.bgCanvas)
+    }
+
+    @ViewBuilder
+    private func emptyLabel(_ text: String, p: AntigravityPalette) -> some View {
+        VStack(spacing: 8) {
+            Spacer()
+            Text(text)
+                .font(.subheadline)
+                .foregroundColor(p.textSecondary)
+                .multilineTextAlignment(.center)
+                .padding(.horizontal, 20)
+            Spacer()
+        }
+        .frame(maxWidth: .infinity)
+    }
+}
+
+struct FullTextSearchSheet: View {
+    @EnvironmentObject var connection: ConnectionManager
+    @EnvironmentObject var theme: ThemeManager
+    @Environment(\.dismiss) private var dismiss
+
+    let projectId: String
+    let onSelectHit: ([SearchResultItem], Int) -> Void
+    let onDidGlobalReplace: () -> Void
+
+    @State private var query = ""
+    @State private var replaceText = ""
+    @State private var showReplaceBox = false
+    @State private var results: [SearchResultItem] = []
+    @State private var isSearching = false
+    @State private var isReplacing = false
+    @State private var showReplaceConfirm = false
+    @State private var statusMsg: String?
+
+    var body: some View {
+        let p = theme.palette
+        NavigationStack {
+            VStack(spacing: 12) {
+                HStack(spacing: 8) {
+                    Image(systemName: "magnifyingglass")
+                        .foregroundColor(p.textSecondary)
+                    TextField("搜索整本书的正文内容...", text: $query)
+                        .foregroundColor(p.textPrimary)
+                        .submitLabel(.search)
+                        .onSubmit { performSearch() }
+                    if !query.isEmpty {
+                        Button {
+                            query = ""
+                            results = []
+                            statusMsg = nil
+                        } label: {
+                            Image(systemName: "xmark.circle.fill")
+                                .foregroundColor(p.textSecondary)
+                        }
+                    }
+                    Button("搜索") { performSearch() }
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundColor(p.accent)
+                }
+                .padding(10)
+                .background(p.bgElevated)
+                .clipShape(RoundedRectangle(cornerRadius: 12))
+
+                HStack {
+                    Button {
+                        withAnimation(.easeInOut(duration: 0.18)) {
+                            showReplaceBox.toggle()
+                        }
+                    } label: {
+                        Label(showReplaceBox ? "收起全局替换" : "展开全局替换", systemImage: "arrow.2.squarepath")
+                            .font(.caption.weight(.medium))
+                            .foregroundColor(p.accent)
+                    }
+                    Spacer()
+                    if !results.isEmpty {
+                        Text("共命中 \(results.count) 处")
+                            .font(.caption)
+                            .foregroundColor(p.textSecondary)
+                    }
+                }
+
+                if showReplaceBox {
+                    HStack(spacing: 8) {
+                        TextField("全局替换为...", text: $replaceText)
+                            .foregroundColor(p.textPrimary)
+                            .padding(10)
+                            .background(p.bgElevated)
+                            .clipShape(RoundedRectangle(cornerRadius: 10))
+                        Button(isReplacing ? "替换中..." : "全部替换") {
+                            showReplaceConfirm = true
+                        }
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundColor(.white)
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 10)
+                        .background(query.trimmingCharacters(in: .whitespaces).isEmpty ? p.textSecondary.opacity(0.4) : p.accent)
+                        .clipShape(RoundedRectangle(cornerRadius: 10))
+                        .disabled(query.trimmingCharacters(in: .whitespaces).isEmpty || isReplacing)
+                    }
+                }
+
+                if let statusMsg {
+                    Text(statusMsg)
+                        .font(.caption)
+                        .foregroundColor(p.accent)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+
+                if isSearching {
+                    Spacer()
+                    ProgressView("搜索全书中...")
+                        .foregroundColor(p.textSecondary)
+                    Spacer()
+                } else if results.isEmpty {
+                    Spacer()
+                    Text(query.isEmpty ? "输入关键词搜索整本小说，点击结果可快速跳转" : "未找到匹配内容")
+                        .font(.subheadline)
+                        .foregroundColor(p.textSecondary)
+                    Spacer()
+                } else {
+                    ScrollView {
+                        LazyVStack(alignment: .leading, spacing: 8) {
+                            ForEach(Array(results.enumerated()), id: \.element.id) { idx, hit in
+                                Button {
+                                    onSelectHit(results, idx)
+                                    dismiss()
+                                } label: {
+                                    VStack(alignment: .leading, spacing: 4) {
+                                        Text(hit.chapterTitle)
+                                            .font(.caption.weight(.semibold))
+                                            .foregroundColor(p.accent)
+                                        Text(hit.snippet)
+                                            .font(.subheadline)
+                                            .foregroundColor(p.textPrimary)
+                                            .lineLimit(2)
+                                            .multilineTextAlignment(.leading)
+                                    }
+                                    .padding(12)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                    .background(p.bgElevated)
+                                    .clipShape(RoundedRectangle(cornerRadius: 10))
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
+                    }
+                }
+            }
+            .padding()
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .background(p.bgCanvas.ignoresSafeArea())
+            .navigationTitle("搜全文")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("关闭") { dismiss() }
+                }
+            }
+            .alert("确认全局替换", isPresented: $showReplaceConfirm) {
+                Button("取消", role: .cancel) {}
+                Button("确认替换", role: .destructive) {
+                    performGlobalReplace()
+                }
+            } message: {
+                Text("将把全书所有章节中的「\(query)」替换为「\(replaceText)」，直接写回本地 TXT 文件。确定继续吗？")
+            }
+        }
+        .preferredColorScheme(theme.preferredColorScheme)
+    }
+
+    private func performSearch() {
+        let q = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !q.isEmpty else { return }
+        isSearching = true
+        statusMsg = nil
+        Task {
+            defer { isSearching = false }
+            do {
+                results = try await connection.searchProject(projectId: projectId, query: q)
+            } catch {
+                statusMsg = "搜索失败：\(error.localizedDescription)"
+            }
+        }
+    }
+
+    private func performGlobalReplace() {
+        let q = query
+        guard !q.isEmpty else { return }
+        isReplacing = true
+        statusMsg = nil
+        Task {
+            defer { isReplacing = false }
+            do {
+                let res = try await connection.replaceAllInProject(projectId: projectId, findText: q, replaceText: replaceText)
+                statusMsg = "全局替换完成：共替换 \(res.replacedCount) 处，涉及 \(res.modifiedChapters.count) 章。"
+                onDidGlobalReplace()
+                if !replaceText.isEmpty {
+                    query = replaceText
+                    performSearch()
+                } else {
+                    results = []
+                }
+            } catch {
+                statusMsg = "全局替换失败：\(error.localizedDescription)"
+            }
+        }
     }
 }

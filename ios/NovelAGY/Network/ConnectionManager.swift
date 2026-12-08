@@ -15,7 +15,13 @@ final class ConnectionManager: ObservableObject {
         }
     }
     @Published var conversations: [ConversationSummary] = []
-    @Published var activeConversationId: String?
+    @Published var activeConversationId: String? {
+        didSet {
+            if let pid = selectedProjectId, let cid = activeConversationId {
+                UserDefaults.standard.set(cid, forKey: "novelagy.lastConv.\(pid)")
+            }
+        }
+    }
     @Published var messages: [ChatMessageItem] = []
     @Published var streamingConversationIds: Set<String> = []
     @Published var lastError: String?
@@ -266,6 +272,45 @@ final class ConnectionManager: ObservableObject {
         return try JSONDecoder().decode(Res.self, from: data).chapter
     }
 
+    func searchProject(projectId: String, query: String) async throws -> [SearchResultItem] {
+        let encodedPid = projectId.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? projectId
+        let encodedQ = query.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? query
+        let req = try authorizedRequest(path: "/api/projects/\(encodedPid)/search?q=\(encodedQ)")
+        let (data, _) = try await session.data(for: req)
+        struct Res: Codable { let results: [SearchResultItem] }
+        return try JSONDecoder().decode(Res.self, from: data).results
+    }
+
+    func replaceAllInProject(projectId: String, findText: String, replaceText: String) async throws -> GlobalReplaceResult {
+        let encodedPid = projectId.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? projectId
+        let body = try JSONSerialization.data(withJSONObject: [
+            "find_text": findText,
+            "replace_text": replaceText,
+        ])
+        let req = try authorizedRequest(path: "/api/projects/\(encodedPid)/replace_all", method: "POST", body: body)
+        let (data, resp) = try await session.data(for: req)
+        if let http = resp as? HTTPURLResponse, http.statusCode >= 400 {
+            throw NSError(domain: "NovelAGY", code: http.statusCode, userInfo: [NSLocalizedDescriptionKey: extractError(data)])
+        }
+        return try JSONDecoder().decode(GlobalReplaceResult.self, from: data)
+    }
+
+    // MARK: - Bookmarks Persistence
+
+    func loadBookmarks(projectId: String) -> [BookmarkItem] {
+        guard let data = UserDefaults.standard.data(forKey: "novelagy.bookmarks.\(projectId)"),
+              let items = try? JSONDecoder().decode([BookmarkItem].self, from: data) else {
+            return []
+        }
+        return items.sorted { $0.createdAt > $1.createdAt }
+    }
+
+    func saveBookmarks(_ items: [BookmarkItem], projectId: String) {
+        if let data = try? JSONEncoder().encode(items) {
+            UserDefaults.standard.set(data, forKey: "novelagy.bookmarks.\(projectId)")
+        }
+    }
+
     // MARK: - Conversations & Attachments API
 
     func refreshConversations(projectId: String) async {
@@ -276,8 +321,16 @@ final class ConnectionManager: ObservableObject {
             struct Res: Codable { let conversations: [ConversationSummary] }
             let list = try JSONDecoder().decode(Res.self, from: data).conversations
             self.conversations = list
+
+            let savedLastId = UserDefaults.standard.string(forKey: "novelagy.lastConv.\(projectId)")
             if let current = activeConversationId, list.contains(where: { $0.id == current }) {
                 await loadConversationHistory(projectId: projectId, convId: current)
+            } else if let savedLastId, list.contains(where: { $0.id == savedLastId }) {
+                activeConversationId = savedLastId
+                await loadConversationHistory(projectId: projectId, convId: savedLastId)
+            } else if let nonEmpty = list.first(where: { $0.messageCount > 0 }) {
+                activeConversationId = nonEmpty.id
+                await loadConversationHistory(projectId: projectId, convId: nonEmpty.id)
             } else if let first = list.first {
                 activeConversationId = first.id
                 await loadConversationHistory(projectId: projectId, convId: first.id)
@@ -288,6 +341,21 @@ final class ConnectionManager: ObservableObject {
         } catch {
             lastError = error.localizedDescription
         }
+    }
+
+    /// 从阅读器切回 AGY 重写时，优先保证选中最近有消息的本轮老对话（绝不无故打开空白新对话）
+    func ensureLatestNonEmptyConversation(projectId: String) async {
+        if let cid = activeConversationId,
+           let cur = conversations.first(where: { $0.id == cid }),
+           cur.messageCount > 0 || !messages.isEmpty {
+            return
+        }
+        if let nonEmpty = conversations.first(where: { $0.messageCount > 0 }) {
+            activeConversationId = nonEmpty.id
+            await loadConversationHistory(projectId: projectId, convId: nonEmpty.id)
+            return
+        }
+        await refreshConversations(projectId: projectId)
     }
 
     func createConversation(projectId: String, title: String = "新对话") async -> ConversationSummary? {

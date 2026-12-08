@@ -19,20 +19,29 @@ private struct RootContainerView: View {
     @EnvironmentObject var connection: ConnectionManager
     @EnvironmentObject var theme: ThemeManager
 
-    @State private var activeScreen: ActiveScreen = .chat
+    @State private var activeScreen: ActiveScreen = {
+        let saved = UserDefaults.standard.string(forKey: "novelagy.lastActiveScreen") ?? ActiveScreen.chat.rawValue
+        return ActiveScreen(rawValue: saved) ?? .chat
+    }()
     @State private var showReaderOverlay = false
     @State private var isProjectDrawerOpen = false
     @State private var isChapterDrawerOpen = false
     @State private var isSettingsOpen = false
     @State private var isBookshelfOpen = false
+    @State private var isSearchOpen = false
 
     @State private var pendingRewrite: RewriteDraft?
     @State private var targetChapterHint: String?
     @State private var readerBridge = ReaderControlBridge()
     @State private var requestedPage: Int?
     @State private var requestedChapterIndex: Int?
+    @State private var bookmarks: [BookmarkItem] = []
+    @State private var requestedJumpLocation: SavedReadingPosition?
+    @State private var activeSearchHits: [SearchResultItem] = []
+    @State private var activeSearchIndex: Int = 0
+    @State private var searchOriginPosition: SavedReadingPosition?
 
-    enum ActiveScreen {
+    enum ActiveScreen: String {
         case chat
         case reader
     }
@@ -72,11 +81,19 @@ private struct RootContainerView: View {
                             readerBridge: $readerBridge,
                             requestedPage: $requestedPage,
                             requestedChapterIndex: $requestedChapterIndex,
+                            bookmarks: $bookmarks,
+                            requestedJumpLocation: $requestedJumpLocation,
+                            activeSearchHits: $activeSearchHits,
+                            activeSearchIndex: $activeSearchIndex,
+                            searchOriginPosition: $searchOriginPosition,
                             onSendRewriteToAGY: { draft in
                                 pendingRewrite = draft
                                 withAnimation(.easeInOut(duration: 0.2)) {
                                     showReaderOverlay = false
                                     activeScreen = .chat
+                                }
+                                Task {
+                                    await connection.ensureLatestNonEmptyConversation(projectId: draft.projectId)
                                 }
                             },
                             onSwitchToChat: {
@@ -121,7 +138,7 @@ private struct RootContainerView: View {
                         .zIndex(21)
                 }
 
-                // 侧边章节目录抽屉（仅小说阅读页使用）
+                // 侧边章节目录 & 书签抽屉（仅小说阅读页使用）
                 if isChapterDrawerOpen {
                     Color.black.opacity(0.45)
                         .ignoresSafeArea()
@@ -136,31 +153,68 @@ private struct RootContainerView: View {
                         isOpen: $isChapterDrawerOpen,
                         projectName: connection.selectedProjectId ?? "小说",
                         chapters: connection.chapters,
-                        currentChapterId: readerBridge.currentChapterId
-                    ) { ch in
-                        if let idx = connection.chapters.firstIndex(where: { $0.id == ch.id }) {
-                            requestedChapterIndex = idx
-                        } else {
-                            targetChapterHint = ch.id
+                        currentChapterId: readerBridge.currentChapterId,
+                        bookmarks: bookmarks,
+                        onSelectChapter: { ch in
+                            if let idx = connection.chapters.firstIndex(where: { $0.id == ch.id }) {
+                                requestedChapterIndex = idx
+                            } else {
+                                targetChapterHint = ch.id
+                            }
+                            showReaderOverlay = false
+                        },
+                        onSelectBookmark: { bm in
+                            requestedJumpLocation = SavedReadingPosition(chapterId: bm.chapterId, charOffset: bm.charOffset)
+                            showReaderOverlay = false
+                        },
+                        onDeleteBookmark: { bm in
+                            bookmarks.removeAll { $0.id == bm.id }
+                            if let pid = connection.selectedProjectId {
+                                connection.saveBookmarks(bookmarks, projectId: pid)
+                            }
                         }
-                        showReaderOverlay = false
-                    }
+                    )
                     .frame(width: 295)
                     .transition(.move(edge: .leading))
                     .zIndex(21)
                 }
             }
             .background(p.bgCanvas.ignoresSafeArea())
+            .onChange(of: activeScreen) { newScreen in
+                UserDefaults.standard.set(newScreen.rawValue, forKey: "novelagy.lastActiveScreen")
+            }
             .sheet(isPresented: $isSettingsOpen) {
                 ReaderSettingsSheet()
             }
             .sheet(isPresented: $isBookshelfOpen) {
                 BookshelfSheet { proj in
                     connection.selectedProjectId = proj.id
+                    activeSearchHits = []
+                    searchOriginPosition = nil
                     Task {
                         await connection.refreshConversations(projectId: proj.id)
                         await connection.refreshChapters(projectId: proj.id)
                     }
+                }
+            }
+            .sheet(isPresented: $isSearchOpen) {
+                if let pid = connection.selectedProjectId {
+                    FullTextSearchSheet(
+                        projectId: pid,
+                        onSelectHit: { hits, idx in
+                            if searchOriginPosition == nil, let curCid = readerBridge.currentChapterId {
+                                searchOriginPosition = SavedReadingPosition(chapterId: curCid, charOffset: readerBridge.currentCharOffset)
+                            }
+                            activeSearchHits = hits
+                            activeSearchIndex = idx
+                            let target = hits[idx]
+                            requestedJumpLocation = SavedReadingPosition(chapterId: target.chapterId, charOffset: target.offset)
+                            showReaderOverlay = false
+                        },
+                        onDidGlobalReplace: {
+                            Task { await connection.refreshChapters(projectId: pid) }
+                        }
+                    )
                 }
             }
         }
@@ -169,8 +223,8 @@ private struct RootContainerView: View {
     @ViewBuilder
     private func readerOverlayView(p: AntigravityPalette) -> some View {
         VStack(spacing: 0) {
-            // 小说页悬浮顶栏：左边显示书名与章节，最右边放日夜模式切换按钮
-            HStack(spacing: 12) {
+            // 小说页悬浮顶栏：左边显示书名与章节，右上角为「日夜模式」+「搜全文」
+            HStack(spacing: 10) {
                 VStack(alignment: .leading, spacing: 2) {
                     HStack(spacing: 6) {
                         Text(connection.selectedProjectId ?? "未选择小说")
@@ -194,6 +248,18 @@ private struct RootContainerView: View {
                 } label: {
                     Image(systemName: theme.mode == .dark ? "sun.max" : "moon.stars")
                         .font(.system(size: 19, weight: .regular))
+                        .foregroundColor(p.textPrimary)
+                        .frame(width: 36, height: 36)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+
+                Button {
+                    showReaderOverlay = false
+                    isSearchOpen = true
+                } label: {
+                    Image(systemName: "magnifyingglass")
+                        .font(.system(size: 18, weight: .regular))
                         .foregroundColor(p.textPrimary)
                         .frame(width: 36, height: 36)
                         .contentShape(Rectangle())
@@ -257,6 +323,7 @@ private struct RootContainerView: View {
                 HStack(spacing: 0) {
                     BottomBarActionButton(icon: "list.bullet", title: "章节列表", color: p.textPrimary) {
                         if let pid = connection.selectedProjectId {
+                            bookmarks = connection.loadBookmarks(projectId: pid)
                             Task { await connection.refreshChapters(projectId: pid) }
                         }
                         withAnimation(.spring(response: 0.28, dampingFraction: 0.88)) {

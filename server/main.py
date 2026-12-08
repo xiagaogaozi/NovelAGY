@@ -45,6 +45,11 @@ class SaveChapterReq(BaseModel):
     content: str
 
 
+class ReplaceAllReq(BaseModel):
+    find_text: str
+    replace_text: str
+
+
 class ConnectionHub:
     """管理所有在线 iOS 客户端 WebSocket 连接并支持广播。"""
 
@@ -350,6 +355,31 @@ def create_app(config: ServerConfig | None = None, backend: Any | None = None) -
                 "content": updated,
             }
         }
+
+    @app.get("/api/projects/{project_id}/search", dependencies=[Depends(verify_token)])
+    async def search_project(project_id: str, q: str = Query(default="")) -> dict[str, Any]:
+        try:
+            hits = store.search_project(project_id, q)
+        except NovelStoreError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        return {"results": hits}
+
+    @app.post("/api/projects/{project_id}/replace_all", dependencies=[Depends(verify_token)])
+    async def replace_all_in_project(project_id: str, req: ReplaceAllReq) -> dict[str, Any]:
+        try:
+            summary = store.replace_all_in_project(project_id, req.find_text, req.replace_text)
+        except NovelStoreError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        for cid in summary["modified_chapters"]:
+            await hub.broadcast(
+                {
+                    "type": "chapter.updated",
+                    "project_id": project_id,
+                    "chapter_id": cid,
+                    "timestamp": time.time(),
+                }
+            )
+        return summary
 
     def _conv_store(project_id: str) -> ConversationStore:
         try:

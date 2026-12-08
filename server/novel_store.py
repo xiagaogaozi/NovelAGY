@@ -314,6 +314,62 @@ class NovelStore:
         )
         return info, updated
 
+    def search_project(self, project_id: str, query: str, max_results: int = 300) -> list[dict[str, object]]:
+        """在整本小说所有章节中搜索关键词，返回命中章节、归一化字符偏移与上下文片段。"""
+        q = query.strip()
+        if not q:
+            return []
+        project_dir = self._safe_project_dir(project_id)
+        files = self._find_chapter_files(project_dir)
+        hits: list[dict[str, object]] = []
+        for f in files:
+            rel = f.relative_to(project_dir).as_posix()
+            text = read_text_auto_encoding(f).replace("\r\n", "\n")
+            start = 0
+            while True:
+                idx = text.find(q, start)
+                if idx == -1:
+                    break
+                ctx_lo = max(0, idx - 24)
+                ctx_hi = min(len(text), idx + len(q) + 36)
+                snippet = text[ctx_lo:ctx_hi].replace("\n", " ")
+                hits.append(
+                    {
+                        "chapter_id": rel,
+                        "chapter_title": f.stem,
+                        "offset": idx,
+                        "length": len(q),
+                        "snippet": snippet,
+                    }
+                )
+                if len(hits) >= max_results:
+                    return hits
+                start = idx + max(1, len(q))
+        return hits
+
+    def replace_all_in_project(self, project_id: str, find_text: str, replace_text: str) -> dict[str, object]:
+        """在整本小说所有章节中执行全局替换，返回替换次数与受影响章节列表。"""
+        if not find_text:
+            raise NovelStoreError("查找内容不能为空")
+        project_dir = self._safe_project_dir(project_id)
+        files = self._find_chapter_files(project_dir)
+        total_replacements = 0
+        modified_chapters: list[str] = []
+        find_norm = find_text.replace("\r\n", "\n")
+        repl_norm = replace_text.replace("\r\n", "\n")
+        for f in files:
+            content = read_text_auto_encoding(f).replace("\r\n", "\n")
+            count = content.count(find_norm)
+            if count > 0:
+                updated = content.replace(find_norm, repl_norm)
+                f.write_text(updated, encoding="utf-8")
+                total_replacements += count
+                modified_chapters.append(f.relative_to(project_dir).as_posix())
+        return {
+            "replaced_count": total_replacements,
+            "modified_chapters": modified_chapters,
+        }
+
     def save_attachment(self, project_id: str, filename: str, data: bytes) -> tuple[Path, list[Path]]:
         import zipfile
 

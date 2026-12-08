@@ -1,5 +1,6 @@
 import Combine
 import SwiftUI
+import UIKit
 
 struct ReaderControlBridge {
     var currentChapterIndex: Int = 0
@@ -8,6 +9,7 @@ struct ReaderControlBridge {
     var currentChapterTitle: String = ""
     var currentPage: Int = 0
     var totalPages: Int = 1
+    var currentCharOffset: Int = 0
 }
 
 struct NovelReaderView: View {
@@ -18,6 +20,11 @@ struct NovelReaderView: View {
     @Binding var readerBridge: ReaderControlBridge
     @Binding var requestedPage: Int?
     @Binding var requestedChapterIndex: Int?
+    @Binding var bookmarks: [BookmarkItem]
+    @Binding var requestedJumpLocation: SavedReadingPosition?
+    @Binding var activeSearchHits: [SearchResultItem]
+    @Binding var activeSearchIndex: Int
+    @Binding var searchOriginPosition: SavedReadingPosition?
 
     let onSendRewriteToAGY: (RewriteDraft) -> Void
     let onSwitchToChat: () -> Void
@@ -31,9 +38,19 @@ struct NovelReaderView: View {
     @State private var currentPage: Int = 0
     @State private var containerSize: CGSize = .zero
     @State private var isLoading = false
+    @State private var bookmarkToast: String?
 
     @State private var manualEditPayload: TextSelectionPayload?
-    @State private var agyRewritePayload: TextSelectionPayload?
+
+    private var currentHighlightRange: NSRange? {
+        guard !activeSearchHits.isEmpty,
+              activeSearchIndex >= 0,
+              activeSearchIndex < activeSearchHits.count,
+              let detail = chapterDetail else { return nil }
+        let hit = activeSearchHits[activeSearchIndex]
+        guard hit.chapterId == detail.id else { return nil }
+        return NSRange(location: hit.offset, length: hit.length)
+    }
 
     var body: some View {
         let p = theme.palette
@@ -41,8 +58,7 @@ struct NovelReaderView: View {
             p.bgCanvas.ignoresSafeArea()
 
             GeometryReader { geo in
-                // GeometryReader 自身已处于 SafeArea 内，不可重复扣除 safeAreaInsets（否则底部多空出一大片）
-                // 仅扣除页眉(4+18+6) + 页脚(6+18+4) = 56pt
+                // GeometryReader 位于 SafeArea 内，不可重复扣除 safeAreaInsets；并加 ignoresSafeArea(.keyboard) 彻底防止进出编辑弹窗后半屏空白
                 let pageWidth = max(100, geo.size.width - theme.horizontalPadding * 2)
                 let pageHeight = max(160, geo.size.height - 56)
                 let size = CGSize(width: pageWidth, height: pageHeight)
@@ -67,13 +83,32 @@ struct NovelReaderView: View {
                                 horizontalPadding: theme.horizontalPadding,
                                 palette: p,
                                 styleSignature: theme.typographySignature,
+                                isDark: theme.mode == .dark,
                                 hasPreviousChapter: currentChapterIndex > 0,
                                 hasNextChapter: currentChapterIndex + 1 < chapters.count,
+                                isCurrentPageBookmarked: { pageIdx in
+                                    isPageBookmarked(pageIndex: pageIdx)
+                                },
+                                highlightGlobalRange: currentHighlightRange,
                                 onNeedPreviousChapter: { goPreviousChapter(jumpToLastPage: true) },
                                 onNeedNextChapter: { goNextChapter() },
                                 onToggleOverlay: onToggleOverlay,
+                                onSwipeDownBookmark: { toggleCurrentPageBookmark() },
                                 onManualEdit: { payload in manualEditPayload = payload },
-                                onSendToAGY: { payload in agyRewritePayload = payload }
+                                onSendToAGY: { payload in
+                                    // 第 10 条：不弹中间修改意见框，直接带着引用跳转到 AGY 老对话界面
+                                    if let pid = connection.selectedProjectId {
+                                        let ex = ExcerptContext(
+                                            chapterId: detail.id,
+                                            chapterTitle: detail.title,
+                                            selectedText: payload.selectedText,
+                                            contextBefore: payload.contextBefore,
+                                            contextAfter: payload.contextAfter,
+                                            instruction: ""
+                                        )
+                                        onSendRewriteToAGY(RewriteDraft(projectId: pid, excerpt: ex))
+                                    }
+                                }
                             )
                             .id(theme.pageTransition.rawValue)
                             .ignoresSafeArea()
@@ -81,13 +116,43 @@ struct NovelReaderView: View {
                     }
                 }
                 .onAppear {
-                    containerSize = size
+                    updateContainerSize(size)
                     Task { await loadCurrentProjectChapters() }
                 }
                 .onChange(of: geo.size) { _ in
-                    containerSize = size
-                    repaginate(keepProgress: true)
+                    // 弹窗打开期间不因键盘动画缩窄阅读器高度
+                    if manualEditPayload == nil {
+                        updateContainerSize(size)
+                    }
                 }
+            }
+            .ignoresSafeArea(.keyboard, edges: .bottom)
+
+            // 书签添加/取消轻量顶部提示
+            if let bookmarkToast {
+                VStack {
+                    Text(bookmarkToast)
+                        .font(.caption.weight(.medium))
+                        .foregroundColor(p.textPrimary)
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 8)
+                        .background(p.bgElevated.opacity(0.95))
+                        .overlay(Capsule().stroke(p.borderSubtle, lineWidth: 0.8))
+                        .clipShape(Capsule())
+                        .padding(.top, 14)
+                    Spacer()
+                }
+                .transition(.opacity)
+                .allowsHitTesting(false)
+            }
+
+            // 全文搜索跳转后的底部快捷导航条（上一个 / 下一个 / 返回原进度 / 关闭留在当前页）
+            if !activeSearchHits.isEmpty {
+                VStack {
+                    Spacer()
+                    searchNavigationBar(p: p)
+                }
+                .transition(.move(edge: .bottom).combined(with: .opacity))
             }
         }
         .onChange(of: connection.selectedProjectId) { _ in
@@ -97,6 +162,12 @@ struct NovelReaderView: View {
             if let hint {
                 targetChapterHint = nil
                 Task { await jumpToChapter(hint: hint) }
+            }
+        }
+        .onChange(of: requestedJumpLocation) { loc in
+            if let loc {
+                requestedJumpLocation = nil
+                Task { await jumpToSavedLocation(loc) }
             }
         }
         .onChange(of: requestedPage) { page in
@@ -144,21 +215,128 @@ struct NovelReaderView: View {
                 }
             }
         }
-        .sheet(item: Binding(
-            get: { agyRewritePayload.map { IdentifiablePayload(payload: $0) } },
-            set: { if $0 == nil { agyRewritePayload = nil } }
-        )) { wrapper in
-            if let pid = connection.selectedProjectId, let detail = chapterDetail {
-                AGYRewriteSheet(chapterTitle: detail.title, selectedText: wrapper.payload.selectedText) { instruction in
-                    let ex = ExcerptContext(
-                        chapterId: detail.id,
-                        chapterTitle: detail.title,
-                        selectedText: wrapper.payload.selectedText,
-                        contextBefore: wrapper.payload.contextBefore,
-                        contextAfter: wrapper.payload.contextAfter,
-                        instruction: instruction
-                    )
-                    onSendRewriteToAGY(RewriteDraft(projectId: pid, excerpt: ex))
+    }
+
+    private func updateContainerSize(_ newSize: CGSize) {
+        // 防御极端异常高度缩小（如键盘转场）导致的半屏分页
+        if containerSize.height > 200 && newSize.height < containerSize.height * 0.72 {
+            return
+        }
+        if abs(containerSize.width - newSize.width) > 1 || abs(containerSize.height - newSize.height) > 1 {
+            containerSize = newSize
+            repaginate(keepProgress: true)
+        }
+    }
+
+    @ViewBuilder
+    private func searchNavigationBar(p: AntigravityPalette) -> some View {
+        HStack(spacing: 10) {
+            Button {
+                navigateSearchHit(delta: -1)
+            } label: {
+                Label("上一个", systemImage: "chevron.up")
+                    .font(.caption.weight(.medium))
+            }
+            .disabled(activeSearchHits.count <= 1)
+
+            Text("\(activeSearchIndex + 1)/\(activeSearchHits.count)")
+                .font(.caption.monospacedDigit())
+                .foregroundColor(p.textSecondary)
+
+            Button {
+                navigateSearchHit(delta: 1)
+            } label: {
+                Label("下一个", systemImage: "chevron.down")
+                    .font(.caption.weight(.medium))
+            }
+            .disabled(activeSearchHits.count <= 1)
+
+            Spacer()
+
+            if let origin = searchOriginPosition {
+                Button("返回原进度") {
+                    activeSearchHits = []
+                    searchOriginPosition = nil
+                    Task { await jumpToSavedLocation(origin) }
+                }
+                .font(.caption.weight(.semibold))
+                .foregroundColor(p.accent)
+            }
+
+            Button("关闭") {
+                // 关闭直接停留在当前阅读页，不返回原进度
+                activeSearchHits = []
+                searchOriginPosition = nil
+            }
+            .font(.caption.weight(.medium))
+            .foregroundColor(p.textSecondary)
+        }
+        .foregroundColor(p.textPrimary)
+        .padding(.horizontal, 14)
+        .padding(.vertical, 12)
+        .background(p.bgSurface.opacity(0.96))
+        .overlay(Rectangle().fill(p.borderSubtle).frame(height: 0.5), alignment: .top)
+    }
+
+    private func navigateSearchHit(delta: Int) {
+        guard !activeSearchHits.isEmpty else { return }
+        let count = activeSearchHits.count
+        let next = (activeSearchIndex + delta + count) % count
+        activeSearchIndex = next
+        let hit = activeSearchHits[next]
+        Task { await jumpToSavedLocation(SavedReadingPosition(chapterId: hit.chapterId, charOffset: hit.offset)) }
+    }
+
+    private func isPageBookmarked(pageIndex: Int) -> Bool {
+        guard let detail = chapterDetail, pageIndex >= 0, pageIndex < slices.count else { return false }
+        let pageRange = slices[pageIndex].range
+        return bookmarks.contains { bm in
+            bm.chapterId == detail.id && (NSLocationInRange(bm.charOffset, pageRange) || bm.charOffset == pageRange.location)
+        }
+    }
+
+    private func toggleCurrentPageBookmark() {
+        guard let pid = connection.selectedProjectId,
+              let detail = chapterDetail,
+              currentPage >= 0,
+              currentPage < slices.count else { return }
+        let slice = slices[currentPage]
+        let pageRange = slice.range
+        let generator = UIImpactFeedbackGenerator(style: .light)
+        generator.impactOccurred()
+
+        if let existingIdx = bookmarks.firstIndex(where: { bm in
+            bm.chapterId == detail.id && (NSLocationInRange(bm.charOffset, pageRange) || bm.charOffset == pageRange.location)
+        }) {
+            bookmarks.remove(at: existingIdx)
+            connection.saveBookmarks(bookmarks, projectId: pid)
+            showToast("已取消本页书签")
+        } else {
+            let preview = slice.attributedText.string
+                .replacingOccurrences(of: "\n", with: " ")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            let bm = BookmarkItem(
+                id: UUID().uuidString,
+                chapterId: detail.id,
+                chapterTitle: detail.title,
+                charOffset: pageRange.location,
+                excerpt: String(preview.prefix(48)),
+                createdAt: Date().timeIntervalSince1970
+            )
+            bookmarks.insert(bm, at: 0)
+            connection.saveBookmarks(bookmarks, projectId: pid)
+            showToast("已添加书签")
+        }
+    }
+
+    private func showToast(_ text: String) {
+        withAnimation(.easeInOut(duration: 0.2)) {
+            bookmarkToast = text
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.4) {
+            withAnimation(.easeInOut(duration: 0.2)) {
+                if bookmarkToast == text {
+                    bookmarkToast = nil
                 }
             }
         }
@@ -169,17 +347,16 @@ struct NovelReaderView: View {
         let paragraphs = detail.content
             .replacingOccurrences(of: "\r\n", with: "\n")
             .components(separatedBy: "\n")
+        let firstNonEmptyIdx = paragraphs.firstIndex { !$0.trimmingCharacters(in: .whitespaces).isEmpty }
+
         ScrollView {
             VStack(alignment: .leading, spacing: theme.paragraphSpacing) {
-                Text(detail.title)
-                    .font(.title2.bold())
-                    .foregroundColor(p.textPrimary)
-                    .padding(.bottom, 6)
-                ForEach(Array(paragraphs.enumerated()), id: \.offset) { _, para in
+                ForEach(Array(paragraphs.enumerated()), id: \.offset) { idx, para in
                     let trimmed = para.trimmingCharacters(in: .whitespaces)
                     if !trimmed.isEmpty {
-                        Text(theme.firstLineIndent ? "　　\(trimmed)" : trimmed)
-                            .font(.system(size: theme.fontSize))
+                        let isHeading = (idx == firstNonEmptyIdx) && PaginationEngine.isChapterHeadingLine(trimmed, chapterTitle: detail.title)
+                        Text(isHeading ? trimmed : (theme.firstLineIndent ? "　　\(trimmed)" : trimmed))
+                            .font(.system(size: isHeading ? (theme.fontSize + 2) : theme.fontSize, weight: isHeading ? .bold : .regular))
                             .foregroundColor(p.textPrimary)
                             .lineSpacing(theme.lineSpacing)
                             .textSelection(.enabled)
@@ -239,9 +416,11 @@ struct NovelReaderView: View {
         guard let pid = connection.selectedProjectId else {
             chapters = []
             chapterDetail = nil
+            bookmarks = []
             syncBridge()
             return
         }
+        bookmarks = connection.loadBookmarks(projectId: pid)
         isLoading = true
         defer { isLoading = false }
         do {
@@ -274,14 +453,30 @@ struct NovelReaderView: View {
         }
     }
 
-    private func loadChapter(at index: Int, keepPage: Bool, jumpToEnd: Bool = false, restoredPage: Int? = nil) async {
+    private func loadChapter(at index: Int, keepPage: Bool, jumpToEnd: Bool = false, restoredPage: Int? = nil, targetCharOffset: Int? = nil) async {
         guard let pid = connection.selectedProjectId, index >= 0, index < chapters.count else { return }
         currentChapterIndex = index
         do {
             let detail = try await connection.fetchChapterDetail(projectId: pid, chapterId: chapters[index].id)
             chapterDetail = detail
-            repaginate(keepProgress: keepPage, jumpToEnd: jumpToEnd, restoredPage: restoredPage)
+            repaginate(keepProgress: keepPage, jumpToEnd: jumpToEnd, restoredPage: restoredPage, targetCharOffset: targetCharOffset)
         } catch {}
+    }
+
+    private func jumpToSavedLocation(_ loc: SavedReadingPosition) async {
+        if chapters.isEmpty {
+            await loadCurrentProjectChapters()
+        }
+        if let idx = chapters.firstIndex(where: { $0.id == loc.chapterId }) {
+            if chapterDetail?.id == loc.chapterId {
+                if let pIdx = slices.firstIndex(where: { NSLocationInRange(loc.charOffset, $0.range) }) {
+                    currentPage = pIdx
+                    syncBridge()
+                }
+            } else {
+                await loadChapter(at: idx, keepPage: false, targetCharOffset: loc.charOffset)
+            }
+        }
     }
 
     private func jumpToChapter(hint: String) async {
@@ -303,7 +498,7 @@ struct NovelReaderView: View {
         Task { await loadChapter(at: currentChapterIndex + 1, keepPage: false) }
     }
 
-    private func repaginate(keepProgress: Bool, jumpToEnd: Bool = false, restoredPage: Int? = nil) {
+    private func repaginate(keepProgress: Bool, jumpToEnd: Bool = false, restoredPage: Int? = nil, targetCharOffset: Int? = nil) {
         guard let detail = chapterDetail else {
             syncBridge()
             return
@@ -311,6 +506,7 @@ struct NovelReaderView: View {
         let prevOffset: Int? = (keepProgress && currentPage < slices.count) ? slices[currentPage].range.location : nil
         let computed = PaginationEngine.paginate(
             text: detail.content,
+            chapterTitle: detail.title,
             containerSize: containerSize,
             fontSize: theme.fontSize,
             lineSpacing: theme.lineSpacing,
@@ -319,7 +515,9 @@ struct NovelReaderView: View {
             textColor: theme.palette.uiTextPrimary
         )
         slices = computed
-        if jumpToEnd {
+        if let targetCharOffset, let idx = computed.firstIndex(where: { NSLocationInRange(targetCharOffset, $0.range) }) {
+            currentPage = idx
+        } else if jumpToEnd {
             currentPage = max(0, computed.count - 1)
         } else if let restoredPage {
             currentPage = max(0, min(restoredPage, max(0, computed.count - 1)))
@@ -339,13 +537,15 @@ struct NovelReaderView: View {
             UserDefaults.standard.set(cid, forKey: progressChapterKey(pid))
             UserDefaults.standard.set(currentPage, forKey: progressPageKey(pid))
         }
+        let curOffset = (currentPage >= 0 && currentPage < slices.count) ? slices[currentPage].range.location : 0
         readerBridge = ReaderControlBridge(
             currentChapterIndex: currentChapterIndex,
             totalChapters: chapters.count,
             currentChapterId: chapterDetail?.id,
             currentChapterTitle: chapterDetail?.title ?? "",
             currentPage: currentPage,
-            totalPages: max(1, slices.count)
+            totalPages: max(1, slices.count),
+            currentCharOffset: curOffset
         )
     }
 }
@@ -389,7 +589,7 @@ struct BookshelfSheet: View {
                 .listRowBackground(p.bgSurface)
             }
             .scrollContentBackground(.hidden)
-            .background(p.bgCanvas)
+            .background(p.bgCanvas.ignoresSafeArea())
             .navigationTitle("小说书架")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -398,5 +598,6 @@ struct BookshelfSheet: View {
                 }
             }
         }
+        .preferredColorScheme(theme.preferredColorScheme)
     }
 }
