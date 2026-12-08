@@ -243,7 +243,7 @@ class AgyAcpBackend:
                 cwd=str(self.default_cwd if self.default_cwd.exists() else Path.cwd()),
                 stdin=asyncio.subprocess.PIPE,
                 stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.DEVNULL,
                 env=env,
             )
             self._reader_task = asyncio.create_task(self._read_loop())

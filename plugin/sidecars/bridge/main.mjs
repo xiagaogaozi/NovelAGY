@@ -30,7 +30,7 @@ function resolveServerDir() {
 
 async function fetchPairingInfoFromPort(port) {
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), 1500);
+  const timer = setTimeout(() => controller.abort(), 800);
   try {
     const res = await fetch(`http://127.0.0.1:${port}/api/local/pairing_info`, { signal: controller.signal });
     if (!res.ok) return null;
@@ -43,13 +43,17 @@ async function fetchPairingInfoFromPort(port) {
 }
 
 async function detectRunningServer() {
-  for (let offset = 0; offset < 6; offset += 1) {
-    const p = PREFERRED_PORT + offset;
-    const info = await fetchPairingInfoFromPort(p);
-    if (info && info.status === 'ok') {
-      bridgePort = p;
-      return info;
-    }
+  const ports = Array.from({ length: 6 }, (_, i) => PREFERRED_PORT + i);
+  const results = await Promise.all(
+    ports.map(async (p) => {
+      const info = await fetchPairingInfoFromPort(p);
+      return info && info.status === 'ok' ? { port: p, info } : null;
+    }),
+  );
+  const hit = results.find(Boolean);
+  if (hit) {
+    bridgePort = hit.port;
+    return hit.info;
   }
   return null;
 }
@@ -68,40 +72,47 @@ async function startBridgeProcess() {
   lastStartError = '';
   stderrTail = '';
 
-  if (!bridgeProc || bridgeProc.exitCode !== null) {
-    const proc = spawn('python', ['main.py', '--port', String(PREFERRED_PORT), '--no-qr'], {
-      cwd: serverDir,
-      windowsHide: true,
-      env: {
-        ...process.env,
-        PYTHONIOENCODING: 'utf-8',
-        PYTHONUTF8: '1',
-      },
-      stdio: ['ignore', 'pipe', 'pipe'],
-    });
-    bridgeProc = proc;
-    proc.stderr?.on('data', (chunk) => {
-      const text = Buffer.isBuffer(chunk) ? chunk.toString('utf8') : String(chunk || '');
-      if (!text.trim()) return;
-      stderrTail = `${stderrTail}\n${text}`.trim().slice(-1200);
-      if (stderrTail.includes('Traceback') || stderrTail.includes('ERROR:') || stderrTail.includes('Error')) {
-        lastStartError = stderrTail.slice(-400);
-      }
-    });
-    proc.on('error', (err) => {
-      lastStartError = `无法启动 Python 服务: ${err?.message || String(err)}`;
-      if (bridgeProc === proc) bridgeProc = null;
-    });
-    proc.on('exit', (code) => {
-      if (code && code !== 0 && !manualStopped && !lastStartError) {
-        lastStartError = stderrTail.slice(-400) || `服务异常退出 (code ${code})`;
-      }
-      if (bridgeProc === proc) bridgeProc = null;
-    });
+  // 若先前拉起的子进程仍在但 HTTP 已无响应（僵死），先清理再重启，避免开关弹回关闭
+  if (bridgeProc && bridgeProc.exitCode === null) {
+    const staleProc = bridgeProc;
+    bridgeProc = null;
+    killPidTree(staleProc.pid);
+    await new Promise((r) => setTimeout(r, 250));
   }
 
-  for (let i = 0; i < 20; i += 1) {
-    await new Promise((r) => setTimeout(r, 300));
+  const proc = spawn('python', ['main.py', '--port', String(PREFERRED_PORT), '--no-qr'], {
+    cwd: serverDir,
+    windowsHide: true,
+    env: {
+      ...process.env,
+      PYTHONIOENCODING: 'utf-8',
+      PYTHONUTF8: '1',
+    },
+    // stdout 必须设为 ignore，避免 Windows 64KB 匿名管道无人消费写满导致 Python 主线程永久死锁
+    stdio: ['ignore', 'ignore', 'pipe'],
+  });
+  bridgeProc = proc;
+  proc.stderr?.on('data', (chunk) => {
+    const text = Buffer.isBuffer(chunk) ? chunk.toString('utf8') : String(chunk || '');
+    if (!text.trim()) return;
+    stderrTail = `${stderrTail}\n${text}`.trim().slice(-1200);
+    if (stderrTail.includes('Traceback') || stderrTail.includes('ERROR:') || stderrTail.includes('Error')) {
+      lastStartError = stderrTail.slice(-400);
+    }
+  });
+  proc.on('error', (err) => {
+    lastStartError = `无法启动 Python 服务: ${err?.message || String(err)}`;
+    if (bridgeProc === proc) bridgeProc = null;
+  });
+  proc.on('exit', (code) => {
+    if (code && code !== 0 && !manualStopped && !lastStartError) {
+      lastStartError = stderrTail.slice(-400) || `服务异常退出 (code ${code})`;
+    }
+    if (bridgeProc === proc) bridgeProc = null;
+  });
+
+  for (let i = 0; i < 30; i += 1) {
+    await new Promise((r) => setTimeout(r, 250));
     const info = await detectRunningServer();
     if (info) {
       lastStartError = '';
