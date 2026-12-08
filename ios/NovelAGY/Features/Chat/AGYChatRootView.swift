@@ -6,8 +6,8 @@ struct AGYChatRootView: View {
 
     @Binding var pendingRewrite: RewriteDraft?
     let onJumpToReader: (String) -> Void
-    let onToggleOverlay: () -> Void
-    let onShowOverlay: (Bool) -> Void
+    let onOpenProjectDrawer: () -> Void
+    let onSwitchToReader: () -> Void
 
     @State private var selectedEffort = "medium"
     @FocusState private var isComposerFocused: Bool
@@ -15,43 +15,10 @@ struct AGYChatRootView: View {
     var body: some View {
         let p = theme.palette
         VStack(spacing: 0) {
-            // 顶部极简隐藏式拉手区（下拉呼出顶底栏，不占常规视觉空间）
-            ZStack {
-                Capsule()
-                    .fill(p.textSecondary.opacity(0.28))
-                    .frame(width: 36, height: 4)
-            }
-            .frame(maxWidth: .infinity)
-            .frame(height: 16)
-            .background(p.bgCanvas)
-            .contentShape(Rectangle())
-            .onTapGesture {
-                if isComposerFocused {
-                    isComposerFocused = false
-                } else {
-                    onToggleOverlay()
-                }
-            }
-            .gesture(
-                DragGesture(minimumDistance: 12)
-                    .onEnded { val in
-                        if val.translation.height > 20 {
-                            isComposerFocused = false
-                            onShowOverlay(true)
-                        } else if val.translation.height < -20 {
-                            onShowOverlay(false)
-                        }
-                    }
-            )
-
             MessageListView(
                 onJumpToReader: onJumpToReader,
                 onTapCanvas: {
-                    if isComposerFocused {
-                        isComposerFocused = false
-                    } else {
-                        onToggleOverlay()
-                    }
+                    isComposerFocused = false
                 }
             )
 
@@ -60,8 +27,78 @@ struct AGYChatRootView: View {
                 pendingRewrite: $pendingRewrite,
                 isInputFocused: $isComposerFocused
             )
+
+            // AGY 页常驻底部四键工具栏（位于输入框下方）：项目与对话 | 日夜模式 | 同步刷新 | 小说阅读
+            HStack(spacing: 0) {
+                BottomBarActionButton(
+                    icon: "folder",
+                    title: "项目与对话",
+                    color: p.textPrimary
+                ) {
+                    isComposerFocused = false
+                    onOpenProjectDrawer()
+                }
+
+                BottomBarActionButton(
+                    icon: theme.mode == .dark ? "sun.max" : "moon.stars",
+                    title: theme.mode == .dark ? "白天模式" : "黑夜模式",
+                    color: p.textPrimary
+                ) {
+                    theme.toggleMode()
+                }
+
+                BottomBarActionButton(
+                    icon: "arrow.clockwise",
+                    title: "同步刷新",
+                    color: p.textPrimary
+                ) {
+                    Task {
+                        await connection.connectAndBootstrap()
+                        await connection.refreshModels(force: true)
+                    }
+                }
+
+                BottomBarActionButton(
+                    icon: "book.pages",
+                    title: "小说阅读",
+                    color: p.textPrimary
+                ) {
+                    isComposerFocused = false
+                    onSwitchToReader()
+                }
+            }
+            .padding(.horizontal, 8)
+            .padding(.top, 6)
+            .padding(.bottom, 8)
+            .background(p.bgSurface)
+            .overlay(Rectangle().fill(p.borderSubtle).frame(height: 0.5), alignment: .top)
         }
         .background(p.bgCanvas)
+    }
+}
+
+struct BottomBarActionButton: View {
+    let icon: String
+    let title: String
+    let color: Color
+    let action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            VStack(spacing: 4) {
+                Image(systemName: icon)
+                    .font(.system(size: 19, weight: .regular))
+                    .frame(width: 24, height: 24, alignment: .center)
+                Text(title)
+                    .font(.system(size: 11, weight: .regular))
+                    .lineLimit(1)
+                    .frame(height: 14, alignment: .center)
+            }
+            .foregroundColor(color)
+            .frame(maxWidth: .infinity)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
     }
 }
 

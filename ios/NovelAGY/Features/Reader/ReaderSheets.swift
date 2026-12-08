@@ -199,7 +199,16 @@ struct ReaderSettingsSheet: View {
                     .font(.subheadline)
                     .foregroundColor(p.textSecondary)
                     .frame(width: 72, alignment: .leading)
-                Slider(value: $theme.lineSpacing, in: 4...20, step: 1)
+                Slider(value: $theme.lineSpacing, in: 4...24, step: 1)
+                    .tint(p.accent)
+            }
+
+            HStack {
+                Text("段距 \(Int(theme.paragraphSpacing))")
+                    .font(.subheadline)
+                    .foregroundColor(p.textSecondary)
+                    .frame(width: 72, alignment: .leading)
+                Slider(value: $theme.paragraphSpacing, in: 0...36, step: 2)
                     .tint(p.accent)
             }
 
@@ -211,6 +220,13 @@ struct ReaderSettingsSheet: View {
                 Slider(value: $theme.horizontalPadding, in: 12...36, step: 2)
                     .tint(p.accent)
             }
+
+            Toggle(isOn: $theme.firstLineIndent) {
+                Text("首行缩进（两字符）")
+                    .font(.subheadline)
+                    .foregroundColor(p.textPrimary)
+            }
+            .tint(p.accent)
 
             VStack(alignment: .leading, spacing: 8) {
                 Text("翻页方式")
@@ -226,7 +242,7 @@ struct ReaderSettingsSheet: View {
         }
         .padding(20)
         .background(p.bgSurface)
-        .presentationDetents([.height(330)])
+        .presentationDetents([.height(430)])
     }
 }
 

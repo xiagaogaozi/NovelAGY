@@ -9,56 +9,122 @@ struct MessageListView: View {
     let onTapCanvas: () -> Void
 
     @State private var textSelectionTarget: SelectableTextPayload?
+    @State private var autoScrollToBottom = true
+    @State private var isBottomVisible = true
+
+    private let bottomAnchorId = "NOVELAGY_CHAT_BOTTOM_ANCHOR"
 
     var body: some View {
         let p = theme.palette
         ScrollViewReader { proxy in
-            ScrollView {
-                LazyVStack(alignment: .leading, spacing: 18) {
-                    if connection.messages.isEmpty {
-                        emptyPlaceholder(p: p)
-                    } else {
-                        ForEach(connection.messages) { msg in
-                            MessageBubbleView(
-                                message: msg,
-                                onJumpToReader: onJumpToReader,
-                                onOpenTextSelector: { text in
-                                    textSelectionTarget = SelectableTextPayload(text: text)
-                                },
-                                onRecall: {
-                                    Task { await connection.recallMessage(messageId: msg.id) }
-                                }
-                            )
-                            .id(msg.id)
+            ZStack(alignment: .bottomTrailing) {
+                ScrollView {
+                    LazyVStack(alignment: .leading, spacing: 18) {
+                        if connection.messages.isEmpty {
+                            emptyPlaceholder(p: p)
+                        } else {
+                            ForEach(connection.messages) { msg in
+                                MessageBubbleView(
+                                    message: msg,
+                                    onJumpToReader: onJumpToReader,
+                                    onOpenTextSelector: { text in
+                                        textSelectionTarget = SelectableTextPayload(text: text)
+                                    },
+                                    onRecall: {
+                                        Task { await connection.recallMessage(messageId: msg.id) }
+                                    }
+                                )
+                                .id(msg.id)
+                            }
                         }
+                        Color.clear
+                            .frame(height: 1)
+                            .id(bottomAnchorId)
+                            .onAppear {
+                                isBottomVisible = true
+                                autoScrollToBottom = true
+                            }
+                            .onDisappear {
+                                isBottomVisible = false
+                            }
+                    }
+                    .padding(.horizontal, 16)
+                    .padding(.top, 12)
+                    .padding(.bottom, 12)
+                    .frame(maxWidth: .infinity, alignment: .topLeading)
+                    .contentShape(Rectangle())
+                    .onTapGesture {
+                        onTapCanvas()
                     }
                 }
-                .padding(.horizontal, 16)
-                .padding(.top, 20)
-                .padding(.bottom, 16)
-                .frame(maxWidth: .infinity, minHeight: 420, alignment: .topLeading)
-                .contentShape(Rectangle())
-                .onTapGesture {
-                    onTapCanvas()
+                .background(p.bgCanvas)
+                .scrollDismissesKeyboard(.interactively)
+                // 用户手动向上翻看历史记录时立刻解除自动置底，绝不强行拉回
+                .simultaneousGesture(
+                    DragGesture(minimumDistance: 10)
+                        .onChanged { value in
+                            if value.translation.height > 14 {
+                                autoScrollToBottom = false
+                            }
+                        }
+                )
+                .onAppear {
+                    scrollToBottom(proxy: proxy, animated: false)
                 }
-            }
-            .background(p.bgCanvas)
-            .scrollDismissesKeyboard(.interactively)
-            .onChange(of: connection.messages.count) { _ in
-                if let lastId = connection.messages.last?.id {
-                    withAnimation(.easeOut(duration: 0.2)) {
-                        proxy.scrollTo(lastId, anchor: .bottom)
+                .onChange(of: connection.activeConversationId) { _ in
+                    autoScrollToBottom = true
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) {
+                        scrollToBottom(proxy: proxy, animated: false)
                     }
                 }
-            }
-            .onChange(of: connection.messages.last?.text) { _ in
-                if let lastId = connection.messages.last?.id {
-                    proxy.scrollTo(lastId, anchor: .bottom)
+                .onChange(of: connection.messages.count) { _ in
+                    if autoScrollToBottom {
+                        scrollToBottom(proxy: proxy, animated: true)
+                    }
+                }
+                .onChange(of: connection.messages.last?.text) { _ in
+                    if autoScrollToBottom {
+                        scrollToBottom(proxy: proxy, animated: false)
+                    }
+                }
+                .onChange(of: connection.messages.last?.toolCalls.count) { _ in
+                    if autoScrollToBottom {
+                        scrollToBottom(proxy: proxy, animated: false)
+                    }
+                }
+
+                if !isBottomVisible && !connection.messages.isEmpty {
+                    Button {
+                        autoScrollToBottom = true
+                        scrollToBottom(proxy: proxy, animated: true)
+                    } label: {
+                        Image(systemName: "arrow.down")
+                            .font(.caption.weight(.bold))
+                            .foregroundColor(p.textPrimary)
+                            .frame(width: 34, height: 34)
+                            .background(p.bgElevated.opacity(0.95))
+                            .overlay(Circle().stroke(p.borderSubtle, lineWidth: 1))
+                            .clipShape(Circle())
+                            .shadow(color: .black.opacity(0.2), radius: 4, y: 2)
+                    }
+                    .padding(.trailing, 14)
+                    .padding(.bottom, 12)
+                    .transition(.opacity)
                 }
             }
             .sheet(item: $textSelectionTarget) { payload in
                 TextSelectionSheet(text: payload.text)
             }
+        }
+    }
+
+    private func scrollToBottom(proxy: ScrollViewProxy, animated: Bool) {
+        if animated {
+            withAnimation(.easeOut(duration: 0.2)) {
+                proxy.scrollTo(bottomAnchorId, anchor: .bottom)
+            }
+        } else {
+            proxy.scrollTo(bottomAnchorId, anchor: .bottom)
         }
     }
 
@@ -196,33 +262,7 @@ private struct MessageBubbleView: View {
                 }
 
                 if !message.toolCalls.isEmpty {
-                    VStack(alignment: .leading, spacing: 6) {
-                        ForEach(message.toolCalls) { tc in
-                            HStack(spacing: 8) {
-                                Image(systemName: tc.isCompleted ? (tc.isSuccess ? "checkmark.circle.fill" : "xmark.circle.fill") : "gearshape.2")
-                                    .font(.caption)
-                                    .foregroundColor(tc.isCompleted ? (tc.isSuccess ? .green : p.danger) : p.accent)
-                                Text(tc.name)
-                                    .font(.caption.monospaced().weight(.semibold))
-                                    .foregroundColor(p.textPrimary)
-                                if !tc.argsSummary.isEmpty {
-                                    Text(tc.argsSummary)
-                                        .font(.caption)
-                                        .foregroundColor(p.textSecondary)
-                                        .lineLimit(1)
-                                }
-                                Spacer()
-                            }
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 7)
-                            .background(p.bgSurface)
-                            .overlay(
-                                RoundedRectangle(cornerRadius: 8)
-                                    .stroke(p.borderSubtle, lineWidth: 1)
-                            )
-                            .clipShape(RoundedRectangle(cornerRadius: 8))
-                        }
-                    }
+                    ToolCallsCapsuleView(toolCalls: message.toolCalls, palette: p)
                 }
 
                 if !message.text.isEmpty {
@@ -282,11 +322,97 @@ private struct MessageBubbleView: View {
 
     private func detectModifiedChapter(from tools: [ToolCallItem]) -> String? {
         for tc in tools.reversed() {
-            if tc.argsSummary.lowercased().contains(".txt") {
-                return tc.argsSummary
+            if tc.argsSummary.lowercased().contains(".txt") || tc.name.lowercased().contains(".txt") {
+                return tc.argsSummary.lowercased().contains(".txt") ? tc.argsSummary : tc.name
             }
         }
         return nil
+    }
+}
+
+private struct ToolCallsCapsuleView: View {
+    let toolCalls: [ToolCallItem]
+    let palette: AntigravityPalette
+
+    @State private var isExpanded = false
+
+    private var completedCount: Int {
+        toolCalls.filter(\.isCompleted).count
+    }
+
+    private var isAnyRunning: Bool {
+        toolCalls.contains { !$0.isCompleted }
+    }
+
+    private var summaryTitle: String {
+        if isAnyRunning, let active = toolCalls.last(where: { !$0.isCompleted }) {
+            let shortName = active.name.split(separator: "\n").first.map(String.init) ?? active.name
+            return "正在执行：\(shortName.prefix(24)) (\(completedCount)/\(toolCalls.count))"
+        }
+        return "已调用 \(toolCalls.count) 项工具"
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Button {
+                withAnimation(.easeInOut(duration: 0.18)) {
+                    isExpanded.toggle()
+                }
+            } label: {
+                HStack(spacing: 6) {
+                    Image(systemName: isAnyRunning ? "gearshape.2" : "checkmark.circle.fill")
+                        .font(.caption)
+                        .foregroundColor(isAnyRunning ? palette.accent : .green)
+                    Text(summaryTitle)
+                        .font(.caption.weight(.medium))
+                        .foregroundColor(palette.textSecondary)
+                        .lineLimit(1)
+                    Image(systemName: isExpanded ? "chevron.up" : "chevron.down")
+                        .font(.caption2)
+                        .foregroundColor(palette.textSecondary)
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 6)
+                .background(palette.bgElevated)
+                .overlay(Capsule().stroke(palette.borderSubtle, lineWidth: 0.8))
+                .clipShape(Capsule())
+            }
+
+            if isExpanded {
+                VStack(alignment: .leading, spacing: 6) {
+                    ForEach(toolCalls) { tc in
+                        HStack(alignment: .top, spacing: 8) {
+                            Image(systemName: tc.isCompleted ? (tc.isSuccess ? "checkmark.circle.fill" : "xmark.circle.fill") : "gearshape.2")
+                                .font(.caption)
+                                .foregroundColor(tc.isCompleted ? (tc.isSuccess ? .green : palette.danger) : palette.accent)
+                                .padding(.top, 2)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(tc.name)
+                                    .font(.caption.monospaced().weight(.medium))
+                                    .foregroundColor(palette.textPrimary)
+                                    .lineLimit(2)
+                                if !tc.argsSummary.isEmpty {
+                                    Text(tc.argsSummary)
+                                        .font(.caption2)
+                                        .foregroundColor(palette.textSecondary)
+                                        .lineLimit(2)
+                                }
+                            }
+                            Spacer(minLength: 0)
+                        }
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 7)
+                        .background(palette.bgSurface)
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 8)
+                                .stroke(palette.borderSubtle, lineWidth: 0.8)
+                        )
+                        .clipShape(RoundedRectangle(cornerRadius: 8))
+                    }
+                }
+                .transition(.opacity)
+            }
+        }
     }
 }
 

@@ -17,8 +17,15 @@ final class ConnectionManager: ObservableObject {
     @Published var conversations: [ConversationSummary] = []
     @Published var activeConversationId: String?
     @Published var messages: [ChatMessageItem] = []
-    @Published var isStreaming: Bool = false
+    @Published var streamingConversationIds: Set<String> = []
     @Published var lastError: String?
+
+    var isStreaming: Bool {
+        guard let cid = activeConversationId else { return false }
+        return streamingConversationIds.contains(cid)
+    }
+
+    private var liveMessagesByConv: [String: [ChatMessageItem]] = [:]
     @Published var availableModels: [AGYModelOption] = [
         AGYModelOption(id: "gemini-4-neon-high", name: "Gemini 4 Neon (High)"),
         AGYModelOption(id: "gemini-4-neon-medium", name: "Gemini 4 Neon (Medium)"),
@@ -317,6 +324,11 @@ final class ConnectionManager: ObservableObject {
     }
 
     func loadConversationHistory(projectId: String, convId: String) async {
+        // 如果该会话正在后台实时流式生成，直接恢复实时流式消息缓存，不丢失当前进度
+        if streamingConversationIds.contains(convId), let live = liveMessagesByConv[convId] {
+            messages = live
+            return
+        }
         do {
             let encodedPid = projectId.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? projectId
             let req = try authorizedRequest(path: "/api/projects/\(encodedPid)/conversations/\(convId)")
@@ -464,18 +476,37 @@ final class ConnectionManager: ObservableObject {
             let convId = json["conversation_id"] as? String ?? ""
             let event = json["event"] as? String ?? ""
             let evData = json["data"] as? [String: Any] ?? [:]
+            guard !convId.isEmpty else { return }
 
-            if activeConversationId != nil && activeConversationId != convId {
-                return
+            var targetList = (convId == activeConversationId) ? messages : (liveMessagesByConv[convId] ?? [])
+
+            func ensureAssistant() {
+                if let last = targetList.last, last.role == "assistant", last.isStreaming {
+                    return
+                }
+                targetList.append(
+                    ChatMessageItem(
+                        id: UUID().uuidString,
+                        role: "assistant",
+                        text: "",
+                        thought: "",
+                        toolCalls: [],
+                        excerptContext: nil,
+                        attachmentNames: [],
+                        isStreaming: true,
+                        timestamp: Date().timeIntervalSince1970
+                    )
+                )
             }
 
             switch event {
             case "status":
-                ensureStreamingAssistantMessage()
+                streamingConversationIds.insert(convId)
+                ensureAssistant()
                 if let aid = evData["assistant_message_id"] as? String, !aid.isEmpty,
-                   let lastIdx = messages.indices.last, messages[lastIdx].role == "assistant" {
-                    let existing = messages[lastIdx]
-                    messages[lastIdx] = ChatMessageItem(
+                   let lastIdx = targetList.indices.last, targetList[lastIdx].role == "assistant" {
+                    let existing = targetList[lastIdx]
+                    targetList[lastIdx] = ChatMessageItem(
                         id: aid,
                         role: existing.role,
                         text: existing.text,
@@ -489,58 +520,69 @@ final class ConnectionManager: ObservableObject {
                 }
 
             case "thought_delta":
-                ensureStreamingAssistantMessage()
+                streamingConversationIds.insert(convId)
+                ensureAssistant()
                 let delta = evData["text"] as? String ?? ""
-                messages[messages.count - 1].thought += delta
+                targetList[targetList.count - 1].thought += delta
 
             case "text_delta":
-                ensureStreamingAssistantMessage()
+                streamingConversationIds.insert(convId)
+                ensureAssistant()
                 let delta = evData["text"] as? String ?? ""
-                messages[messages.count - 1].text += delta
+                targetList[targetList.count - 1].text += delta
 
             case "tool_call":
-                ensureStreamingAssistantMessage()
+                streamingConversationIds.insert(convId)
+                ensureAssistant()
                 let tId = evData["id"] as? String ?? UUID().uuidString
                 let tName = evData["name"] as? String ?? "tool"
                 let argsObj = evData["args"] as? [String: Any] ?? [:]
                 let summary = argsObj.values.first.map { "\($0)" } ?? ""
-                messages[messages.count - 1].toolCalls.append(
+                targetList[targetList.count - 1].toolCalls.append(
                     ToolCallItem(id: tId, name: tName, argsSummary: summary, isCompleted: false)
                 )
 
             case "tool_result":
-                if let lastIdx = messages.indices.last, messages[lastIdx].role == "assistant" {
+                if let lastIdx = targetList.indices.last, targetList[lastIdx].role == "assistant" {
                     let tId = evData["id"] as? String ?? ""
                     let ok = evData["ok"] as? Bool ?? true
-                    if let idx = messages[lastIdx].toolCalls.firstIndex(where: { $0.id == tId || (!tId.isEmpty && $0.id == tId) }) {
-                        messages[lastIdx].toolCalls[idx].isCompleted = true
-                        messages[lastIdx].toolCalls[idx].isSuccess = ok
-                    } else if !messages[lastIdx].toolCalls.isEmpty {
-                        let lastTool = messages[lastIdx].toolCalls.count - 1
-                        messages[lastIdx].toolCalls[lastTool].isCompleted = true
-                        messages[lastIdx].toolCalls[lastTool].isSuccess = ok
+                    if let idx = targetList[lastIdx].toolCalls.firstIndex(where: { !tId.isEmpty && $0.id == tId }) {
+                        targetList[lastIdx].toolCalls[idx].isCompleted = true
+                        targetList[lastIdx].toolCalls[idx].isSuccess = ok
+                    } else if !targetList[lastIdx].toolCalls.isEmpty {
+                        let lastTool = targetList[lastIdx].toolCalls.count - 1
+                        targetList[lastIdx].toolCalls[lastTool].isCompleted = true
+                        targetList[lastIdx].toolCalls[lastTool].isSuccess = ok
                     }
                 }
 
             case "done":
-                if let lastIdx = messages.indices.last, messages[lastIdx].role == "assistant" {
-                    messages[lastIdx].isStreaming = false
+                if let lastIdx = targetList.indices.last, targetList[lastIdx].role == "assistant" {
+                    targetList[lastIdx].isStreaming = false
                 }
-                isStreaming = false
+                streamingConversationIds.remove(convId)
 
             case "error":
-                ensureStreamingAssistantMessage()
+                ensureAssistant()
                 let msg = evData["message"] as? String ?? "发生未知错误"
-                if messages[messages.count - 1].text.isEmpty {
-                    messages[messages.count - 1].text = "⚠️ \(msg)"
+                if targetList[targetList.count - 1].text.isEmpty {
+                    targetList[targetList.count - 1].text = "⚠️ \(msg)"
                 } else {
-                    messages[messages.count - 1].text += "\n\n⚠️ \(msg)"
+                    targetList[targetList.count - 1].text += "\n\n⚠️ \(msg)"
                 }
-                messages[messages.count - 1].isStreaming = false
-                isStreaming = false
+                targetList[targetList.count - 1].isStreaming = false
+                streamingConversationIds.remove(convId)
 
             default:
                 break
+            }
+
+            liveMessagesByConv[convId] = targetList
+            if convId == activeConversationId {
+                messages = targetList
+            }
+            if !streamingConversationIds.contains(convId) {
+                liveMessagesByConv.removeValue(forKey: convId)
             }
         }
     }
@@ -599,7 +641,8 @@ final class ConnectionManager: ObservableObject {
         messages.append(userMsg)
         // 立刻插入 AI 占位气泡，避免冷启动期间空白无响应
         ensureStreamingAssistantMessage()
-        isStreaming = true
+        streamingConversationIds.insert(convId)
+        liveMessagesByConv[convId] = messages
 
         if webSocketTask == nil || !isConnected, let pairing {
             connectWebSocket(pairing: pairing)
@@ -644,7 +687,8 @@ final class ConnectionManager: ObservableObject {
                     messages[lastIdx].text = "⚠️ 发送失败：\(error.localizedDescription)\n请确认电脑端 start.bat 正在运行后点「同步刷新」。"
                     messages[lastIdx].isStreaming = false
                 }
-                isStreaming = false
+                streamingConversationIds.remove(convId)
+                liveMessagesByConv.removeValue(forKey: convId)
             }
         }
     }
@@ -656,7 +700,8 @@ final class ConnectionManager: ObservableObject {
            let str = String(data: data, encoding: .utf8) {
             try? await webSocketTask?.send(.string(str))
         }
-        isStreaming = false
+        streamingConversationIds.remove(convId)
+        liveMessagesByConv.removeValue(forKey: convId)
         if let lastIdx = messages.indices.last, messages[lastIdx].role == "assistant" {
             messages[lastIdx].isStreaming = false
         }

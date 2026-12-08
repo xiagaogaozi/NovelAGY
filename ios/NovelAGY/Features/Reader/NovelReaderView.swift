@@ -41,8 +41,10 @@ struct NovelReaderView: View {
             p.bgCanvas.ignoresSafeArea()
 
             GeometryReader { geo in
+                // GeometryReader 自身已处于 SafeArea 内，不可重复扣除 safeAreaInsets（否则底部多空出一大片）
+                // 仅扣除页眉(4+18+6) + 页脚(6+18+4) = 56pt
                 let pageWidth = max(100, geo.size.width - theme.horizontalPadding * 2)
-                let pageHeight = max(160, geo.size.height - geo.safeAreaInsets.top - geo.safeAreaInsets.bottom - 56)
+                let pageHeight = max(160, geo.size.height - 56)
                 let size = CGSize(width: pageWidth, height: pageHeight)
 
                 Group {
@@ -64,6 +66,7 @@ struct NovelReaderView: View {
                                 transitionMode: theme.pageTransition,
                                 horizontalPadding: theme.horizontalPadding,
                                 palette: p,
+                                styleSignature: theme.typographySignature,
                                 hasPreviousChapter: currentChapterIndex > 0,
                                 hasNextChapter: currentChapterIndex + 1 < chapters.count,
                                 onNeedPreviousChapter: { goPreviousChapter(jumpToLastPage: true) },
@@ -111,6 +114,8 @@ struct NovelReaderView: View {
         .onChange(of: currentPage) { _ in syncBridge() }
         .onChange(of: theme.fontSize) { _ in repaginate(keepProgress: true) }
         .onChange(of: theme.lineSpacing) { _ in repaginate(keepProgress: true) }
+        .onChange(of: theme.paragraphSpacing) { _ in repaginate(keepProgress: true) }
+        .onChange(of: theme.firstLineIndent) { _ in repaginate(keepProgress: true) }
         .onChange(of: theme.horizontalPadding) { _ in repaginate(keepProgress: true) }
         .onChange(of: theme.mode) { _ in repaginate(keepProgress: true) }
         .onReceive(connection.chapterUpdatedSubject) { pid, cid in
@@ -161,16 +166,26 @@ struct NovelReaderView: View {
 
     @ViewBuilder
     private func scrollReaderView(detail: ChapterDetail, p: AntigravityPalette) -> some View {
+        let paragraphs = detail.content
+            .replacingOccurrences(of: "\r\n", with: "\n")
+            .components(separatedBy: "\n")
         ScrollView {
-            VStack(alignment: .leading, spacing: 18) {
+            VStack(alignment: .leading, spacing: theme.paragraphSpacing) {
                 Text(detail.title)
                     .font(.title2.bold())
                     .foregroundColor(p.textPrimary)
-                Text(detail.content)
-                    .font(.system(size: theme.fontSize))
-                    .foregroundColor(p.textPrimary)
-                    .lineSpacing(theme.lineSpacing)
-                    .textSelection(.enabled)
+                    .padding(.bottom, 6)
+                ForEach(Array(paragraphs.enumerated()), id: \.offset) { _, para in
+                    let trimmed = para.trimmingCharacters(in: .whitespaces)
+                    if !trimmed.isEmpty {
+                        Text(theme.firstLineIndent ? "　　\(trimmed)" : trimmed)
+                            .font(.system(size: theme.fontSize))
+                            .foregroundColor(p.textPrimary)
+                            .lineSpacing(theme.lineSpacing)
+                            .textSelection(.enabled)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                }
 
                 HStack {
                     Button("上一章") { goPreviousChapter(jumpToLastPage: false) }
@@ -299,6 +314,8 @@ struct NovelReaderView: View {
             containerSize: containerSize,
             fontSize: theme.fontSize,
             lineSpacing: theme.lineSpacing,
+            paragraphSpacing: theme.paragraphSpacing,
+            firstLineIndent: theme.firstLineIndent,
             textColor: theme.palette.uiTextPrimary
         )
         slices = computed

@@ -67,7 +67,10 @@ final class NovelPageViewController: UIViewController, UITextViewDelegate {
         footerLabel.textAlignment = .right
         footerLabel.translatesAutoresizingMaskIntoConstraints = false
 
-        textView.attributedText = slice.attributedText
+        // 强制使用当前最新主题文字色，彻底杜绝日夜切换瞬间黑底黑字/白底白字
+        let styled = NSMutableAttributedString(attributedString: slice.attributedText)
+        styled.addAttribute(.foregroundColor, value: palette.uiTextPrimary, range: NSRange(location: 0, length: styled.length))
+        textView.attributedText = styled
         textView.backgroundColor = .clear
         textView.isEditable = false
         textView.isSelectable = true
@@ -82,18 +85,18 @@ final class NovelPageViewController: UIViewController, UITextViewDelegate {
         view.addSubview(footerLabel)
 
         NSLayoutConstraint.activate([
-            headerLabel.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor, constant: 6),
+            headerLabel.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor, constant: 4),
             headerLabel.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: horizontalPadding),
             headerLabel.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -horizontalPadding),
             headerLabel.heightAnchor.constraint(equalToConstant: 18),
 
-            footerLabel.bottomAnchor.constraint(equalTo: view.safeAreaLayoutGuide.bottomAnchor, constant: -6),
+            footerLabel.bottomAnchor.constraint(equalTo: view.safeAreaLayoutGuide.bottomAnchor, constant: -4),
             footerLabel.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: horizontalPadding),
             footerLabel.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -horizontalPadding),
             footerLabel.heightAnchor.constraint(equalToConstant: 18),
 
-            textView.topAnchor.constraint(equalTo: headerLabel.bottomAnchor, constant: 10),
-            textView.bottomAnchor.constraint(equalTo: footerLabel.topAnchor, constant: -10),
+            textView.topAnchor.constraint(equalTo: headerLabel.bottomAnchor, constant: 6),
+            textView.bottomAnchor.constraint(equalTo: footerLabel.topAnchor, constant: -6),
             textView.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: horizontalPadding),
             textView.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -horizontalPadding),
         ])

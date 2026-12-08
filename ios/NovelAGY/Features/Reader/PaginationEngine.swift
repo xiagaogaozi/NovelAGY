@@ -12,6 +12,8 @@ enum PaginationEngine {
         containerSize: CGSize,
         fontSize: CGFloat,
         lineSpacing: CGFloat,
+        paragraphSpacing: CGFloat,
+        firstLineIndent: Bool,
         textColor: UIColor
     ) -> [PageSlice] {
         guard containerSize.width > 40, containerSize.height > 40 else {
@@ -29,7 +31,8 @@ enum PaginationEngine {
 
         let paragraphStyle = NSMutableParagraphStyle()
         paragraphStyle.lineSpacing = lineSpacing
-        paragraphStyle.paragraphSpacing = lineSpacing * 0.7
+        paragraphStyle.paragraphSpacing = paragraphSpacing
+        paragraphStyle.firstLineHeadIndent = firstLineIndent ? (fontSize * 2.0) : 0
         paragraphStyle.alignment = .justified
 
         let attributes: [NSAttributedString.Key: Any] = [

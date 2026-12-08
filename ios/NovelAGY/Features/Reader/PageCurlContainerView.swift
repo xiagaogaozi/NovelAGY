@@ -9,6 +9,7 @@ struct PageCurlContainerView: UIViewControllerRepresentable {
     let transitionMode: PageTransitionMode
     let horizontalPadding: CGFloat
     let palette: AntigravityPalette
+    let styleSignature: String
     let hasPreviousChapter: Bool
     let hasNextChapter: Bool
 
@@ -38,8 +39,13 @@ struct PageCurlContainerView: UIViewControllerRepresentable {
         context.coordinator.parent = self
         pvc.view.backgroundColor = palette.uiBgCanvas
         let safePage = max(0, min(currentPage, max(0, slices.count - 1)))
+        let sliceHeadHash = slices.first?.attributedText.hash ?? 0
         if let currentVC = pvc.viewControllers?.first as? NovelPageViewController {
-            let needsReload = currentVC.pageIndex != safePage || context.coordinator.lastContentHash != fullChapterText.hashValue || context.coordinator.lastSliceCount != slices.count || context.coordinator.lastPaletteBg != palette.uiBgCanvas
+            let needsReload = currentVC.pageIndex != safePage
+                || context.coordinator.lastContentHash != fullChapterText.hashValue
+                || context.coordinator.lastSliceCount != slices.count
+                || context.coordinator.lastStyleSignature != styleSignature
+                || context.coordinator.lastSliceHeadHash != sliceHeadHash
             if needsReload, let targetVC = context.coordinator.makeVC(for: safePage) {
                 let dir: UIPageViewController.NavigationDirection = (safePage >= currentVC.pageIndex) ? .forward : .reverse
                 pvc.setViewControllers([targetVC], direction: dir, animated: false)
@@ -49,14 +55,16 @@ struct PageCurlContainerView: UIViewControllerRepresentable {
         }
         context.coordinator.lastContentHash = fullChapterText.hashValue
         context.coordinator.lastSliceCount = slices.count
-        context.coordinator.lastPaletteBg = palette.uiBgCanvas
+        context.coordinator.lastStyleSignature = styleSignature
+        context.coordinator.lastSliceHeadHash = sliceHeadHash
     }
 
     final class Coordinator: NSObject, UIPageViewControllerDataSource, UIPageViewControllerDelegate {
         var parent: PageCurlContainerView
         var lastContentHash: Int = 0
         var lastSliceCount: Int = 0
-        var lastPaletteBg: UIColor = .clear
+        var lastStyleSignature: String = ""
+        var lastSliceHeadHash: Int = 0
 
         init(_ parent: PageCurlContainerView) {
             self.parent = parent

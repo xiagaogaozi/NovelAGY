@@ -86,6 +86,12 @@ final class ThemeManager: ObservableObject {
     @Published var lineSpacing: CGFloat {
         didSet { UserDefaults.standard.set(Double(lineSpacing), forKey: "novelagy.lineSpacing") }
     }
+    @Published var paragraphSpacing: CGFloat {
+        didSet { UserDefaults.standard.set(Double(paragraphSpacing), forKey: "novelagy.paragraphSpacing") }
+    }
+    @Published var firstLineIndent: Bool {
+        didSet { UserDefaults.standard.set(firstLineIndent, forKey: "novelagy.firstLineIndent") }
+    }
     @Published var horizontalPadding: CGFloat {
         didSet { UserDefaults.standard.set(Double(horizontalPadding), forKey: "novelagy.hPadding") }
     }
@@ -103,11 +109,23 @@ final class ThemeManager: ObservableObject {
         let savedLine = UserDefaults.standard.double(forKey: "novelagy.lineSpacing")
         self.lineSpacing = savedLine > 2 ? CGFloat(savedLine) : 10
 
+        if UserDefaults.standard.object(forKey: "novelagy.paragraphSpacing") != nil {
+            self.paragraphSpacing = CGFloat(UserDefaults.standard.double(forKey: "novelagy.paragraphSpacing"))
+        } else {
+            self.paragraphSpacing = 12
+        }
+
+        self.firstLineIndent = UserDefaults.standard.bool(forKey: "novelagy.firstLineIndent")
+
         let savedPad = UserDefaults.standard.double(forKey: "novelagy.hPadding")
         self.horizontalPadding = savedPad >= 12 ? CGFloat(savedPad) : 22
 
         let savedTrans = UserDefaults.standard.string(forKey: "novelagy.pageTransition") ?? PageTransitionMode.curl.rawValue
         self.pageTransition = PageTransitionMode(rawValue: savedTrans) ?? .curl
+    }
+
+    var typographySignature: String {
+        "\(mode.rawValue)-\(Int(fontSize))-\(Int(lineSpacing))-\(Int(paragraphSpacing))-\(firstLineIndent ? 1 : 0)-\(Int(horizontalPadding))"
     }
 
     var palette: AntigravityPalette {
