@@ -792,10 +792,12 @@ def create_app(config: ServerConfig | None = None, backend: Any | None = None) -
 
 
 def pick_available_port(host: str, preferred_port: int, max_tries: int = 20) -> int:
-    """若首选端口被占用（如 Tailscale/WSL 占用），自动顺延寻找可用端口。"""
+    """若首选端口被占用（如 Tailscale/WSL 占用），自动顺延寻找可用端口；启用 SO_REUSEADDR 避免 Linux TIME_WAIT 误判漂移。"""
     for offset in range(max_tries):
         candidate = preferred_port + offset
         with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+            if os.name != "nt":
+                s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
             try:
                 s.bind((host, candidate))
                 return candidate
@@ -816,11 +818,12 @@ def main() -> None:
 
     token = load_or_create_token(reset=args.reset_token)
     base_cfg = ServerConfig()
-    actual_port = pick_available_port(base_cfg.host, args.port)
+    effective_public_url = args.public_url if args.public_url is not None else base_cfg.public_url
+    actual_port = args.port if effective_public_url else pick_available_port(base_cfg.host, args.port)
     cfg = ServerConfig(
         novels_root=args.root or base_cfg.novels_root,
         port=actual_port,
-        public_url=args.public_url if args.public_url is not None else base_cfg.public_url,
+        public_url=effective_public_url,
         pairing_token=token,
     )
     cfg.novels_root.mkdir(parents=True, exist_ok=True)
