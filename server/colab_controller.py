@@ -206,6 +206,11 @@ class ColabController:
             except Exception:
                 await self._close_browser()
 
+        # 若登录用的 VNC Chrome 仍占用持久化目录，自动关闭 VNC 以无缝接管最新登录态
+        if any(p.poll() is None for p in self._vnc_procs):
+            self.stop_login_vnc()
+            await asyncio.sleep(0.8)
+
         os.environ.setdefault("PLAYWRIGHT_BROWSERS_PATH", "/workspace/.cache/ms-playwright")
         from playwright.async_api import async_playwright
 
@@ -451,13 +456,16 @@ class ColabController:
         env["DISPLAY"] = ":99"
         env["PLAYWRIGHT_BROWSERS_PATH"] = "/workspace/.cache/ms-playwright"
 
-        # 寻找 Playwright 下载的 chromium 可执行文件
+        # 寻找 Playwright 下载的 chromium 可执行文件（兼容 chrome-linux64 与旧版 chrome-linux）
         chrome_bin = ""
         pw_root = Path(env["PLAYWRIGHT_BROWSERS_PATH"])
         if pw_root.is_dir():
-            for cand in sorted(pw_root.glob("chromium-*/chrome-linux/chrome"), reverse=True):
-                if cand.is_file():
-                    chrome_bin = str(cand)
+            for pattern in ("chromium-*/chrome-linux64/chrome", "chromium-*/chrome-linux/chrome"):
+                for cand in sorted(pw_root.glob(pattern), reverse=True):
+                    if cand.is_file():
+                        chrome_bin = str(cand)
+                        break
+                if chrome_bin:
                     break
 
         p_xvfb = subprocess.Popen(
