@@ -348,9 +348,10 @@ class ColabController:
                     await self._close_browser()
                 return {"ok": True, "quota": quota, "status": await self.get_status()}
             except Exception as exc:
+                first_line = (str(exc) or "").splitlines()[0][:180]
                 if not was_open:
                     await self._close_browser()
-                return {"ok": False, "message": f"刷新额度失败：{exc}"}
+                return {"ok": False, "message": f"刷新额度失败：{first_line}"}
 
     # MARK: - 一键远程开机（优先走 Colab 官方 L4 直连 + Jupyter Kernel，零弹窗）
 
@@ -805,7 +806,8 @@ class ColabController:
         except asyncio.CancelledError:
             return
         except Exception as exc:
-            self._set_power("error", f"自动开机异常：{exc}")
+            first_line = (str(exc) or "").splitlines()[0][:180]
+            self._set_power("error", f"自动开机异常：{first_line}")
 
     def _start_keepalive(self, purl: str, ptok: str) -> None:
         if self._keepalive_task and not self._keepalive_task.done():
