@@ -51,6 +51,9 @@ private struct RootContainerView: View {
     @State private var activeSearchIndex: Int = 0
     @State private var searchOriginPosition: SavedReadingPosition?
     @State private var startTTSRequestToken: Int = 0
+    @State private var isImportingExternalBook = false
+    @State private var externalImportStatus: String?
+    @State private var externalImportIsError = false
 
     enum ActiveScreen: String {
         case chat
@@ -61,76 +64,87 @@ private struct RootContainerView: View {
 
     var body: some View {
         let p = theme.palette
-        if connection.pairing == nil {
-            QRScannerView()
-        } else {
-            ZStack(alignment: .leading) {
-                threeLayerDrawerContainer(p: p)
+        ZStack(alignment: .leading) {
+            if connection.pairing == nil {
+                QRScannerView()
+            } else {
+                ZStack(alignment: .leading) {
+                    threeLayerDrawerContainer(p: p)
 
-                // 侧边章节目录 & 书签抽屉（仅小说阅读页使用）
-                if isChapterDrawerOpen {
-                    chapterDrawerOverlay(p: p)
-                }
-            }
-            .background(p.bgCanvas.ignoresSafeArea())
-            .onChange(of: activeScreen) { newScreen in
-                UserDefaults.standard.set(newScreen.rawValue, forKey: "novelagy.lastActiveScreen")
-            }
-            .onChange(of: scenePhase) { newPhase in
-                if newPhase == .active && connection.pairing != nil {
-                    Task {
-                        await connection.resumeOnForeground()
+                    // 侧边章节目录 & 书签抽屉（仅小说阅读页使用）
+                    if isChapterDrawerOpen {
+                        chapterDrawerOverlay(p: p)
                     }
                 }
-            }
-            .sheet(isPresented: $isTypographySettingsOpen) {
-                ReaderSettingsSheet()
-            }
-            .sheet(isPresented: $isReaderFunctionSettingsOpen) {
-                ReaderFunctionSettingsSheet(
-                    onStartReading: {
-                        showReaderOverlay = false
-                        startTTSRequestToken &+= 1
-                    },
-                    onOpenEngineConfig: {
-                        isTTSEngineSettingsOpen = true
-                    }
-                )
-            }
-            .sheet(isPresented: $isTTSEngineSettingsOpen) {
-                TTSSettingsView()
-            }
-            .sheet(isPresented: $isBookshelfOpen) {
-                BookshelfSheet { proj in
-                    connection.selectedProjectId = proj.id
-                    activeSearchHits = []
-                    searchOriginPosition = nil
-                    Task {
-                        await connection.refreshConversations(projectId: proj.id)
-                        await connection.refreshChapters(projectId: proj.id)
+                .background(p.bgCanvas.ignoresSafeArea())
+                .onChange(of: activeScreen) { newScreen in
+                    UserDefaults.standard.set(newScreen.rawValue, forKey: "novelagy.lastActiveScreen")
+                }
+                .onChange(of: scenePhase) { newPhase in
+                    if newPhase == .active && connection.pairing != nil {
+                        Task {
+                            await connection.resumeOnForeground()
+                        }
                     }
                 }
-            }
-            .sheet(isPresented: $isSearchOpen) {
-                if let pid = connection.selectedProjectId {
-                    FullTextSearchSheet(
-                        projectId: pid,
-                        onSelectHit: { hits, idx in
-                            if searchOriginPosition == nil, let curCid = readerBridge.currentChapterId {
-                                searchOriginPosition = SavedReadingPosition(chapterId: curCid, charOffset: readerBridge.currentCharOffset)
-                            }
-                            activeSearchHits = hits
-                            activeSearchIndex = idx
-                            let target = hits[idx]
-                            requestedJumpLocation = SavedReadingPosition(chapterId: target.chapterId, charOffset: target.offset)
+                .sheet(isPresented: $isTypographySettingsOpen) {
+                    ReaderSettingsSheet()
+                }
+                .sheet(isPresented: $isReaderFunctionSettingsOpen) {
+                    ReaderFunctionSettingsSheet(
+                        onStartReading: {
                             showReaderOverlay = false
+                            startTTSRequestToken &+= 1
                         },
-                        onDidGlobalReplace: {
-                            Task { await connection.refreshChapters(projectId: pid) }
+                        onOpenEngineConfig: {
+                            isTTSEngineSettingsOpen = true
                         }
                     )
                 }
+                .sheet(isPresented: $isTTSEngineSettingsOpen) {
+                    TTSSettingsView()
+                }
+                .sheet(isPresented: $isBookshelfOpen) {
+                    BookshelfSheet { proj in
+                        connection.selectedProjectId = proj.id
+                        activeSearchHits = []
+                        searchOriginPosition = nil
+                        Task {
+                            await connection.refreshConversations(projectId: proj.id)
+                            await connection.refreshChapters(projectId: proj.id)
+                        }
+                    }
+                }
+                .sheet(isPresented: $isSearchOpen) {
+                    if let pid = connection.selectedProjectId {
+                        FullTextSearchSheet(
+                            projectId: pid,
+                            onSelectHit: { hits, idx in
+                                if searchOriginPosition == nil, let curCid = readerBridge.currentChapterId {
+                                    searchOriginPosition = SavedReadingPosition(chapterId: curCid, charOffset: readerBridge.currentCharOffset)
+                                }
+                                activeSearchHits = hits
+                                activeSearchIndex = idx
+                                let target = hits[idx]
+                                requestedJumpLocation = SavedReadingPosition(chapterId: target.chapterId, charOffset: target.offset)
+                                showReaderOverlay = false
+                            },
+                            onDidGlobalReplace: {
+                                Task { await connection.refreshChapters(projectId: pid) }
+                            }
+                        )
+                    }
+                }
             }
+
+            // 外部 App 分享导入 TXT / EPUB 悬浮进度提示
+            if isImportingExternalBook || externalImportStatus != nil {
+                externalImportOverlay(p: p)
+                    .zIndex(30)
+            }
+        }
+        .onOpenURL { url in
+            handleIncomingBookURL(url)
         }
     }
 
@@ -345,6 +359,106 @@ private struct RootContainerView: View {
             isProjectDrawerOpen = false
             readerReturnDrag = 0
             activeScreen = .chat
+        }
+    }
+
+    // MARK: - 接收其他 App 分享/用 NovelAGY 打开的 TXT / EPUB 文件
+
+    @ViewBuilder
+    private func externalImportOverlay(p: AntigravityPalette) -> some View {
+        VStack {
+            HStack(spacing: 10) {
+                if isImportingExternalBook {
+                    ProgressView()
+                        .scaleEffect(0.85)
+                } else {
+                    Image(systemName: externalImportIsError ? "exclamationmark.triangle.fill" : "checkmark.circle.fill")
+                        .foregroundColor(externalImportIsError ? p.danger : .green)
+                }
+                Text(externalImportStatus ?? "正在导入小说到书架...")
+                    .font(.subheadline.weight(.medium))
+                    .foregroundColor(p.textPrimary)
+                    .lineLimit(2)
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 12)
+            .background(p.bgSurface.opacity(0.96))
+            .overlay(RoundedRectangle(cornerRadius: 14).stroke(p.borderSubtle, lineWidth: 1))
+            .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+            .shadow(color: .black.opacity(p.isDark ? 0.45 : 0.16), radius: 12, y: 4)
+            .padding(.top, 16)
+            .padding(.horizontal, 20)
+            Spacer()
+        }
+        .frame(maxWidth: .infinity)
+        .allowsHitTesting(false)
+        .transition(.move(edge: .top).combined(with: .opacity))
+    }
+
+    private func handleIncomingBookURL(_ url: URL) {
+        guard url.isFileURL else { return }
+        let fileName = url.lastPathComponent
+        let ext = url.pathExtension.lowercased()
+        guard ext == "txt" || ext == "epub" else {
+            showExternalImportResult("暂不支持导入 .\(ext) 文件，请分享 .txt 或 .epub 小说", isError: true)
+            return
+        }
+        guard connection.pairing != nil else {
+            showExternalImportResult("请先扫码连接电脑或 VPS 后再分享导入小说", isError: true)
+            return
+        }
+
+        let accessed = url.startAccessingSecurityScopedResource()
+        let fileData: Data
+        do {
+            fileData = try Data(contentsOf: url)
+        } catch {
+            if accessed { url.stopAccessingSecurityScopedResource() }
+            showExternalImportResult("读取文件失败：\(error.localizedDescription)", isError: true)
+            return
+        }
+        if accessed { url.stopAccessingSecurityScopedResource() }
+        // 清理系统拷贝到 Documents/Inbox 的临时副本，避免长期占用手机空间
+        if url.path.contains("/Documents/Inbox/") {
+            try? FileManager.default.removeItem(at: url)
+        }
+
+        withAnimation(.easeInOut(duration: 0.2)) {
+            isImportingExternalBook = true
+            externalImportIsError = false
+            externalImportStatus = "正在导入《\(url.deletingPathExtension().lastPathComponent)》到书架..."
+        }
+
+        Task {
+            do {
+                let res = try await connection.importBook(fileName: fileName, data: fileData)
+                isImportingExternalBook = false
+                connection.selectedProjectId = res.project.id
+                activeSearchHits = []
+                searchOriginPosition = nil
+                isBookshelfOpen = false
+                openReaderWithDrawerAnimation()
+                showExternalImportResult("已导入《\(res.project.name)》（共 \(res.importedChapters) 章）", isError: false)
+                await connection.refreshConversations(projectId: res.project.id)
+                await connection.refreshChapters(projectId: res.project.id)
+            } catch {
+                isImportingExternalBook = false
+                showExternalImportResult("导入失败：\(error.localizedDescription)", isError: true)
+            }
+        }
+    }
+
+    private func showExternalImportResult(_ message: String, isError: Bool) {
+        withAnimation(.easeInOut(duration: 0.2)) {
+            externalImportIsError = isError
+            externalImportStatus = message
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2.8) {
+            withAnimation(.easeInOut(duration: 0.2)) {
+                if externalImportStatus == message {
+                    externalImportStatus = nil
+                }
+            }
         }
     }
 

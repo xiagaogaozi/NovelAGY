@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 import UniformTypeIdentifiers
 
 struct ManualEditSheet: View {
@@ -811,15 +812,6 @@ struct BookshelfSheet: View {
         return connection.projects.filter { $0.name.lowercased().contains(q) }
     }
 
-    private var allowedBookTypes: [UTType] {
-        var types: [UTType] = [.plainText]
-        if let epub = UTType(filenameExtension: "epub") {
-            types.append(epub)
-        }
-        types.append(.data)
-        return types
-    }
-
     var body: some View {
         let p = theme.palette
         NavigationStack {
@@ -918,48 +910,73 @@ struct BookshelfSheet: View {
                     .disabled(isImporting)
                 }
             }
-            .fileImporter(
-                isPresented: $isImporterPresented,
-                allowedContentTypes: allowedBookTypes,
-                allowsMultipleSelection: false
-            ) { result in
-                handleFileImport(result)
+            .sheet(isPresented: $isImporterPresented) {
+                BookDocumentPicker { pickedURL in
+                    handlePickedFile(pickedURL)
+                }
             }
         }
         .preferredColorScheme(theme.preferredColorScheme)
     }
 
-    private func handleFileImport(_ result: Result<[URL], Error>) {
-        switch result {
-        case .failure(let err):
-            importMessage = "选择文件失败：\(err.localizedDescription)"
+    private func handlePickedFile(_ url: URL) {
+        let ext = url.pathExtension.lowercased()
+        guard ext == "txt" || ext == "epub" else {
+            importMessage = "仅支持导入 .txt 或 .epub 格式小说（当前文件：\(url.lastPathComponent)）"
             isImportError = true
-        case .success(let urls):
-            guard let url = urls.first else { return }
-            let ext = url.pathExtension.lowercased()
-            guard ext == "txt" || ext == "epub" else {
-                importMessage = "仅支持上传 .txt 或 .epub 格式文件"
+            return
+        }
+        isImporting = true
+        importMessage = nil
+        isImportError = false
+        Task {
+            defer { isImporting = false }
+            let accessed = url.startAccessingSecurityScopedResource()
+            defer { if accessed { url.stopAccessingSecurityScopedResource() } }
+            do {
+                let data = try Data(contentsOf: url)
+                try? FileManager.default.removeItem(at: url)
+                let res = try await connection.importBook(fileName: url.lastPathComponent, data: data)
+                importMessage = "已导入《\(res.project.name)》，共 \(res.importedChapters) 章"
+                isImportError = false
+                onSelect(res.project)
+                dismiss()
+            } catch {
+                importMessage = "导入失败：\(error.localizedDescription)"
                 isImportError = true
-                return
             }
-            isImporting = true
-            importMessage = nil
-            isImportError = false
-            Task {
-                defer { isImporting = false }
-                let accessed = url.startAccessingSecurityScopedResource()
-                defer { if accessed { url.stopAccessingSecurityScopedResource() } }
-                do {
-                    let data = try Data(contentsOf: url)
-                    let res = try await connection.importBook(fileName: url.lastPathComponent, data: data)
-                    importMessage = "已导入《\(res.project.name)》，共 \(res.importedChapters) 章"
-                    isImportError = false
-                    onSelect(res.project)
-                    dismiss()
-                } catch {
-                    importMessage = "导入失败：\(error.localizedDescription)"
-                    isImportError = true
-                }
+        }
+    }
+}
+
+/// 原生 UIKit 文件选择器（使用 .item + asCopy: true），彻底解决 .txt/.epub 在文件 App 中灰显或无法选中的问题
+struct BookDocumentPicker: UIViewControllerRepresentable {
+    let onPick: (URL) -> Void
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(onPick: onPick)
+    }
+
+    func makeUIViewController(context: Context) -> UIDocumentPickerViewController {
+        let picker = UIDocumentPickerViewController(forOpeningContentTypes: [.item], asCopy: true)
+        picker.allowsMultipleSelection = false
+        picker.shouldShowFileExtensions = true
+        picker.delegate = context.coordinator
+        return picker
+    }
+
+    func updateUIViewController(_ uiViewController: UIDocumentPickerViewController, context: Context) {}
+
+    final class Coordinator: NSObject, UIDocumentPickerDelegate {
+        let onPick: (URL) -> Void
+
+        init(onPick: @escaping (URL) -> Void) {
+            self.onPick = onPick
+        }
+
+        func documentPicker(_ controller: UIDocumentPickerViewController, didPickDocumentsAt urls: [URL]) {
+            if let first = urls.first {
+                onPick(first)
             }
         }
     }
