@@ -23,6 +23,11 @@ struct PageCurlContainerView: UIViewControllerRepresentable {
     let nextPreload: PreloadedChapter?
     let isCurrentPageBookmarked: (Int) -> Bool
     let highlightGlobalRange: NSRange?
+    let ttsHighlightGlobalRange: NSRange?
+    let isTTSActive: Bool
+    let crossPageSelectionGlobalRange: NSRange?
+    let programmaticTurnToken: Int
+    let programmaticTurnDirection: Int // +1 下一页，-1 上一页
 
     let onNeedPreviousChapter: () -> Void
     let onNeedNextChapter: () -> Void
@@ -30,6 +35,10 @@ struct PageCurlContainerView: UIViewControllerRepresentable {
     let onSwipeDownBookmark: () -> Void
     let onManualEdit: (TextSelectionPayload) -> Void
     let onSendToAGY: (TextSelectionPayload) -> Void
+    let onStartTTSFromOffset: (Int) -> Void
+    let onTapParagraphOffset: (Int) -> Void
+    let onCrossPageSelectionUpdate: (NSRange?) -> Void
+    let onRequestCrossPageTurn: (Int, NSRange) -> Void
 
     func makeCoordinator() -> Coordinator {
         Coordinator(self)
@@ -41,16 +50,15 @@ struct PageCurlContainerView: UIViewControllerRepresentable {
             transitionStyle: isCurl ? .pageCurl : .scroll,
             navigationOrientation: .horizontal
         )
-        // 开启双面渲染以自定义暗黑模式翻页纸背色，彻底消除白背刺眼问题
         pvc.isDoubleSided = isCurl
         pvc.dataSource = context.coordinator
         pvc.delegate = context.coordinator
         pvc.view.backgroundColor = palette.uiBgCanvas
-        // 禁用 UIPageViewController 内置点击手势，彻底消除与自定义左/中/右三区点击冲突，确保点中间呼出顶底栏与点击翻页百分百灵敏
         for g in pvc.gestureRecognizers where g is UITapGestureRecognizer {
             g.isEnabled = false
         }
         context.coordinator.pageViewController = pvc
+        context.coordinator.lastProgrammaticTurnToken = programmaticTurnToken
         let safePage = max(0, min(currentPage, max(0, slices.count - 1)))
         if let firstVC = context.coordinator.makeVC(for: safePage) {
             pvc.setViewControllers([firstVC], direction: .forward, animated: false)
@@ -64,11 +72,20 @@ struct PageCurlContainerView: UIViewControllerRepresentable {
         context.coordinator.pageViewController = pvc
         pvc.view.backgroundColor = palette.uiBgCanvas
 
+        // 响应程序化动画翻页（自动翻页 / 跨页选区页尾长按翻页）
+        if context.coordinator.lastProgrammaticTurnToken != programmaticTurnToken {
+            context.coordinator.lastProgrammaticTurnToken = programmaticTurnToken
+            if let activeVC = pvc.viewControllers?.first as? NovelPageViewController {
+                let dir: UIPageViewController.NavigationDirection = (programmaticTurnDirection >= 0) ? .forward : .reverse
+                context.coordinator.performAnimatedTapTurn(direction: dir, from: activeVC)
+                return
+            }
+        }
+
         let safePage = max(0, min(currentPage, max(0, slices.count - 1)))
         let needsReload = context.coordinator.needsReload(pvc: pvc, parent: self, safePage: safePage)
         guard needsReload else { return }
 
-        // 关键保护：用户手势翻页进行中绝对不可调用 setViewControllers，否则 UIPageViewController 状态机会死锁翻不动
         if context.coordinator.isUserTransitioning {
             context.coordinator.pendingReloadAfterTransition = true
             return
@@ -83,6 +100,7 @@ struct PageCurlContainerView: UIViewControllerRepresentable {
         var isUserTransitioning: Bool = false
         var pendingReloadAfterTransition: Bool = false
         var queuedTapTurns: [UIPageViewController.NavigationDirection] = []
+        var lastProgrammaticTurnToken: Int = 0
 
         var lastChapterId: String = ""
         var lastContentLength: Int = 0
@@ -91,9 +109,16 @@ struct PageCurlContainerView: UIViewControllerRepresentable {
         var lastStyleSignature: String = ""
         var lastBookmarkFlag: Bool = false
         var lastHighlightSig: String = ""
+        var lastTTSHighlightSig: String = ""
+        var lastIsTTSActive: Bool = false
+        var lastCrossPageSig: String = ""
 
         init(_ parent: PageCurlContainerView) {
             self.parent = parent
+        }
+
+        private func rangeSig(_ r: NSRange?) -> String {
+            r.map { "\($0.location)-\($0.length)" } ?? ""
         }
 
         func recordSnapshot(for p: PageCurlContainerView, page: Int) {
@@ -103,7 +128,10 @@ struct PageCurlContainerView: UIViewControllerRepresentable {
             lastSliceCount = p.slices.count
             lastStyleSignature = p.styleSignature
             lastBookmarkFlag = p.isCurrentPageBookmarked(page)
-            lastHighlightSig = p.highlightGlobalRange.map { "\($0.location)-\($0.length)" } ?? ""
+            lastHighlightSig = rangeSig(p.highlightGlobalRange)
+            lastTTSHighlightSig = rangeSig(p.ttsHighlightGlobalRange)
+            lastIsTTSActive = p.isTTSActive
+            lastCrossPageSig = rangeSig(p.crossPageSelectionGlobalRange)
         }
 
         func recordPreloadedSnapshot(preload: PreloadedChapter, styleSignature: String) {
@@ -114,14 +142,22 @@ struct PageCurlContainerView: UIViewControllerRepresentable {
             lastStyleSignature = styleSignature
             lastBookmarkFlag = false
             lastHighlightSig = ""
+            lastTTSHighlightSig = ""
+            lastIsTTSActive = parent.isTTSActive
+            lastCrossPageSig = ""
         }
 
         func needsReload(pvc: UIPageViewController, parent p: PageCurlContainerView, safePage: Int) -> Bool {
             let bmFlag = p.isCurrentPageBookmarked(safePage)
-            let hiSig = p.highlightGlobalRange.map { "\($0.location)-\($0.length)" } ?? ""
+            let hiSig = rangeSig(p.highlightGlobalRange)
+            let ttsSig = rangeSig(p.ttsHighlightGlobalRange)
+            let crossSig = rangeSig(p.crossPageSelectionGlobalRange)
             guard let currentVC = pvc.viewControllers?.first as? NovelPageViewController else {
                 return true
             }
+            // 跨页选区微调若仍停留在同一页，用户正拖动手柄时不要重载打断原生蓝框
+            let crossChanged = (lastCrossPageSig != crossSig) && (crossSig.isEmpty || lastCrossPageSig.isEmpty || currentVC.pageIndex != safePage)
+
             return currentVC.chapterId != p.chapterId
                 || currentVC.pageIndex != safePage
                 || lastChapterId != p.chapterId
@@ -131,6 +167,9 @@ struct PageCurlContainerView: UIViewControllerRepresentable {
                 || lastStyleSignature != p.styleSignature
                 || lastBookmarkFlag != bmFlag
                 || lastHighlightSig != hiSig
+                || lastTTSHighlightSig != ttsSig
+                || lastIsTTSActive != p.isTTSActive
+                || crossChanged
         }
 
         func applyReload(pvc: UIPageViewController, safePage: Int) {
@@ -158,7 +197,10 @@ struct PageCurlContainerView: UIViewControllerRepresentable {
                 horizontalPadding: parent.horizontalPadding,
                 palette: parent.palette,
                 isBookmarked: parent.isCurrentPageBookmarked(index),
-                highlightGlobalRange: parent.highlightGlobalRange
+                highlightGlobalRange: parent.highlightGlobalRange,
+                ttsHighlightGlobalRange: parent.ttsHighlightGlobalRange,
+                isTTSActive: parent.isTTSActive,
+                crossPageSelectionGlobalRange: parent.crossPageSelectionGlobalRange
             )
             attachCallbacks(to: vc)
             return vc
@@ -176,7 +218,10 @@ struct PageCurlContainerView: UIViewControllerRepresentable {
                 horizontalPadding: parent.horizontalPadding,
                 palette: parent.palette,
                 isBookmarked: false,
-                highlightGlobalRange: nil
+                highlightGlobalRange: nil,
+                ttsHighlightGlobalRange: nil,
+                isTTSActive: parent.isTTSActive,
+                crossPageSelectionGlobalRange: nil
             )
             attachCallbacks(to: vc)
             return vc
@@ -185,7 +230,11 @@ struct PageCurlContainerView: UIViewControllerRepresentable {
         private func attachCallbacks(to vc: NovelPageViewController) {
             vc.onManualEdit = parent.onManualEdit
             vc.onSendToAGY = parent.onSendToAGY
+            vc.onStartTTSFromOffset = parent.onStartTTSFromOffset
+            vc.onTapParagraphOffset = parent.onTapParagraphOffset
             vc.onSwipeDownBookmark = parent.onSwipeDownBookmark
+            vc.onCrossPageSelectionUpdate = parent.onCrossPageSelectionUpdate
+            vc.onRequestCrossPageTurn = parent.onRequestCrossPageTurn
             vc.onTapZone = { [weak self, weak vc] zone in
                 guard let self, let vc else { return }
                 switch zone {
@@ -199,11 +248,9 @@ struct PageCurlContainerView: UIViewControllerRepresentable {
             }
         }
 
-        /// 点击左侧/右侧时触发与手势一致的真实翻页动画，并支持快速连点队列连续翻页不吞键
-        private func performAnimatedTapTurn(direction: UIPageViewController.NavigationDirection, from currentVC: NovelPageViewController) {
+        func performAnimatedTapTurn(direction: UIPageViewController.NavigationDirection, from currentVC: NovelPageViewController) {
             guard let pvc = pageViewController else { return }
             if isUserTransitioning {
-                // 动画进行中收到快速连点：记录到队列（最多 6 步），当前页一翻完立刻衔接下一击
                 if queuedTapTurns.count < 6 {
                     queuedTapTurns.append(direction)
                 }
@@ -257,7 +304,6 @@ struct PageCurlContainerView: UIViewControllerRepresentable {
 
             let viewControllersToSet: [UIViewController]
             if pvc.isDoubleSided {
-                // UIKit 规范：spineLocation == .min 且 isDoubleSided == true 且 animated == true 时必须传入 [新正面, 纸背] 两个控制器
                 let backVC: PageBacksideViewController
                 if direction == .forward {
                     backVC = makeBacksideVC(for: currentVC)
@@ -273,7 +319,6 @@ struct PageCurlContainerView: UIViewControllerRepresentable {
 
             isUserTransitioning = true
             pendingReloadAfterTransition = false
-            // 略微加快点击翻页节奏（连点队列积压时更轻快），既保留清晰翻页动画又跟手爽快
             pvc.view.layer.speed = queuedTapTurns.isEmpty ? 1.65 : 2.35
             pvc.setViewControllers(viewControllersToSet, direction: direction, animated: true) { [weak self, weak pvc] completed in
                 guard let self else { return }
@@ -292,7 +337,6 @@ struct PageCurlContainerView: UIViewControllerRepresentable {
                     }
                 }
 
-                // 若用户刚才快速连点了多下，立即在下一拍无缝续播队列中的下一次翻页
                 if !self.queuedTapTurns.isEmpty, let pvc {
                     let nextDir = self.queuedTapTurns.removeFirst()
                     DispatchQueue.main.async { [weak self, weak pvc] in
@@ -416,14 +460,12 @@ struct PageCurlContainerView: UIViewControllerRepresentable {
             if completed {
                 if let currentVC = pageViewController.viewControllers?.first as? NovelPageViewController {
                     if let next = parent.nextPreload, currentVC.chapterId == next.detail.id {
-                        // 无缝翻入下一章第一页：先对齐快照，避免 updateUIViewController 二次重载导致闪烁
                         pendingReloadAfterTransition = false
                         recordPreloadedSnapshot(preload: next, styleSignature: parent.styleSignature)
                         parent.onNeedNextChapter()
                         return
                     }
                     if let prev = parent.prevPreload, currentVC.chapterId == prev.detail.id {
-                        // 无缝翻回上一章最后一页：先对齐快照，零闪烁切章
                         pendingReloadAfterTransition = false
                         recordPreloadedSnapshot(preload: prev, styleSignature: parent.styleSignature)
                         parent.onNeedPreviousChapter()
@@ -458,7 +500,6 @@ struct PageCurlContainerView: UIViewControllerRepresentable {
     }
 }
 
-/// 仿真翻页纸背控制器：在黑夜模式下渲染深暗纸张色+微弱镜像背透字，消除白背
 private final class PageBacksideViewController: UIViewController {
     let chapterId: String
     let pageIndex: Int
@@ -470,7 +511,6 @@ private final class PageBacksideViewController: UIViewController {
         self.pageIndex = pageIndex
         self.backColor = isDark ? UIColor(hex: 0x161617) : UIColor(hex: 0xEFEFF2)
         if let sourceView, sourceView.bounds.width > 0, sourceView.bounds.height > 0 {
-            // 使用 1x 缩放渲染纸背透印，渲染像素减少 9 倍，大幅提升翻页起手灵敏度
             let format = UIGraphicsImageRendererFormat()
             format.scale = 1.0
             format.opaque = true
@@ -494,7 +534,6 @@ private final class PageBacksideViewController: UIViewController {
             iv.frame = view.bounds
             iv.autoresizingMask = [.flexibleWidth, .flexibleHeight]
             iv.contentMode = .scaleToFill
-            // 水平镜像并调低透明度模拟真实纸张背面透印
             iv.transform = CGAffineTransform(scaleX: -1, y: 1)
             iv.alpha = 0.14
             view.addSubview(iv)

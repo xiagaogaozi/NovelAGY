@@ -380,6 +380,30 @@ final class ConnectionManager: ObservableObject {
         return try JSONDecoder().decode(GlobalReplaceResult.self, from: data)
     }
 
+    func importBook(fileName: String, data: Data) async throws -> ImportedBookResponse {
+        let boundary = "Boundary-\(UUID().uuidString)"
+        var req = try authorizedRequest(path: "/api/projects/import", method: "POST")
+        req.setValue("multipart/form-data; boundary=\(boundary)", forHTTPHeaderField: "Content-Type")
+        req.timeoutInterval = 120
+
+        let mimeType = fileName.lowercased().hasSuffix(".epub") ? "application/epub+zip" : "text/plain; charset=utf-8"
+        var body = Data()
+        body.append("--\(boundary)\r\n".data(using: .utf8)!)
+        body.append("Content-Disposition: form-data; name=\"file\"; filename=\"\(fileName)\"\r\n".data(using: .utf8)!)
+        body.append("Content-Type: \(mimeType)\r\n\r\n".data(using: .utf8)!)
+        body.append(data)
+        body.append("\r\n--\(boundary)--\r\n".data(using: .utf8)!)
+        req.httpBody = body
+
+        let (respData, resp) = try await session.data(for: req)
+        if let http = resp as? HTTPURLResponse, http.statusCode >= 400 {
+            throw NSError(domain: "NovelAGY", code: http.statusCode, userInfo: [NSLocalizedDescriptionKey: extractError(respData)])
+        }
+        let decoded = try JSONDecoder().decode(ImportedBookResponse.self, from: respData)
+        await refreshProjects()
+        return decoded
+    }
+
     // MARK: - Bookmarks Persistence
 
     func loadBookmarks(projectId: String) -> [BookmarkItem] {

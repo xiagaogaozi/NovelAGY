@@ -15,6 +15,7 @@ struct ReaderControlBridge {
 struct NovelReaderView: View {
     @EnvironmentObject var connection: ConnectionManager
     @EnvironmentObject var theme: ThemeManager
+    @EnvironmentObject var tts: SpeechTTSManager
 
     @Binding var targetChapterHint: String?
     @Binding var readerBridge: ReaderControlBridge
@@ -25,11 +26,15 @@ struct NovelReaderView: View {
     @Binding var activeSearchHits: [SearchResultItem]
     @Binding var activeSearchIndex: Int
     @Binding var searchOriginPosition: SavedReadingPosition?
+    @Binding var startTTSRequestToken: Int
 
+    let isReaderVisible: Bool
+    let isOverlayShowing: Bool
     let onSendRewriteToAGY: (RewriteDraft) -> Void
     let onSwitchToChat: () -> Void
     let onToggleOverlay: () -> Void
     let onOpenBookshelf: () -> Void
+    let onOpenTTSSettings: () -> Void
 
     @State private var chapters: [ChapterSummary] = []
     @State private var currentChapterIndex: Int = 0
@@ -43,6 +48,11 @@ struct NovelReaderView: View {
     @State private var bookmarkToast: String?
 
     @State private var manualEditPayload: TextSelectionPayload?
+    @State private var crossPageSelectionRange: NSRange?
+    @State private var programmaticTurnToken: Int = 0
+    @State private var programmaticTurnDirection: Int = 1
+    @State private var isAutoTurnPaused: Bool = false
+    @State private var autoTurnResetTick: Int = 0
 
     private var currentHighlightRange: NSRange? {
         guard !activeSearchHits.isEmpty,
@@ -54,113 +64,39 @@ struct NovelReaderView: View {
         return NSRange(location: hit.offset, length: hit.length)
     }
 
+    private var currentTTSHighlightRange: NSRange? {
+        guard tts.isActive,
+              let detail = chapterDetail,
+              tts.currentProjectId == connection.selectedProjectId,
+              tts.currentChapterId == detail.id else { return nil }
+        return tts.currentSegmentRange
+    }
+
+    private var autoTurnTaskKey: String {
+        "\(theme.autoPageTurnEnabled)-\(Int(theme.autoPageTurnInterval))-\(isReaderVisible)-\(isOverlayShowing)-\(isAutoTurnPaused)-\(tts.isActive)-\(crossPageSelectionRange != nil)-\(autoTurnResetTick)-\(chapterDetail?.id ?? "")"
+    }
+
     var body: some View {
         let p = theme.palette
         ZStack {
             p.bgCanvas.ignoresSafeArea()
-
-            GeometryReader { geo in
-                // GeometryReader 位于 SafeArea 内，不可重复扣除 safeAreaInsets；并加 ignoresSafeArea(.keyboard) 彻底防止进出编辑弹窗后半屏空白
-                let pageWidth = max(100, geo.size.width - theme.horizontalPadding * 2)
-                let pageHeight = max(160, geo.size.height - 56)
-                let size = CGSize(width: pageWidth, height: pageHeight)
-
-                Group {
-                    if isLoading && chapterDetail == nil {
-                        ProgressView("加载章节中...")
-                            .foregroundColor(p.textSecondary)
-                            .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    } else if chapters.isEmpty {
-                        emptyReaderState(p: p)
-                    } else if let detail = chapterDetail {
-                        if theme.pageTransition == .scroll {
-                            scrollReaderView(detail: detail, p: p)
-                        } else if !slices.isEmpty {
-                            PageCurlContainerView(
-                                chapterId: detail.id,
-                                slices: slices,
-                                fullChapterText: detail.content,
-                                chapterTitle: detail.title,
-                                currentPage: $currentPage,
-                                transitionMode: theme.pageTransition,
-                                horizontalPadding: theme.horizontalPadding,
-                                palette: p,
-                                styleSignature: theme.typographySignature,
-                                isDark: theme.mode == .dark,
-                                hasPreviousChapter: currentChapterIndex > 0,
-                                hasNextChapter: currentChapterIndex + 1 < chapters.count,
-                                prevPreload: prevChapterPreload,
-                                nextPreload: nextChapterPreload,
-                                isCurrentPageBookmarked: { pageIdx in
-                                    isPageBookmarked(pageIndex: pageIdx)
-                                },
-                                highlightGlobalRange: currentHighlightRange,
-                                onNeedPreviousChapter: { goPreviousChapter(jumpToLastPage: true) },
-                                onNeedNextChapter: { goNextChapter() },
-                                onToggleOverlay: onToggleOverlay,
-                                onSwipeDownBookmark: { toggleCurrentPageBookmark() },
-                                onManualEdit: { payload in manualEditPayload = payload },
-                                onSendToAGY: { payload in
-                                    // 第 10 条：不弹中间修改意见框，直接带着引用跳转到 AGY 老对话界面
-                                    if let pid = connection.selectedProjectId {
-                                        let ex = ExcerptContext(
-                                            chapterId: detail.id,
-                                            chapterTitle: detail.title,
-                                            selectedText: payload.selectedText,
-                                            contextBefore: payload.contextBefore,
-                                            contextAfter: payload.contextAfter,
-                                            instruction: ""
-                                        )
-                                        onSendRewriteToAGY(RewriteDraft(projectId: pid, excerpt: ex))
-                                    }
-                                }
-                            )
-                            .id(theme.pageTransition.rawValue)
-                            .ignoresSafeArea()
-                        }
-                    }
-                }
-                .onAppear {
-                    updateContainerSize(size)
-                    Task { await loadCurrentProjectChapters() }
-                }
-                .onChange(of: geo.size) { _ in
-                    // 弹窗打开期间不因键盘动画缩窄阅读器高度
-                    if manualEditPayload == nil {
-                        updateContainerSize(size)
-                    }
-                }
-            }
-            .ignoresSafeArea(.keyboard, edges: .bottom)
-
-            // 书签添加/取消轻量顶部提示
-            if let bookmarkToast {
-                VStack {
-                    Text(bookmarkToast)
-                        .font(.caption.weight(.medium))
-                        .foregroundColor(p.textPrimary)
-                        .padding(.horizontal, 14)
-                        .padding(.vertical, 8)
-                        .background(p.bgElevated.opacity(0.95))
-                        .overlay(Capsule().stroke(p.borderSubtle, lineWidth: 0.8))
-                        .clipShape(Capsule())
-                        .padding(.top, 14)
-                    Spacer()
-                }
-                .transition(.opacity)
-                .allowsHitTesting(false)
-            }
-
-            // 全文搜索跳转后的底部快捷导航条（上一个 / 下一个 / 返回原进度 / 关闭留在当前页）
-            if !activeSearchHits.isEmpty {
-                VStack {
-                    Spacer()
-                    searchNavigationBar(p: p)
-                }
-                .transition(.move(edge: .bottom).combined(with: .opacity))
-            }
+            readerContentLayer(p: p)
+            floatingOverlaysLayer(p: p)
         }
-        .onChange(of: connection.selectedProjectId) { _ in
+        .onChange(of: connection.selectedProjectId) { newPid in
+            // 切书防串章：立即同步清空上一本书的所有章节、分页、预加载与跨页选区状态
+            chapters = []
+            chapterDetail = nil
+            slices = []
+            prevChapterPreload = nil
+            nextChapterPreload = nil
+            currentChapterIndex = 0
+            currentPage = 0
+            crossPageSelectionRange = nil
+            if tts.isActive && tts.currentProjectId != (newPid ?? "") {
+                tts.stop()
+            }
+            syncBridge()
             Task { await loadCurrentProjectChapters() }
         }
         .onChange(of: targetChapterHint) { hint in
@@ -178,16 +114,27 @@ struct NovelReaderView: View {
         .onChange(of: requestedPage) { page in
             if let page {
                 requestedPage = nil
+                crossPageSelectionRange = nil
                 currentPage = max(0, min(page, max(0, slices.count - 1)))
             }
         }
         .onChange(of: requestedChapterIndex) { idx in
             if let idx {
                 requestedChapterIndex = nil
+                crossPageSelectionRange = nil
                 Task { await loadChapter(at: idx, keepPage: false) }
             }
         }
-        .onChange(of: currentPage) { _ in syncBridge() }
+        .onChange(of: startTTSRequestToken) { _ in
+            startTTSFromCurrentPage()
+        }
+        .onChange(of: currentPage) { _ in
+            autoTurnResetTick &+= 1
+            syncBridge()
+        }
+        .onChange(of: tts.currentSegmentRange) { newRange in
+            handleTTSSegmentChanged(newRange)
+        }
         .onChange(of: theme.fontSize) { _ in repaginate(keepProgress: true) }
         .onChange(of: theme.lineSpacing) { _ in repaginate(keepProgress: true) }
         .onChange(of: theme.paragraphSpacing) { _ in repaginate(keepProgress: true) }
@@ -206,10 +153,16 @@ struct NovelReaderView: View {
                 await syncChaptersSilently()
             }
         }
+        .task(id: autoTurnTaskKey) {
+            await runAutoPageTurnLoop()
+        }
         .onChange(of: connection.isStreaming) { streaming in
             if !streaming {
                 Task { await syncChaptersSilently() }
             }
+        }
+        .onAppear {
+            attachTTSNextChapterHook()
         }
         .sheet(item: Binding(
             get: { manualEditPayload.map { IdentifiablePayload(payload: $0) } },
@@ -224,6 +177,7 @@ struct NovelReaderView: View {
                         newText: newText,
                         offsetHint: wrapper.payload.globalOffset
                     )
+                    crossPageSelectionRange = nil
                     chapterDetail = updated
                     repaginate(keepProgress: true)
                 }
@@ -231,8 +185,528 @@ struct NovelReaderView: View {
         }
     }
 
+    // MARK: - 主内容区与悬浮浮层
+
+    @ViewBuilder
+    private func readerContentLayer(p: AntigravityPalette) -> some View {
+        GeometryReader { geo in
+            let pageWidth = max(100, geo.size.width - theme.horizontalPadding * 2)
+            let pageHeight = max(160, geo.size.height - 56)
+            let size = CGSize(width: pageWidth, height: pageHeight)
+
+            Group {
+                if isLoading && chapterDetail == nil {
+                    ProgressView("加载章节中...")
+                        .foregroundColor(p.textSecondary)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else if chapters.isEmpty {
+                    emptyReaderState(p: p)
+                } else if let detail = chapterDetail {
+                    if theme.pageTransition == .scroll {
+                        scrollReaderView(detail: detail, p: p)
+                    } else if !slices.isEmpty {
+                        PageCurlContainerView(
+                            chapterId: detail.id,
+                            slices: slices,
+                            fullChapterText: detail.content,
+                            chapterTitle: detail.title,
+                            currentPage: $currentPage,
+                            transitionMode: theme.pageTransition,
+                            horizontalPadding: theme.horizontalPadding,
+                            palette: p,
+                            styleSignature: theme.typographySignature,
+                            isDark: theme.mode == .dark,
+                            hasPreviousChapter: currentChapterIndex > 0,
+                            hasNextChapter: currentChapterIndex + 1 < chapters.count,
+                            prevPreload: prevChapterPreload,
+                            nextPreload: nextChapterPreload,
+                            isCurrentPageBookmarked: { pageIdx in
+                                isPageBookmarked(pageIndex: pageIdx)
+                            },
+                            highlightGlobalRange: currentHighlightRange,
+                            ttsHighlightGlobalRange: currentTTSHighlightRange,
+                            isTTSActive: tts.isActive && tts.currentChapterId == detail.id,
+                            crossPageSelectionGlobalRange: crossPageSelectionRange,
+                            programmaticTurnToken: programmaticTurnToken,
+                            programmaticTurnDirection: programmaticTurnDirection,
+                            onNeedPreviousChapter: {
+                                crossPageSelectionRange = nil
+                                goPreviousChapter(jumpToLastPage: true)
+                            },
+                            onNeedNextChapter: {
+                                crossPageSelectionRange = nil
+                                goNextChapter()
+                            },
+                            onToggleOverlay: onToggleOverlay,
+                            onSwipeDownBookmark: { toggleCurrentPageBookmark() },
+                            onManualEdit: { payload in
+                                crossPageSelectionRange = nil
+                                manualEditPayload = payload
+                            },
+                            onSendToAGY: { payload in
+                                crossPageSelectionRange = nil
+                                sendPayloadToAGY(payload, detail: detail)
+                            },
+                            onStartTTSFromOffset: { offset in
+                                crossPageSelectionRange = nil
+                                startTTS(fromOffset: offset)
+                            },
+                            onTapParagraphOffset: { offset in
+                                if tts.isActive {
+                                    tts.jumpToOffset(offset)
+                                }
+                            },
+                            onCrossPageSelectionUpdate: { updatedRange in
+                                crossPageSelectionRange = updatedRange
+                            },
+                            onRequestCrossPageTurn: { dir, mergedRange in
+                                handleCrossPageTurnRequest(direction: dir, currentMergedRange: mergedRange)
+                            }
+                        )
+                        .id(theme.pageTransition.rawValue)
+                        .ignoresSafeArea()
+                    }
+                }
+            }
+            .onAppear {
+                updateContainerSize(size)
+                Task { await loadCurrentProjectChapters() }
+            }
+            .onChange(of: geo.size) { _ in
+                if manualEditPayload == nil {
+                    updateContainerSize(size)
+                }
+            }
+        }
+        .ignoresSafeArea(.keyboard, edges: .bottom)
+    }
+
+    @ViewBuilder
+    private func floatingOverlaysLayer(p: AntigravityPalette) -> some View {
+        // 顶部轻量 Toast 提示
+        if let bookmarkToast {
+            VStack {
+                Text(bookmarkToast)
+                    .font(.caption.weight(.medium))
+                    .foregroundColor(p.textPrimary)
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 8)
+                    .background(p.bgElevated.opacity(0.95))
+                    .overlay(Capsule().stroke(p.borderSubtle, lineWidth: 0.8))
+                    .clipShape(Capsule())
+                    .padding(.top, 14)
+                Spacer()
+            }
+            .transition(.opacity)
+            .allowsHitTesting(false)
+        }
+
+        // 底部优先级浮层：跨页选区栏 > 全文搜索导航条 > 朗读悬浮条 > 自动翻页轻量胶囊
+        VStack {
+            Spacer()
+            if let crossRange = crossPageSelectionRange, let detail = chapterDetail {
+                crossPageSelectionBar(range: crossRange, detail: detail, p: p)
+                    .transition(.move(edge: .bottom).combined(with: .opacity))
+            } else if !activeSearchHits.isEmpty {
+                searchNavigationBar(p: p)
+                    .transition(.move(edge: .bottom).combined(with: .opacity))
+            } else if tts.isActive && !isOverlayShowing {
+                ttsFloatingBar(p: p)
+                    .transition(.move(edge: .bottom).combined(with: .opacity))
+            } else if theme.autoPageTurnEnabled && !isOverlayShowing && !chapters.isEmpty {
+                autoTurnCapsule(p: p)
+                    .padding(.bottom, 18)
+                    .transition(.opacity)
+            }
+        }
+    }
+
+    // MARK: - 跨页选区操作条
+
+    @ViewBuilder
+    private func crossPageSelectionBar(range: NSRange, detail: ChapterDetail, p: AntigravityPalette) -> some View {
+        VStack(spacing: 8) {
+            HStack {
+                Image(systemName: "text.badge.checkmark")
+                    .font(.caption)
+                    .foregroundColor(p.accent)
+                Text("已跨页选中 \(range.length) 字")
+                    .font(.caption.weight(.semibold))
+                    .foregroundColor(p.textPrimary)
+                Spacer()
+                Button {
+                    handleCrossPageTurnRequest(direction: -1, currentMergedRange: range)
+                } label: {
+                    Image(systemName: "chevron.left")
+                        .font(.caption.weight(.semibold))
+                        .foregroundColor(currentPage > 0 ? p.textPrimary : p.textSecondary.opacity(0.4))
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 5)
+                        .background(p.bgElevated)
+                        .clipShape(Capsule())
+                }
+                .disabled(currentPage <= 0)
+
+                Button {
+                    handleCrossPageTurnRequest(direction: 1, currentMergedRange: range)
+                } label: {
+                    Image(systemName: "chevron.right")
+                        .font(.caption.weight(.semibold))
+                        .foregroundColor(currentPage + 1 < slices.count ? p.textPrimary : p.textSecondary.opacity(0.4))
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 5)
+                        .background(p.bgElevated)
+                        .clipShape(Capsule())
+                }
+                .disabled(currentPage + 1 >= slices.count)
+            }
+
+            HStack(spacing: 8) {
+                Button {
+                    if let payload = buildPayloadFromGlobalRange(range, detail: detail) {
+                        crossPageSelectionRange = nil
+                        manualEditPayload = payload
+                    }
+                } label: {
+                    Label("修改", systemImage: "pencil")
+                        .font(.caption.weight(.semibold))
+                        .foregroundColor(p.textPrimary)
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 8)
+                        .background(p.bgElevated)
+                        .clipShape(RoundedRectangle(cornerRadius: 8))
+                }
+
+                Button {
+                    if let payload = buildPayloadFromGlobalRange(range, detail: detail) {
+                        crossPageSelectionRange = nil
+                        sendPayloadToAGY(payload, detail: detail)
+                    }
+                } label: {
+                    Label("发给AGY", systemImage: "sparkles")
+                        .font(.caption.weight(.semibold))
+                        .foregroundColor(.white)
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 8)
+                        .background(p.accent)
+                        .clipShape(RoundedRectangle(cornerRadius: 8))
+                }
+
+                Button {
+                    if let payload = buildPayloadFromGlobalRange(range, detail: detail) {
+                        UIPasteboard.general.string = payload.selectedText
+                        crossPageSelectionRange = nil
+                        showToast("已复制 \(payload.selectedText.count) 字")
+                    }
+                } label: {
+                    Label("复制", systemImage: "doc.on.doc")
+                        .font(.caption.weight(.semibold))
+                        .foregroundColor(p.textPrimary)
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 8)
+                        .background(p.bgElevated)
+                        .clipShape(RoundedRectangle(cornerRadius: 8))
+                }
+
+                Button("取消") {
+                    crossPageSelectionRange = nil
+                }
+                .font(.caption.weight(.medium))
+                .foregroundColor(p.textSecondary)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 8)
+            }
+        }
+        .padding(.horizontal, 14)
+        .padding(.top, 10)
+        .padding(.bottom, 12)
+        .background(p.bgSurface.opacity(0.98))
+        .overlay(Rectangle().fill(p.borderSubtle).frame(height: 0.5), alignment: .top)
+    }
+
+    private func handleCrossPageTurnRequest(direction: Int, currentMergedRange: NSRange) {
+        guard !slices.isEmpty else { return }
+        if direction > 0 {
+            guard currentPage + 1 < slices.count else {
+                showToast("已到本章最后一页")
+                return
+            }
+            let nextSlice = slices[currentPage + 1]
+            let extendLen = min(40, max(1, nextSlice.range.length))
+            let newEnd = nextSlice.range.location + extendLen
+            let start = currentMergedRange.location
+            crossPageSelectionRange = NSRange(location: start, length: max(1, newEnd - start))
+            programmaticTurnDirection = 1
+            programmaticTurnToken &+= 1
+        } else {
+            guard currentPage > 0 else {
+                showToast("已到本章第一页")
+                return
+            }
+            let prevSlice = slices[currentPage - 1]
+            let extendLen = min(40, max(1, prevSlice.range.length))
+            let newStart = max(prevSlice.range.location, NSMaxRange(prevSlice.range) - extendLen)
+            let end = NSMaxRange(currentMergedRange)
+            crossPageSelectionRange = NSRange(location: newStart, length: max(1, end - newStart))
+            programmaticTurnDirection = -1
+            programmaticTurnToken &+= 1
+        }
+    }
+
+    private func buildPayloadFromGlobalRange(_ range: NSRange, detail: ChapterDetail) -> TextSelectionPayload? {
+        let normalizedFull = detail.content.replacingOccurrences(of: "\r\n", with: "\n")
+        let fullNS = normalizedFull as NSString
+        let safeLoc = max(0, min(range.location, fullNS.length))
+        let safeLen = max(0, min(range.length, fullNS.length - safeLoc))
+        guard safeLen > 0 else { return nil }
+        let selected = fullNS.substring(with: NSRange(location: safeLoc, length: safeLen))
+        let beforeStart = max(0, safeLoc - 120)
+        let afterStart = min(fullNS.length, safeLoc + safeLen)
+        let before = fullNS.substring(with: NSRange(location: beforeStart, length: max(0, safeLoc - beforeStart)))
+        let after = fullNS.substring(with: NSRange(location: afterStart, length: min(120, fullNS.length - afterStart)))
+        return TextSelectionPayload(selectedText: selected, globalOffset: safeLoc, contextBefore: before, contextAfter: after)
+    }
+
+    private func sendPayloadToAGY(_ payload: TextSelectionPayload, detail: ChapterDetail) {
+        if let pid = connection.selectedProjectId {
+            let ex = ExcerptContext(
+                chapterId: detail.id,
+                chapterTitle: detail.title,
+                selectedText: payload.selectedText,
+                contextBefore: payload.contextBefore,
+                contextAfter: payload.contextAfter,
+                instruction: ""
+            )
+            onSendRewriteToAGY(RewriteDraft(projectId: pid, excerpt: ex))
+        }
+    }
+
+    // MARK: - 朗读控制浮条与联动
+
+    @ViewBuilder
+    private func ttsFloatingBar(p: AntigravityPalette) -> some View {
+        VStack(spacing: 8) {
+            if let err = tts.lastError, !err.isEmpty {
+                HStack(spacing: 6) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .font(.caption2)
+                        .foregroundColor(p.danger)
+                    Text(err)
+                        .font(.caption2)
+                        .foregroundColor(p.danger)
+                        .lineLimit(2)
+                    Spacer()
+                    Button("配置") { onOpenTTSSettings() }
+                        .font(.caption2.weight(.semibold))
+                        .foregroundColor(p.accent)
+                }
+            }
+
+            HStack(spacing: 12) {
+                VStack(alignment: .leading, spacing: 2) {
+                    HStack(spacing: 5) {
+                        if tts.isSynthesizing {
+                            ProgressView().scaleEffect(0.65)
+                        } else {
+                            Image(systemName: tts.isPlaying ? "waveform" : "pause.circle")
+                                .font(.caption2)
+                                .foregroundColor(p.accent)
+                        }
+                        Text("\(tts.config.mode.displayName) · \(tts.currentSegmentIndex + 1)/\(max(1, tts.totalSegments))")
+                            .font(.caption.weight(.semibold))
+                            .foregroundColor(p.textPrimary)
+                    }
+                    Text(ttsSubtitleText)
+                        .font(.caption2)
+                        .foregroundColor(p.textSecondary)
+                        .lineLimit(1)
+                }
+
+                Spacer(minLength: 4)
+
+                Button { tts.previousSegment() } label: {
+                    Image(systemName: "backward.end.fill")
+                        .font(.system(size: 16))
+                        .foregroundColor(p.textPrimary)
+                        .frame(width: 30, height: 30)
+                }
+
+                Button { tts.togglePlayPause() } label: {
+                    Image(systemName: tts.isPlaying ? "pause.circle.fill" : "play.circle.fill")
+                        .font(.system(size: 30))
+                        .foregroundColor(p.accent)
+                }
+
+                Button { tts.nextSegment() } label: {
+                    Image(systemName: "forward.end.fill")
+                        .font(.system(size: 16))
+                        .foregroundColor(p.textPrimary)
+                        .frame(width: 30, height: 30)
+                }
+
+                Button { onToggleOverlay() } label: {
+                    Image(systemName: "slider.horizontal.3")
+                        .font(.system(size: 15))
+                        .foregroundColor(p.textSecondary)
+                        .frame(width: 28, height: 28)
+                }
+
+                Button { tts.stop() } label: {
+                    Image(systemName: "xmark.circle.fill")
+                        .font(.system(size: 19))
+                        .foregroundColor(p.textSecondary)
+                        .frame(width: 28, height: 28)
+                }
+            }
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 10)
+        .background(p.bgSurface.opacity(0.96))
+        .overlay(RoundedRectangle(cornerRadius: 16).stroke(p.borderSubtle, lineWidth: 0.8))
+        .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .shadow(color: .black.opacity(p.isDark ? 0.45 : 0.14), radius: 10, y: 3)
+        .padding(.horizontal, 12)
+        .padding(.bottom, 10)
+    }
+
+    private var ttsSubtitleText: String {
+        if let secs = tts.sleepRemainingSeconds {
+            return "定时剩余 \(secs / 60):\(String(format: "%02d", secs % 60)) · 点击正文段落可切句"
+        }
+        if tts.sleepTimerOption == .endOfChapter {
+            return "播完本章停止 · 点击正文段落可切句"
+        }
+        return "点击正文任意段落即可切换朗读"
+    }
+
+    private func startTTSFromCurrentPage() {
+        let offset = (currentPage >= 0 && currentPage < slices.count) ? slices[currentPage].range.location : 0
+        startTTS(fromOffset: offset)
+    }
+
+    private func startTTS(fromOffset offset: Int) {
+        guard let pid = connection.selectedProjectId, let detail = chapterDetail else {
+            showToast("当前暂无可朗读章节")
+            return
+        }
+        attachTTSNextChapterHook()
+        tts.startReading(projectId: pid, chapter: detail, startCharOffset: offset)
+    }
+
+    private func attachTTSNextChapterHook() {
+        tts.onRequestNextChapter = { [connection] in
+            guard let pid = connection.selectedProjectId else { return nil }
+            let nextIdx = self.currentChapterIndex + 1
+            guard nextIdx >= 0 && nextIdx < self.chapters.count else { return nil }
+            let target = self.chapters[nextIdx]
+            let detail: ChapterDetail?
+            if let pre = self.nextChapterPreload, pre.detail.id == target.id {
+                detail = pre.detail
+            } else {
+                detail = try? await connection.fetchChapterDetail(projectId: pid, chapterId: target.id)
+            }
+            guard let detail else { return nil }
+            await MainActor.run {
+                self.currentChapterIndex = nextIdx
+                self.chapterDetail = detail
+                self.repaginate(keepProgress: false)
+            }
+            await self.preloadAdjacentChapters()
+            return detail
+        }
+    }
+
+    private func handleTTSSegmentChanged(_ range: NSRange?) {
+        guard let range,
+              tts.isActive,
+              let detail = chapterDetail,
+              tts.currentChapterId == detail.id,
+              theme.pageTransition != .scroll else { return }
+        if let targetPage = slices.firstIndex(where: {
+            NSIntersectionRange($0.range, range).length > 0 || NSLocationInRange(range.location, $0.range)
+        }) {
+            if targetPage != currentPage {
+                if targetPage == currentPage + 1 {
+                    programmaticTurnDirection = 1
+                    programmaticTurnToken &+= 1
+                } else if targetPage == currentPage - 1 {
+                    programmaticTurnDirection = -1
+                    programmaticTurnToken &+= 1
+                } else {
+                    currentPage = targetPage
+                }
+            }
+        }
+    }
+
+    // MARK: - 自动翻页
+
+    @ViewBuilder
+    private func autoTurnCapsule(p: AntigravityPalette) -> some View {
+        HStack(spacing: 10) {
+            Image(systemName: isAutoTurnPaused ? "pause.fill" : "play.fill")
+                .font(.caption2)
+                .foregroundColor(p.accent)
+            Text(isAutoTurnPaused ? "自动翻页已暂停" : "自动翻页 · \(Int(theme.autoPageTurnInterval))s")
+                .font(.caption.weight(.medium))
+                .foregroundColor(p.textPrimary)
+
+            Button(isAutoTurnPaused ? "继续" : "暂停") {
+                isAutoTurnPaused.toggle()
+            }
+            .font(.caption.weight(.semibold))
+            .foregroundColor(p.accent)
+
+            Button {
+                theme.autoPageTurnEnabled = false
+                isAutoTurnPaused = false
+            } label: {
+                Image(systemName: "xmark")
+                    .font(.caption2.weight(.semibold))
+                    .foregroundColor(p.textSecondary)
+            }
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 8)
+        .background(p.bgSurface.opacity(0.92))
+        .overlay(Capsule().stroke(p.borderSubtle, lineWidth: 0.8))
+        .clipShape(Capsule())
+        .shadow(color: .black.opacity(p.isDark ? 0.35 : 0.12), radius: 6, y: 2)
+    }
+
+    private func runAutoPageTurnLoop() async {
+        guard theme.autoPageTurnEnabled,
+              isReaderVisible,
+              !isOverlayShowing,
+              !isAutoTurnPaused,
+              !tts.isActive,
+              crossPageSelectionRange == nil,
+              chapterDetail != nil,
+              theme.pageTransition != .scroll else { return }
+
+        while !Task.isCancelled && theme.autoPageTurnEnabled && isReaderVisible && !isOverlayShowing && !isAutoTurnPaused && !tts.isActive {
+            let ns = UInt64(max(3.0, theme.autoPageTurnInterval) * 1_000_000_000)
+            try? await Task.sleep(nanoseconds: ns)
+            guard !Task.isCancelled else { break }
+            guard theme.autoPageTurnEnabled && isReaderVisible && !isOverlayShowing && !isAutoTurnPaused && !tts.isActive && crossPageSelectionRange == nil else {
+                break
+            }
+            let hasMoreInChapter = currentPage + 1 < slices.count
+            let hasMoreChapters = currentChapterIndex + 1 < chapters.count
+            if hasMoreInChapter || hasMoreChapters {
+                programmaticTurnDirection = 1
+                programmaticTurnToken &+= 1
+            } else {
+                theme.autoPageTurnEnabled = false
+                showToast("已自动翻至全书末尾")
+                break
+            }
+        }
+    }
+
+    // MARK: - 尺寸与全文搜索导航条
+
     private func updateContainerSize(_ newSize: CGSize) {
-        // 防御极端异常高度缩小（如键盘转场）导致的半屏分页
         if containerSize.height > 200 && newSize.height < containerSize.height * 0.72 {
             return
         }
@@ -278,7 +752,6 @@ struct NovelReaderView: View {
             }
 
             Button("关闭") {
-                // 关闭直接停留在当前阅读页，不返回原进度
                 activeSearchHits = []
                 searchOriginPosition = nil
             }
@@ -347,7 +820,7 @@ struct NovelReaderView: View {
         withAnimation(.easeInOut(duration: 0.2)) {
             bookmarkToast = text
         }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1.4) {
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
             withAnimation(.easeInOut(duration: 0.2)) {
                 if bookmarkToast == text {
                     bookmarkToast = nil
@@ -356,43 +829,87 @@ struct NovelReaderView: View {
         }
     }
 
+    // MARK: - 上下滚动模式（支持朗读高亮定位与点击段落切换）
+
+    private struct ScrollParagraphItem: Identifiable {
+        let id: Int
+        let text: String
+        let globalRange: NSRange
+        let isHeading: Bool
+    }
+
+    private func buildScrollParagraphs(for detail: ChapterDetail) -> [ScrollParagraphItem] {
+        let normalized = detail.content.replacingOccurrences(of: "\r\n", with: "\n")
+        let ns = normalized as NSString
+        var items: [ScrollParagraphItem] = []
+        var loc = 0
+        var idx = 0
+        var seenFirstNonEmpty = false
+        while loc < ns.length {
+            let lineRange = ns.lineRange(for: NSRange(location: loc, length: 0))
+            loc = NSMaxRange(lineRange)
+            let rawLine = ns.substring(with: lineRange)
+            let trimmed = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed.isEmpty { continue }
+            let isHeading = !seenFirstNonEmpty && PaginationEngine.isChapterHeadingLine(trimmed, chapterTitle: detail.title)
+            seenFirstNonEmpty = true
+            items.append(ScrollParagraphItem(id: idx, text: trimmed, globalRange: lineRange, isHeading: isHeading))
+            idx += 1
+        }
+        return items
+    }
+
     @ViewBuilder
     private func scrollReaderView(detail: ChapterDetail, p: AntigravityPalette) -> some View {
-        let paragraphs = detail.content
-            .replacingOccurrences(of: "\r\n", with: "\n")
-            .components(separatedBy: "\n")
-        let firstNonEmptyIdx = paragraphs.firstIndex { !$0.trimmingCharacters(in: .whitespaces).isEmpty }
+        let paragraphs = buildScrollParagraphs(for: detail)
+        let ttsRange = currentTTSHighlightRange
 
-        ScrollView {
-            VStack(alignment: .leading, spacing: theme.paragraphSpacing) {
-                ForEach(Array(paragraphs.enumerated()), id: \.offset) { idx, para in
-                    let trimmed = para.trimmingCharacters(in: .whitespaces)
-                    if !trimmed.isEmpty {
-                        let isHeading = (idx == firstNonEmptyIdx) && PaginationEngine.isChapterHeadingLine(trimmed, chapterTitle: detail.title)
-                        Text(isHeading ? trimmed : (theme.firstLineIndent ? "　　\(trimmed)" : trimmed))
-                            .font(.system(size: isHeading ? (theme.fontSize + 2) : theme.fontSize, weight: isHeading ? .bold : .regular))
+        ScrollViewReader { proxy in
+            ScrollView {
+                VStack(alignment: .leading, spacing: theme.paragraphSpacing) {
+                    ForEach(paragraphs) { item in
+                        let isSpeaking = ttsRange.map { NSIntersectionRange(item.globalRange, $0).length > 0 } ?? false
+                        Text(item.isHeading ? item.text : (theme.firstLineIndent ? "　　\(item.text)" : item.text))
+                            .font(.system(size: item.isHeading ? (theme.fontSize + 2) : theme.fontSize, weight: item.isHeading ? .bold : .regular))
                             .foregroundColor(p.textPrimary)
                             .lineSpacing(theme.lineSpacing)
+                            .padding(.horizontal, isSpeaking ? 6 : 0)
+                            .padding(.vertical, isSpeaking ? 4 : 0)
+                            .background(isSpeaking ? p.accent.opacity(0.22) : Color.clear)
+                            .clipShape(RoundedRectangle(cornerRadius: 6))
                             .textSelection(.enabled)
                             .frame(maxWidth: .infinity, alignment: .leading)
+                            .id(item.id)
+                            .onTapGesture {
+                                if tts.isActive && tts.currentChapterId == detail.id {
+                                    tts.jumpToOffset(item.globalRange.location)
+                                } else {
+                                    onToggleOverlay()
+                                }
+                            }
                     }
-                }
 
-                HStack {
-                    Button("上一章") { goPreviousChapter(jumpToLastPage: false) }
-                        .disabled(currentChapterIndex <= 0)
-                    Spacer()
-                    Button("下一章") { goNextChapter() }
-                        .disabled(currentChapterIndex + 1 >= chapters.count)
+                    HStack {
+                        Button("上一章") { goPreviousChapter(jumpToLastPage: false) }
+                            .disabled(currentChapterIndex <= 0)
+                        Spacer()
+                        Button("下一章") { goNextChapter() }
+                            .disabled(currentChapterIndex + 1 >= chapters.count)
+                    }
+                    .foregroundColor(p.accent)
+                    .padding(.top, 24)
                 }
-                .foregroundColor(p.accent)
-                .padding(.top, 24)
+                .padding(.horizontal, theme.horizontalPadding)
+                .padding(.vertical, 24)
             }
-            .padding(.horizontal, theme.horizontalPadding)
-            .padding(.vertical, 24)
-            .contentShape(Rectangle())
-            .onTapGesture {
-                onToggleOverlay()
+            .onChange(of: tts.currentSegmentRange) { newRange in
+                guard let newRange,
+                      tts.isActive,
+                      tts.currentChapterId == detail.id,
+                      let hit = paragraphs.first(where: { NSIntersectionRange($0.globalRange, newRange).length > 0 }) else { return }
+                withAnimation(.easeInOut(duration: 0.25)) {
+                    proxy.scrollTo(hit.id, anchor: .center)
+                }
             }
         }
     }
@@ -406,13 +923,13 @@ struct NovelReaderView: View {
             Text("当前小说暂无 TXT 章节")
                 .font(.headline)
                 .foregroundColor(p.textPrimary)
-            Text("轻点屏幕中间呼出控制栏，可切换小说、查看目录或切回 AGY 对话写第一章。")
+            Text("轻点屏幕中间呼出控制栏，可切换或导入 TXT/EPUB 小说，或返回 AGY 对话写第一章。")
                 .font(.subheadline)
                 .foregroundColor(p.textSecondary)
                 .multilineTextAlignment(.center)
                 .padding(.horizontal, 32)
             HStack(spacing: 12) {
-                Button("切换小说") { onOpenBookshelf() }
+                Button("书架与导入") { onOpenBookshelf() }
                     .buttonStyle(.bordered)
                 Button("去写第一章") { onSwitchToChat() }
                     .buttonStyle(.borderedProminent)
@@ -425,6 +942,8 @@ struct NovelReaderView: View {
             onToggleOverlay()
         }
     }
+
+    // MARK: - 章节加载、缓存与防串章校验
 
     private func resolveTargetFromList(_ list: [ChapterSummary], pid: String, preserveCurrent: Bool) -> (index: Int, savedPage: Int?, savedOffset: Int?) {
         var targetIdx = preserveCurrent ? min(currentChapterIndex, list.count - 1) : 0
@@ -451,6 +970,7 @@ struct NovelReaderView: View {
         guard let pid = connection.selectedProjectId else {
             chapters = []
             chapterDetail = nil
+            slices = []
             prevChapterPreload = nil
             nextChapterPreload = nil
             bookmarks = []
@@ -459,12 +979,12 @@ struct NovelReaderView: View {
         }
         bookmarks = connection.loadBookmarks(projectId: pid)
 
-        // 1. 优先命中本地内存/磁盘缓存：0ms 瞬间恢复上次章节与页码，不转圈、不重载
         var hydratedFromCache = false
         if let cachedList = connection.loadCachedChapters(projectId: pid), !cachedList.isEmpty {
             let target = resolveTargetFromList(cachedList, pid: pid, preserveCurrent: preserveCurrent)
             let targetId = cachedList[target.index].id
             if let cachedDetail = connection.loadCachedChapterDetail(projectId: pid, chapterId: targetId) {
+                guard pid == connection.selectedProjectId else { return }
                 self.chapters = cachedList
                 connection.chapters = cachedList
                 currentChapterIndex = target.index
@@ -479,7 +999,6 @@ struct NovelReaderView: View {
         }
 
         if hydratedFromCache {
-            // 已有缓存秒开后，仅在后台静默检查远端是否有新增章节或正文改动；内容没变绝不重排、不闪烁
             await syncChaptersSilently()
             await preloadAdjacentChapters()
             return
@@ -489,6 +1008,7 @@ struct NovelReaderView: View {
         defer { isLoading = false }
         do {
             let list = try await connection.fetchChapters(projectId: pid)
+            guard pid == connection.selectedProjectId else { return }
             self.chapters = list
             connection.chapters = list
             if list.isEmpty {
@@ -507,6 +1027,7 @@ struct NovelReaderView: View {
                 targetCharOffset: target.savedOffset
             )
         } catch {
+            guard pid == connection.selectedProjectId else { return }
             if chapterDetail == nil {
                 chapters = []
                 syncBridge()
@@ -514,7 +1035,6 @@ struct NovelReaderView: View {
         }
     }
 
-    /// 静默后台同步章节列表与当前章内容：只要内容与时间戳未变就不发正文请求、不重排、不打断阅读
     private func syncChaptersSilently() async {
         guard let pid = connection.selectedProjectId, !isLoading else { return }
         if chapterDetail == nil {
@@ -525,20 +1045,20 @@ struct NovelReaderView: View {
         }
         do {
             let list = try await connection.fetchChapters(projectId: pid)
+            guard pid == connection.selectedProjectId else { return }
             let listChanged = (list != chapters)
             if listChanged {
                 self.chapters = list
                 connection.chapters = list
             }
-            if list.isEmpty {
-                return
-            }
+            if list.isEmpty { return }
             if let cur = chapterDetail, let idx = list.firstIndex(where: { $0.id == cur.id }) {
                 currentChapterIndex = idx
                 let summary = list[idx]
                 let currentChanged = (summary.updatedAt != cur.updatedAt || summary.charCount != cur.charCount || summary.title != cur.title)
                 if currentChanged {
                     let detail = try await connection.fetchChapterDetail(projectId: pid, chapterId: cur.id)
+                    guard pid == connection.selectedProjectId else { return }
                     if detail.content != cur.content || detail.title != cur.title {
                         chapterDetail = detail
                         repaginate(keepProgress: true)
@@ -557,9 +1077,7 @@ struct NovelReaderView: View {
                 let safeIdx = min(currentChapterIndex, list.count - 1)
                 await loadChapter(at: safeIdx, keepPage: true)
             }
-        } catch {
-            // 静默同步失败时保留当前正在阅读的内容，绝不清空页面
-        }
+        } catch {}
     }
 
     private func loadChapter(at index: Int, keepPage: Bool, jumpToEnd: Bool = false, restoredPage: Int? = nil, targetCharOffset: Int? = nil) async {
@@ -567,11 +1085,11 @@ struct NovelReaderView: View {
         currentChapterIndex = index
         let summary = chapters[index]
 
-        // 若本地缓存已与最新章节摘要完全一致，0ms 直接渲染，无需重复发网络请求
         if let cached = connection.loadCachedChapterDetail(projectId: pid, chapterId: summary.id),
            cached.updatedAt == summary.updatedAt,
            cached.charCount == summary.charCount,
            cached.title == summary.title {
+            guard pid == connection.selectedProjectId else { return }
             if keepPage,
                targetCharOffset == nil,
                !jumpToEnd,
@@ -593,6 +1111,7 @@ struct NovelReaderView: View {
 
         do {
             let detail = try await connection.fetchChapterDetail(projectId: pid, chapterId: summary.id)
+            guard pid == connection.selectedProjectId else { return }
             if keepPage,
                targetCharOffset == nil,
                !jumpToEnd,
@@ -624,7 +1143,6 @@ struct NovelReaderView: View {
         )
     }
 
-    /// 后台静默预加载上一章与下一章并提前完成分页（优先命中本地缓存，实现真正的零闪烁无缝跨章翻页）
     private func preloadAdjacentChapters() async {
         guard let pid = connection.selectedProjectId,
               containerSize.width > 50,
@@ -644,7 +1162,7 @@ struct NovelReaderView: View {
                 } else {
                     detail = try? await connection.fetchChapterDetail(projectId: pid, chapterId: prev.id)
                 }
-                if let detail, currentChapterIndex == idx {
+                if let detail, pid == connection.selectedProjectId, currentChapterIndex == idx {
                     prevChapterPreload = PreloadedChapter(detail: detail, slices: paginateChapter(detail))
                 }
             }
@@ -662,7 +1180,7 @@ struct NovelReaderView: View {
                 } else {
                     detail = try? await connection.fetchChapterDetail(projectId: pid, chapterId: next.id)
                 }
-                if let detail, currentChapterIndex == idx {
+                if let detail, pid == connection.selectedProjectId, currentChapterIndex == idx {
                     nextChapterPreload = PreloadedChapter(detail: detail, slices: paginateChapter(detail))
                 }
             }
@@ -758,10 +1276,8 @@ struct NovelReaderView: View {
         } else if keepProgress {
             currentPage = max(0, min(currentPage, max(0, computed.count - 1)))
         } else {
-            // 切换到全新章节时强制回到第一页，绝不继承上一章页码
             currentPage = 0
         }
-        // 排版样式变更时同步重排已预加载的相邻章，避免翻章后字号/配色不一致
         if let prev = prevChapterPreload {
             prevChapterPreload = PreloadedChapter(detail: prev.detail, slices: paginateChapter(prev.detail))
         }
@@ -797,51 +1313,4 @@ struct NovelReaderView: View {
 private struct IdentifiablePayload: Identifiable {
     let id = UUID()
     let payload: TextSelectionPayload
-}
-
-struct BookshelfSheet: View {
-    @EnvironmentObject var connection: ConnectionManager
-    @EnvironmentObject var theme: ThemeManager
-    @Environment(\.dismiss) private var dismiss
-
-    let onSelect: (NovelProject) -> Void
-
-    var body: some View {
-        let p = theme.palette
-        NavigationStack {
-            List(connection.projects) { proj in
-                Button {
-                    onSelect(proj)
-                    dismiss()
-                } label: {
-                    HStack {
-                        VStack(alignment: .leading, spacing: 4) {
-                            Text(proj.name)
-                                .font(.headline)
-                                .foregroundColor(p.textPrimary)
-                            Text("共 \(proj.chapterCount) 章")
-                                .font(.caption)
-                                .foregroundColor(p.textSecondary)
-                        }
-                        Spacer()
-                        if proj.id == connection.selectedProjectId {
-                            Image(systemName: "checkmark.circle.fill")
-                                .foregroundColor(p.accent)
-                        }
-                    }
-                }
-                .listRowBackground(p.bgSurface)
-            }
-            .scrollContentBackground(.hidden)
-            .background(p.bgCanvas.ignoresSafeArea())
-            .navigationTitle("小说书架")
-            .navigationBarTitleDisplayMode(.inline)
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
-                    Button("关闭") { dismiss() }
-                }
-            }
-        }
-        .preferredColorScheme(theme.preferredColorScheme)
-    }
 }

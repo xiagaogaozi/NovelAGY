@@ -1,0 +1,852 @@
+import AVFoundation
+import CryptoKit
+import Foundation
+import MediaPlayer
+
+struct TTSSegment: Identifiable, Equatable {
+    let id: Int
+    let text: String
+    let globalRange: NSRange
+}
+
+enum TTSSleepTimerOption: String, CaseIterable, Identifiable {
+    case off = "关闭"
+    case endOfChapter = "播完本章"
+    case min15 = "15 分钟"
+    case min30 = "30 分钟"
+    case min45 = "45 分钟"
+    case min60 = "60 分钟"
+
+    var id: String { rawValue }
+
+    var seconds: TimeInterval? {
+        switch self {
+        case .off, .endOfChapter: return nil
+        case .min15: return 15 * 60
+        case .min30: return 30 * 60
+        case .min45: return 45 * 60
+        case .min60: return 60 * 60
+        }
+    }
+}
+
+enum SpeechTTSError: LocalizedError {
+    case invalidEndpoint
+    case missingAPIKey
+    case httpError(Int, String)
+    case emptyAudio
+
+    var errorDescription: String? {
+        switch self {
+        case .invalidEndpoint:
+            return "朗读接口地址无效，请在朗读引擎设置中检查"
+        case .missingAPIKey:
+            return "请先在朗读引擎设置中填写 Fish Studio API Key"
+        case .httpError(let code, let body):
+            return body.isEmpty ? "朗读服务返回 HTTP \(code)" : "HTTP \(code)：\(body)"
+        case .emptyAudio:
+            return "朗读接口返回空音频"
+        }
+    }
+}
+
+@MainActor
+final class SpeechTTSManager: NSObject, ObservableObject {
+    @Published var config: TTSConfig {
+        didSet { persistConfig() }
+    }
+    @Published var isActive: Bool = false
+    @Published var isPlaying: Bool = false
+    @Published var isSynthesizing: Bool = false
+    @Published var lastError: String?
+
+    @Published var currentProjectId: String = ""
+    @Published var currentChapterId: String = ""
+    @Published var currentChapterTitle: String = ""
+    @Published var currentSegmentIndex: Int = 0
+    @Published var totalSegments: Int = 0
+    @Published var currentSegmentRange: NSRange?
+    @Published var sleepTimerOption: TTSSleepTimerOption = .off
+    @Published var sleepRemainingSeconds: Int?
+
+    /// 章节播完时由阅读器提供下一章正文，实现锁屏/后台自动切章续播
+    var onRequestNextChapter: (() async -> ChapterDetail?)?
+
+    private let configKey = "novelagy.ttsConfig.v1"
+    private let officialKeychainKey = "tts.fishOfficialApiKey"
+    private let selfHostedKeychainKey = "tts.fishSelfHostedApiKey"
+
+    private let session: URLSession
+    private var segments: [TTSSegment] = []
+    private var audioPlayer: AVAudioPlayer?
+    private let speechSynthesizer = AVSpeechSynthesizer()
+    private var speechGenerationId: Int = 0
+    private var isTestSpeakingSystemVoice = false
+
+    private var playbackTask: Task<Void, Never>?
+    private var prefetchTasks: [Int: Task<URL, Error>] = [:]
+    private var sleepTimerTask: Task<Void, Never>?
+    private var audioSessionObservers: [NSObjectProtocol] = []
+    private var shouldResumeAfterInterruption = false
+
+    private let cacheDir: URL
+
+    override init() {
+        let cfg = URLSessionConfiguration.default
+        cfg.timeoutIntervalForRequest = 30
+        cfg.timeoutIntervalForResource = 60
+        self.session = URLSession(configuration: cfg)
+
+        let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("novelagy_tts_cache", isDirectory: true)
+        try? FileManager.default.createDirectory(at: tmp, withIntermediateDirectories: true)
+        self.cacheDir = tmp
+
+        if let data = UserDefaults.standard.data(forKey: configKey),
+           let decoded = try? JSONDecoder().decode(TTSConfig.self, from: data) {
+            self.config = decoded
+        } else {
+            self.config = .default
+        }
+
+        super.init()
+        speechSynthesizer.delegate = self
+        setupRemoteCommandCenter()
+        setupAudioSessionNotifications()
+    }
+
+    deinit {
+        for obs in audioSessionObservers {
+            NotificationCenter.default.removeObserver(obs)
+        }
+    }
+
+    // MARK: - API Key 安全存储（官方与自建独立保存在 Keychain）
+
+    var officialAPIKey: String {
+        get { KeychainStore.load(forKey: officialKeychainKey) }
+        set { KeychainStore.save(newValue, forKey: officialKeychainKey) }
+    }
+
+    var selfHostedAPIKey: String {
+        get { KeychainStore.load(forKey: selfHostedKeychainKey) }
+        set { KeychainStore.save(newValue, forKey: selfHostedKeychainKey) }
+    }
+
+    var activeAPIKey: String {
+        config.mode == .fishOfficial ? officialAPIKey : selfHostedAPIKey
+    }
+
+    private func persistConfig() {
+        if let data = try? JSONEncoder().encode(config) {
+            UserDefaults.standard.set(data, forKey: configKey)
+        }
+    }
+
+    static func availableChineseSystemVoices() -> [AVSpeechSynthesisVoice] {
+        let all = AVSpeechSynthesisVoice.speechVoices().filter {
+            $0.language.lowercased().hasPrefix("zh")
+        }
+        return all.sorted { a, b in
+            if a.quality.rawValue != b.quality.rawValue {
+                return a.quality.rawValue > b.quality.rawValue
+            }
+            if a.language != b.language {
+                if a.language == "zh-CN" { return true }
+                if b.language == "zh-CN" { return false }
+            }
+            return a.name < b.name
+        }
+    }
+
+    // MARK: - 启动与控制朗读
+
+    func startReading(
+        projectId: String,
+        chapter: ChapterDetail,
+        startCharOffset: Int = 0
+    ) {
+        stopInternal(deactivateSession: false)
+        lastError = nil
+
+        let built = Self.buildSegments(from: chapter.content)
+        guard !built.isEmpty else {
+            lastError = "当前章节没有可朗读的文本"
+            return
+        }
+
+        currentProjectId = projectId
+        currentChapterId = chapter.id
+        currentChapterTitle = chapter.title
+        segments = built
+        totalSegments = built.count
+
+        let startIdx = segmentIndex(forCharOffset: startCharOffset)
+        currentSegmentIndex = startIdx
+        currentSegmentRange = built[startIdx].globalRange
+        isActive = true
+
+        configureAudioSessionForBackgroundPlayback()
+        playSegment(at: startIdx)
+    }
+
+    /// 点击正文段落时直接定位并切换朗读到对应句/段
+    func jumpToOffset(_ charOffset: Int) {
+        guard isActive, !segments.isEmpty else { return }
+        let idx = segmentIndex(forCharOffset: charOffset)
+        playSegment(at: idx)
+    }
+
+    private func segmentIndex(forCharOffset offset: Int) -> Int {
+        guard !segments.isEmpty else { return 0 }
+        let safeOffset = max(0, offset)
+        if let exact = segments.firstIndex(where: {
+            safeOffset >= $0.globalRange.location && safeOffset < NSMaxRange($0.globalRange)
+        }) {
+            return exact
+        }
+        if let next = segments.firstIndex(where: { NSMaxRange($0.globalRange) > safeOffset }) {
+            return next
+        }
+        return segments.count - 1
+    }
+
+    func togglePlayPause() {
+        guard isActive else { return }
+        if config.mode == .systemOffline {
+            if isPlaying {
+                speechSynthesizer.pauseSpeaking(at: .immediate)
+                isPlaying = false
+                updateNowPlayingInfo()
+            } else if speechSynthesizer.isPaused {
+                configureAudioSessionForBackgroundPlayback()
+                speechSynthesizer.continueSpeaking()
+                isPlaying = true
+                updateNowPlayingInfo()
+            } else {
+                playSegment(at: currentSegmentIndex)
+            }
+            return
+        }
+
+        if isPlaying {
+            audioPlayer?.pause()
+            isPlaying = false
+            updateNowPlayingInfo()
+        } else if let player = audioPlayer {
+            configureAudioSessionForBackgroundPlayback()
+            player.play()
+            isPlaying = true
+            updateNowPlayingInfo()
+        } else {
+            playSegment(at: currentSegmentIndex)
+        }
+    }
+
+    func nextSegment() {
+        guard isActive else { return }
+        if currentSegmentIndex + 1 < segments.count {
+            playSegment(at: currentSegmentIndex + 1)
+        } else {
+            advanceToNextChapterIfPossible()
+        }
+    }
+
+    func previousSegment() {
+        guard isActive else { return }
+        let target = max(0, currentSegmentIndex - 1)
+        playSegment(at: target)
+    }
+
+    func updateSpeed(_ newSpeed: Double) {
+        let clamped = max(0.5, min(2.0, newSpeed))
+        config.speed = clamped
+        cancelAllPrefetch()
+        if isActive && isPlaying {
+            if config.mode == .systemOffline {
+                playSegment(at: currentSegmentIndex)
+            } else {
+                prefetchAhead(from: currentSegmentIndex)
+            }
+        }
+    }
+
+    func setSleepTimer(_ option: TTSSleepTimerOption) {
+        sleepTimerOption = option
+        sleepTimerTask?.cancel()
+        sleepTimerTask = nil
+        sleepRemainingSeconds = nil
+
+        guard let totalSecs = option.seconds else { return }
+        sleepRemainingSeconds = Int(totalSecs)
+        sleepTimerTask = Task { [weak self] in
+            var left = Int(totalSecs)
+            while left > 0 && !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 1_000_000_000)
+                left -= 1
+                await MainActor.run {
+                    self?.sleepRemainingSeconds = left
+                }
+            }
+            guard !Task.isCancelled else { return }
+            await MainActor.run {
+                self?.stop()
+                self?.sleepTimerOption = .off
+                self?.sleepRemainingSeconds = nil
+            }
+        }
+    }
+
+    func stop() {
+        stopInternal(deactivateSession: true)
+    }
+
+    private func stopInternal(deactivateSession: Bool) {
+        playbackTask?.cancel()
+        playbackTask = nil
+        cancelAllPrefetch()
+
+        speechGenerationId &+= 1
+        isTestSpeakingSystemVoice = false
+        if speechSynthesizer.isSpeaking || speechSynthesizer.isPaused {
+            speechSynthesizer.stopSpeaking(at: .immediate)
+        }
+
+        audioPlayer?.stop()
+        audioPlayer = nil
+        isPlaying = false
+        isSynthesizing = false
+        isActive = false
+        currentSegmentRange = nil
+
+        if deactivateSession {
+            sleepTimerTask?.cancel()
+            sleepTimerTask = nil
+            sleepRemainingSeconds = nil
+            MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
+            try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+        }
+    }
+
+    // MARK: - 试听与拉取 Fish 官方音色列表
+
+    func testSpeak(sampleText: String = "你好，这是 NovelAGY 朗读试听，当前语音引擎已就绪。") async throws {
+        configureAudioSessionForBackgroundPlayback()
+        if config.mode == .systemOffline {
+            speechGenerationId &+= 1
+            isTestSpeakingSystemVoice = true
+            if speechSynthesizer.isSpeaking || speechSynthesizer.isPaused {
+                speechSynthesizer.stopSpeaking(at: .immediate)
+            }
+            let utterance = makeSystemUtterance(text: sampleText)
+            speechSynthesizer.speak(utterance)
+            return
+        }
+
+        let fileURL = try await synthesizeFishAudioFile(for: sampleText)
+        let player = try AVAudioPlayer(contentsOf: fileURL)
+        audioPlayer?.stop()
+        audioPlayer = player
+        player.prepareToPlay()
+        player.play()
+    }
+
+    func fetchOfficialVoiceModels() async throws -> [TTSVoicePreset] {
+        guard let url = config.activeReferencesListURL else {
+            throw SpeechTTSError.invalidEndpoint
+        }
+        let key = activeAPIKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        if config.mode == .fishOfficial && key.isEmpty {
+            throw SpeechTTSError.missingAPIKey
+        }
+
+        var req = URLRequest(url: url)
+        req.httpMethod = "GET"
+        if !key.isEmpty {
+            req.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization")
+        }
+
+        let (data, resp) = try await session.data(for: req)
+        guard let http = resp as? HTTPURLResponse else {
+            throw SpeechTTSError.httpError(0, "无效响应")
+        }
+        guard (200...299).contains(http.statusCode) else {
+            let msg = String(data: data, encoding: .utf8) ?? ""
+            throw SpeechTTSError.httpError(http.statusCode, String(msg.prefix(200)))
+        }
+
+        guard let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            return []
+        }
+        let items = (obj["items"] as? [[String: Any]]) ?? (obj["data"] as? [[String: Any]]) ?? []
+        var presets: [TTSVoicePreset] = []
+        for item in items {
+            let refId = (item["_id"] as? String) ?? (item["id"] as? String) ?? ""
+            let title = (item["title"] as? String) ?? (item["name"] as? String) ?? "未命名音色"
+            if !refId.isEmpty {
+                presets.append(TTSVoicePreset(id: refId, name: title, referenceId: refId, model: config.officialModel))
+            }
+        }
+        return presets
+    }
+
+    // MARK: - 内部播放与预取调度
+
+    private func makeSystemUtterance(text: String) -> AVSpeechUtterance {
+        let utterance = AVSpeechUtterance(string: text)
+        if !config.systemVoiceIdentifier.isEmpty,
+           let voice = AVSpeechSynthesisVoice(identifier: config.systemVoiceIdentifier) {
+            utterance.voice = voice
+        } else if let defaultZh = AVSpeechSynthesisVoice(language: "zh-CN") {
+            utterance.voice = defaultZh
+        }
+        // 将 0.5x ~ 2.0x 映射为 iOS 自然的 AVSpeechUtterance 语速区间
+        let base = Float(AVSpeechUtteranceDefaultSpeechRate) // 约 0.5
+        let mapped = base + Float(config.speed - 1.0) * 0.16
+        utterance.rate = max(AVSpeechUtteranceMinimumSpeechRate, min(0.68, mapped))
+        utterance.postUtteranceDelay = 0.08
+        return utterance
+    }
+
+    private func playSegment(at index: Int) {
+        guard index >= 0 && index < segments.count else {
+            advanceToNextChapterIfPossible()
+            return
+        }
+
+        playbackTask?.cancel()
+        audioPlayer?.stop()
+        audioPlayer = nil
+        speechGenerationId &+= 1
+        isTestSpeakingSystemVoice = false
+        if speechSynthesizer.isSpeaking || speechSynthesizer.isPaused {
+            speechSynthesizer.stopSpeaking(at: .immediate)
+        }
+
+        currentSegmentIndex = index
+        currentSegmentRange = segments[index].globalRange
+        lastError = nil
+
+        if config.mode == .systemOffline {
+            isSynthesizing = false
+            isPlaying = true
+            configureAudioSessionForBackgroundPlayback()
+            let utterance = makeSystemUtterance(text: segments[index].text)
+            speechSynthesizer.speak(utterance)
+            updateNowPlayingInfo()
+            return
+        }
+
+        isSynthesizing = true
+        updateNowPlayingInfo()
+        prefetchAhead(from: index)
+
+        playbackTask = Task { [weak self] in
+            guard let self else { return }
+            do {
+                let fileURL = try await self.audioFileForSegment(at: index)
+                guard !Task.isCancelled else { return }
+                let player = try AVAudioPlayer(contentsOf: fileURL)
+                player.delegate = self
+                player.prepareToPlay()
+                self.audioPlayer = player
+                self.isSynthesizing = false
+                self.isPlaying = true
+                player.play()
+                self.updateNowPlayingInfo()
+            } catch {
+                guard !Task.isCancelled else { return }
+                self.isSynthesizing = false
+                self.isPlaying = false
+                self.lastError = error.localizedDescription
+                self.updateNowPlayingInfo()
+            }
+        }
+    }
+
+    private func prefetchAhead(from currentIndex: Int) {
+        guard config.mode != .systemOffline else { return }
+        let targets = [currentIndex + 1, currentIndex + 2].filter { $0 < segments.count }
+        for idx in targets where prefetchTasks[idx] == nil {
+            let text = segments[idx].text
+            prefetchTasks[idx] = Task { [weak self] in
+                guard let self else { throw CancellationError() }
+                return try await self.synthesizeFishAudioFile(for: text)
+            }
+        }
+    }
+
+    private func audioFileForSegment(at index: Int) async throws -> URL {
+        if let existingTask = prefetchTasks[index] {
+            defer { prefetchTasks.removeValue(forKey: index) }
+            return try await existingTask.value
+        }
+        return try await synthesizeFishAudioFile(for: segments[index].text)
+    }
+
+    private func cancelAllPrefetch() {
+        for (_, task) in prefetchTasks {
+            task.cancel()
+        }
+        prefetchTasks.removeAll()
+    }
+
+    private func advanceToNextChapterIfPossible() {
+        if sleepTimerOption == .endOfChapter {
+            stop()
+            sleepTimerOption = .off
+            return
+        }
+        guard let nextProvider = onRequestNextChapter else {
+            stop()
+            return
+        }
+        isSynthesizing = true
+        playbackTask = Task { [weak self] in
+            guard let self else { return }
+            if let nextChapter = await nextProvider() {
+                guard !Task.isCancelled else { return }
+                self.startReading(
+                    projectId: self.currentProjectId,
+                    chapter: nextChapter,
+                    startCharOffset: 0
+                )
+            } else {
+                self.stop()
+            }
+        }
+    }
+
+    // MARK: - Fish Studio / 自建 Fish Speech HTTP 合成
+
+    private func synthesizeFishAudioFile(for text: String) async throws -> URL {
+        guard let endpoint = config.activeEndpointURL else {
+            throw SpeechTTSError.invalidEndpoint
+        }
+        let key = activeAPIKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        if config.mode == .fishOfficial && key.isEmpty {
+            throw SpeechTTSError.missingAPIKey
+        }
+
+        let cacheKey = "\(config.mode.rawValue)|\(endpoint.absoluteString)|\(config.officialModel)|\(config.referenceId)|\(String(format: "%.2f", config.speed))|\(String(format: "%.1f", config.volume))|\(config.normalizeLoudness)|\(text)"
+        let digest = SHA256.hash(data: Data(cacheKey.utf8)).map { String(format: "%02x", $0) }.joined()
+        let cachedFile = cacheDir.appendingPathComponent("\(digest).\(config.format)")
+        if FileManager.default.fileExists(atPath: cachedFile.path),
+           let attrs = try? FileManager.default.attributesOfItem(atPath: cachedFile.path),
+           let size = attrs[.size] as? Int, size > 256 {
+            return cachedFile
+        }
+
+        var req = URLRequest(url: endpoint)
+        req.httpMethod = "POST"
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        if !key.isEmpty {
+            req.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization")
+        }
+        if config.mode == .fishOfficial {
+            let model = config.officialModel.trimmingCharacters(in: .whitespacesAndNewlines)
+            req.setValue(model.isEmpty ? "s3-pro" : model, forHTTPHeaderField: "model")
+        }
+
+        var bodyDict: [String: Any] = [
+            "text": text,
+            "format": config.format.isEmpty ? "mp3" : config.format,
+            "temperature": config.temperature,
+            "top_p": config.topP,
+            "prosody": [
+                "speed": config.speed,
+                "volume": config.volume,
+                "normalize_loudness": config.normalizeLoudness,
+            ],
+        ]
+        let refId = config.referenceId.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !refId.isEmpty {
+            bodyDict["reference_id"] = refId
+        }
+        if config.mode == .fishSelfHosted {
+            bodyDict["streaming"] = false
+        }
+
+        req.httpBody = try JSONSerialization.data(withJSONObject: bodyDict)
+
+        let (data, response) = try await session.data(for: req)
+        guard let http = response as? HTTPURLResponse else {
+            throw SpeechTTSError.httpError(0, "无效的 HTTP 响应")
+        }
+        guard (200...299).contains(http.statusCode) else {
+            let msg = String(data: data, encoding: .utf8) ?? ""
+            throw SpeechTTSError.httpError(http.statusCode, String(msg.prefix(240)))
+        }
+        guard data.count > 128 else {
+            throw SpeechTTSError.emptyAudio
+        }
+
+        try data.write(to: cachedFile, options: .atomic)
+        trimCacheIfNeeded()
+        return cachedFile
+    }
+
+    private func trimCacheIfNeeded() {
+        guard let files = try? FileManager.default.contentsOfDirectory(
+            at: cacheDir,
+            includingPropertiesForKeys: [.contentModificationDateKey],
+            options: .skipsHiddenFiles
+        ), files.count > 60 else { return }
+
+        let sorted = files.sorted { a, b in
+            let da = (try? a.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
+            let db = (try? b.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
+            return da < db
+        }
+        for url in sorted.prefix(files.count - 40) {
+            try? FileManager.default.removeItem(at: url)
+        }
+    }
+
+    // MARK: - 文本切片（100% 保留原文 NSRange 对齐）
+
+    static func buildSegments(from rawContent: String, maxChunkLength: Int = 220) -> [TTSSegment] {
+        let normalized = rawContent.replacingOccurrences(of: "\r\n", with: "\n")
+        let ns = normalized as NSString
+        var result: [TTSSegment] = []
+        var scanLoc = 0
+        var segId = 0
+
+        while scanLoc < ns.length {
+            let lineRange = ns.lineRange(for: NSRange(location: scanLoc, length: 0))
+            scanLoc = NSMaxRange(lineRange)
+
+            let rawLine = ns.substring(with: lineRange)
+            let trimmed = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed.isEmpty { continue }
+
+            let innerRange = (rawLine as NSString).range(of: trimmed)
+            let baseGlobalLoc = lineRange.location + (innerRange.location == NSNotFound ? 0 : innerRange.location)
+            let trimmedNS = trimmed as NSString
+
+            if trimmedNS.length <= maxChunkLength {
+                result.append(TTSSegment(
+                    id: segId,
+                    text: trimmed,
+                    globalRange: NSRange(location: baseGlobalLoc, length: trimmedNS.length)
+                ))
+                segId += 1
+            } else {
+                var subStart = 0
+                let breakers: Set<unichar> = [0x3002, 0xFF01, 0xFF1F, 0xFF1B, 0x002E, 0x0021, 0x003F]
+                while subStart < trimmedNS.length {
+                    let remain = trimmedNS.length - subStart
+                    if remain <= maxChunkLength {
+                        let sub = trimmedNS.substring(with: NSRange(location: subStart, length: remain))
+                            .trimmingCharacters(in: .whitespacesAndNewlines)
+                        if !sub.isEmpty {
+                            result.append(TTSSegment(
+                                id: segId,
+                                text: sub,
+                                globalRange: NSRange(location: baseGlobalLoc + subStart, length: remain)
+                            ))
+                            segId += 1
+                        }
+                        break
+                    }
+                    var splitEnd = subStart + maxChunkLength
+                    var idx = splitEnd - 1
+                    while idx > subStart + maxChunkLength / 2 {
+                        if breakers.contains(trimmedNS.character(at: idx)) {
+                            splitEnd = idx + 1
+                            break
+                        }
+                        idx -= 1
+                    }
+                    let chunkLen = splitEnd - subStart
+                    let sub = trimmedNS.substring(with: NSRange(location: subStart, length: chunkLen))
+                        .trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !sub.isEmpty {
+                        result.append(TTSSegment(
+                            id: segId,
+                            text: sub,
+                            globalRange: NSRange(location: baseGlobalLoc + subStart, length: chunkLen)
+                        ))
+                        segId += 1
+                    }
+                    subStart = splitEnd
+                }
+            }
+        }
+        return result
+    }
+
+    // MARK: - 后台音频会话与锁屏控播
+
+    private func configureAudioSessionForBackgroundPlayback() {
+        let audioSession = AVAudioSession.sharedInstance()
+        do {
+            try audioSession.setCategory(.playback, mode: .spokenAudio, options: [])
+            try audioSession.setActive(true)
+        } catch {
+            // 静默容错
+        }
+    }
+
+    private func setupRemoteCommandCenter() {
+        let center = MPRemoteCommandCenter.shared()
+
+        center.playCommand.isEnabled = true
+        center.playCommand.addTarget { [weak self] _ in
+            Task { @MainActor in
+                guard let self, self.isActive else { return }
+                if !self.isPlaying { self.togglePlayPause() }
+            }
+            return .success
+        }
+
+        center.pauseCommand.isEnabled = true
+        center.pauseCommand.addTarget { [weak self] _ in
+            Task { @MainActor in
+                guard let self, self.isActive else { return }
+                if self.isPlaying { self.togglePlayPause() }
+            }
+            return .success
+        }
+
+        center.togglePlayPauseCommand.isEnabled = true
+        center.togglePlayPauseCommand.addTarget { [weak self] _ in
+            Task { @MainActor in
+                self?.togglePlayPause()
+            }
+            return .success
+        }
+
+        center.nextTrackCommand.isEnabled = true
+        center.nextTrackCommand.addTarget { [weak self] _ in
+            Task { @MainActor in
+                self?.nextSegment()
+            }
+            return .success
+        }
+
+        center.previousTrackCommand.isEnabled = true
+        center.previousTrackCommand.addTarget { [weak self] _ in
+            Task { @MainActor in
+                self?.previousSegment()
+            }
+            return .success
+        }
+    }
+
+    private func setupAudioSessionNotifications() {
+        let nc = NotificationCenter.default
+        let interruptObs = nc.addObserver(
+            forName: AVAudioSession.interruptionNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] note in
+            guard let self,
+                  let info = note.userInfo,
+                  let typeVal = info[AVAudioSessionInterruptionTypeKey] as? UInt,
+                  let type = AVAudioSession.InterruptionType(rawValue: typeVal) else { return }
+            Task { @MainActor in
+                switch type {
+                case .began:
+                    self.shouldResumeAfterInterruption = self.isPlaying
+                    if self.isPlaying {
+                        if self.config.mode == .systemOffline {
+                            self.speechSynthesizer.pauseSpeaking(at: .immediate)
+                        } else {
+                            self.audioPlayer?.pause()
+                        }
+                        self.isPlaying = false
+                        self.updateNowPlayingInfo()
+                    }
+                case .ended:
+                    let optsVal = (info[AVAudioSessionInterruptionOptionKey] as? UInt) ?? 0
+                    let opts = AVAudioSession.InterruptionOptions(rawValue: optsVal)
+                    if self.shouldResumeAfterInterruption && opts.contains(.shouldResume) && self.isActive {
+                        self.configureAudioSessionForBackgroundPlayback()
+                        if self.config.mode == .systemOffline {
+                            self.speechSynthesizer.continueSpeaking()
+                        } else {
+                            self.audioPlayer?.play()
+                        }
+                        self.isPlaying = true
+                        self.updateNowPlayingInfo()
+                    }
+                    self.shouldResumeAfterInterruption = false
+                @unknown default:
+                    break
+                }
+            }
+        }
+
+        let routeObs = nc.addObserver(
+            forName: AVAudioSession.routeChangeNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] note in
+            guard let self,
+                  let info = note.userInfo,
+                  let reasonVal = info[AVAudioSessionRouteChangeReasonKey] as? UInt,
+                  let reason = AVAudioSession.RouteChangeReason(rawValue: reasonVal),
+                  reason == .oldDeviceUnavailable else { return }
+            Task { @MainActor in
+                if self.isPlaying {
+                    if self.config.mode == .systemOffline {
+                        self.speechSynthesizer.pauseSpeaking(at: .immediate)
+                    } else {
+                        self.audioPlayer?.pause()
+                    }
+                    self.isPlaying = false
+                    self.updateNowPlayingInfo()
+                }
+            }
+        }
+        audioSessionObservers = [interruptObs, routeObs]
+    }
+
+    private func updateNowPlayingInfo() {
+        guard isActive else {
+            MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
+            return
+        }
+        var info: [String: Any] = [
+            MPMediaItemPropertyTitle: currentChapterTitle.isEmpty ? currentProjectId : currentChapterTitle,
+            MPMediaItemPropertyArtist: currentProjectId,
+            MPMediaItemPropertyAlbumTitle: "第 \(currentSegmentIndex + 1) / \(max(1, totalSegments)) 段 · \(config.mode.displayName)",
+            MPNowPlayingInfoPropertyPlaybackRate: isPlaying ? 1.0 : 0.0,
+        ]
+        if let player = audioPlayer {
+            info[MPMediaItemPropertyPlaybackDuration] = player.duration
+            info[MPMediaItemPropertyElapsedPlaybackTime] = player.currentTime
+        }
+        MPNowPlayingInfoCenter.default().nowPlayingInfo = info
+    }
+}
+
+extension SpeechTTSManager: AVAudioPlayerDelegate {
+    nonisolated func audioPlayerDidFinishPlaying(_ player: AVAudioPlayer, successfully flag: Bool) {
+        Task { @MainActor in
+            guard self.isActive, self.config.mode != .systemOffline else { return }
+            if self.currentSegmentIndex + 1 < self.segments.count {
+                self.playSegment(at: self.currentSegmentIndex + 1)
+            } else {
+                self.advanceToNextChapterIfPossible()
+            }
+        }
+    }
+}
+
+extension SpeechTTSManager: AVSpeechSynthesizerDelegate {
+    nonisolated func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didFinish utterance: AVSpeechUtterance) {
+        Task { @MainActor in
+            if self.isTestSpeakingSystemVoice {
+                self.isTestSpeakingSystemVoice = false
+                return
+            }
+            guard self.isActive, self.config.mode == .systemOffline else { return }
+            if self.currentSegmentIndex + 1 < self.segments.count {
+                self.playSegment(at: self.currentSegmentIndex + 1)
+            } else {
+                self.advanceToNextChapterIfPossible()
+            }
+        }
+    }
+}

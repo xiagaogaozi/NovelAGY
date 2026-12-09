@@ -150,8 +150,8 @@ struct ProjectConversationDrawer: View {
     @EnvironmentObject var theme: ThemeManager
 
     @Binding var isOpen: Bool
-    @ObservedObject private var keepAlive = BackgroundKeepAliveManager.shared
     @State private var isNewProjectSheetOpen = false
+    @State private var isAGYSettingsOpen = false
     @State private var newProjectName = ""
     @State private var projectPendingDelete: NovelProject?
     @State private var convPendingDelete: ConversationSummary?
@@ -176,12 +176,9 @@ struct ProjectConversationDrawer: View {
                 .buttonStyle(.plain)
 
                 Button {
-                    Task {
-                        await connection.connectAndBootstrap()
-                        await connection.refreshModels(force: true)
-                    }
+                    isAGYSettingsOpen = true
                 } label: {
-                    Image(systemName: "arrow.clockwise")
+                    Image(systemName: "gearshape")
                         .font(.system(size: 15, weight: .medium))
                         .foregroundColor(p.textSecondary)
                         .frame(width: 30, height: 30)
@@ -328,48 +325,13 @@ struct ProjectConversationDrawer: View {
                 }
             }
 
-            Divider().background(p.borderSubtle)
-
-            VStack(spacing: 10) {
-                Toggle(isOn: Binding(
-                    get: { keepAlive.isKeepAliveEnabled },
-                    set: { keepAlive.toggleKeepAlive($0) }
-                )) {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("防杀后台保活")
-                            .font(.caption.weight(.semibold))
-                            .foregroundColor(p.textPrimary)
-                        Text("定位保活并在锁屏同步进度")
-                            .font(.caption2)
-                            .foregroundColor(p.textSecondary)
-                    }
-                }
-                .tint(p.accent)
-
-                Divider().background(p.borderSubtle)
-
-                HStack {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(connection.serverHostName.isEmpty ? "已连接电脑" : connection.serverHostName)
-                            .font(.caption.weight(.semibold))
-                            .foregroundColor(p.textPrimary)
-                        Text(connection.pairing?.displayAddress ?? "")
-                            .font(.caption2)
-                            .foregroundColor(p.textSecondary)
-                    }
-                    Spacer()
-                    Button("断开") {
-                        connection.disconnectAndClear()
-                        isOpen = false
-                    }
-                    .font(.caption)
-                    .foregroundColor(p.danger)
-                }
-            }
-            .padding(14)
-            .background(p.bgSurface.ignoresSafeArea(edges: .bottom))
         }
         .background(p.bgSurface.ignoresSafeArea())
+        .sheet(isPresented: $isAGYSettingsOpen) {
+            AGYAppSettingsSheet(onDidDisconnect: {
+                isOpen = false
+            })
+        }
         .sheet(isPresented: $isNewProjectSheetOpen) {
             NavigationStack {
                 Form {
@@ -424,5 +386,138 @@ struct ProjectConversationDrawer: View {
         } message: { conv in
             Text("确定删除对话“\(conv.title)”吗？")
         }
+    }
+}
+
+/// AGY 专属独立设置页（与阅读页设置完全独立）：收纳防杀后台保活、主机信息、同步刷新与断开重扫
+struct AGYAppSettingsSheet: View {
+    @EnvironmentObject var connection: ConnectionManager
+    @EnvironmentObject var theme: ThemeManager
+    @Environment(\.dismiss) private var dismiss
+
+    @ObservedObject private var keepAlive = BackgroundKeepAliveManager.shared
+    @State private var isRefreshing = false
+    @State private var refreshHint: String?
+
+    let onDidDisconnect: () -> Void
+
+    var body: some View {
+        let p = theme.palette
+        NavigationStack {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 18) {
+                    // 后台保活区
+                    VStack(alignment: .leading, spacing: 10) {
+                        Label("后台运行与锁屏保活", systemImage: "bolt.shield")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundColor(p.textPrimary)
+
+                        Toggle(isOn: Binding(
+                            get: { keepAlive.isKeepAliveEnabled },
+                            set: { keepAlive.toggleKeepAlive($0) }
+                        )) {
+                            VStack(alignment: .leading, spacing: 3) {
+                                Text("防杀后台保活")
+                                    .font(.subheadline)
+                                    .foregroundColor(p.textPrimary)
+                                Text("开启定位保活并在 iOS 通知中心/锁屏持续同步电脑端生成进度")
+                                    .font(.caption2)
+                                    .foregroundColor(p.textSecondary)
+                            }
+                        }
+                        .tint(p.accent)
+                    }
+                    .padding(14)
+                    .background(p.bgSurface)
+                    .clipShape(RoundedRectangle(cornerRadius: 14))
+
+                    // 当前连接主机管理区
+                    VStack(alignment: .leading, spacing: 12) {
+                        Label("连接主机管理", systemImage: "desktopcomputer")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundColor(p.textPrimary)
+
+                        HStack(spacing: 10) {
+                            Circle()
+                                .fill(connection.isConnected ? Color.green : Color.orange)
+                                .frame(width: 9, height: 9)
+                            VStack(alignment: .leading, spacing: 3) {
+                                Text(connection.serverHostName.isEmpty ? "已连接主机" : connection.serverHostName)
+                                    .font(.subheadline.weight(.medium))
+                                    .foregroundColor(p.textPrimary)
+                                Text(connection.pairing?.displayAddress ?? "未配置地址")
+                                    .font(.caption)
+                                    .foregroundColor(p.textSecondary)
+                            }
+                            Spacer()
+                            Text(connection.isConnected ? "在线" : "重连中")
+                                .font(.caption2.weight(.semibold))
+                                .foregroundColor(connection.isConnected ? .green : .orange)
+                        }
+                        .padding(12)
+                        .background(p.bgElevated)
+                        .clipShape(RoundedRectangle(cornerRadius: 10))
+
+                        if let refreshHint {
+                            Text(refreshHint)
+                                .font(.caption)
+                                .foregroundColor(.green)
+                        }
+
+                        Button {
+                            isRefreshing = true
+                            refreshHint = nil
+                            Task {
+                                defer { isRefreshing = false }
+                                await connection.connectAndBootstrap()
+                                await connection.refreshModels(force: true)
+                                refreshHint = "已完成项目、对话与模型同步"
+                            }
+                        } label: {
+                            HStack {
+                                if isRefreshing { ProgressView().scaleEffect(0.8) }
+                                Label(isRefreshing ? "同步中..." : "同步刷新项目与模型", systemImage: "arrow.clockwise")
+                                    .font(.subheadline.weight(.medium))
+                            }
+                            .foregroundColor(p.textPrimary)
+                            .frame(maxWidth: .infinity)
+                            .frame(height: 42)
+                            .background(p.bgElevated)
+                            .clipShape(RoundedRectangle(cornerRadius: 10))
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(isRefreshing)
+
+                        Button {
+                            connection.disconnectAndClear()
+                            dismiss()
+                            onDidDisconnect()
+                        } label: {
+                            Label("断开连接并重新扫码", systemImage: "qrcode.viewfinder")
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundColor(p.danger)
+                                .frame(maxWidth: .infinity)
+                                .frame(height: 42)
+                                .background(p.danger.opacity(0.12))
+                                .clipShape(RoundedRectangle(cornerRadius: 10))
+                        }
+                        .buttonStyle(.plain)
+                    }
+                    .padding(14)
+                    .background(p.bgSurface)
+                    .clipShape(RoundedRectangle(cornerRadius: 14))
+                }
+                .padding(18)
+            }
+            .background(p.bgCanvas.ignoresSafeArea())
+            .navigationTitle("NovelAGY 设置")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("完成") { dismiss() }
+                }
+            }
+        }
+        .preferredColorScheme(theme.preferredColorScheme)
     }
 }

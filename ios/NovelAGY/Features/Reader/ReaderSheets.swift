@@ -1,4 +1,5 @@
 import SwiftUI
+import UniformTypeIdentifiers
 
 struct ManualEditSheet: View {
     @EnvironmentObject var theme: ThemeManager
@@ -567,6 +568,398 @@ struct FullTextSearchSheet: View {
                 }
             } catch {
                 statusMsg = "全局替换失败：\(error.localizedDescription)"
+            }
+        }
+    }
+}
+
+// MARK: - 阅读器专属设置页（朗读引擎、朗读控制、自动翻页）
+
+struct ReaderFunctionSettingsSheet: View {
+    @EnvironmentObject var theme: ThemeManager
+    @EnvironmentObject var tts: SpeechTTSManager
+    @Environment(\.dismiss) private var dismiss
+
+    let onStartReading: () -> Void
+    let onOpenEngineConfig: () -> Void
+
+    var body: some View {
+        let p = theme.palette
+        NavigationStack {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 18) {
+                    ttsSection(p: p)
+                    autoPageTurnSection(p: p)
+                }
+                .padding(18)
+            }
+            .background(p.bgCanvas.ignoresSafeArea())
+            .navigationTitle("阅读设置")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("完成") { dismiss() }
+                }
+            }
+        }
+        .presentationDetents([.medium, .large])
+        .preferredColorScheme(theme.preferredColorScheme)
+    }
+
+    @ViewBuilder
+    private func ttsSection(p: AntigravityPalette) -> some View {
+        VStack(alignment: .leading, spacing: 14) {
+            HStack {
+                Label("语音朗读", systemImage: "headphones")
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundColor(p.textPrimary)
+                Spacer()
+                Text(tts.config.mode.displayName)
+                    .font(.caption)
+                    .foregroundColor(p.accent)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 3)
+                    .background(p.accent.opacity(0.14))
+                    .clipShape(Capsule())
+            }
+
+            HStack(spacing: 10) {
+                Button {
+                    if tts.isActive {
+                        tts.togglePlayPause()
+                    } else {
+                        dismiss()
+                        onStartReading()
+                    }
+                } label: {
+                    Label(
+                        tts.isActive ? (tts.isPlaying ? "暂停朗读" : "继续朗读") : "开始朗读",
+                        systemImage: tts.isActive ? (tts.isPlaying ? "pause.fill" : "play.fill") : "play.fill"
+                    )
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundColor(.white)
+                    .frame(maxWidth: .infinity)
+                    .frame(height: 40)
+                    .background(p.accent)
+                    .clipShape(RoundedRectangle(cornerRadius: 10))
+                }
+                .buttonStyle(.plain)
+
+                if tts.isActive {
+                    Button {
+                        tts.stop()
+                    } label: {
+                        Label("关闭", systemImage: "stop.fill")
+                            .font(.subheadline.weight(.medium))
+                            .foregroundColor(p.danger)
+                            .padding(.horizontal, 14)
+                            .frame(height: 40)
+                            .background(p.bgElevated)
+                            .clipShape(RoundedRectangle(cornerRadius: 10))
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+
+            if tts.isActive {
+                HStack(spacing: 10) {
+                    Button { tts.previousSegment() } label: {
+                        Label("上一句", systemImage: "backward.end.fill")
+                            .font(.caption.weight(.medium))
+                            .foregroundColor(p.textPrimary)
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 8)
+                            .background(p.bgElevated)
+                            .clipShape(RoundedRectangle(cornerRadius: 8))
+                    }
+                    .buttonStyle(.plain)
+
+                    Button { tts.nextSegment() } label: {
+                        Label("下一句", systemImage: "forward.end.fill")
+                            .font(.caption.weight(.medium))
+                            .foregroundColor(p.textPrimary)
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 8)
+                            .background(p.bgElevated)
+                            .clipShape(RoundedRectangle(cornerRadius: 8))
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+
+            HStack {
+                Text("语速 \(String(format: "%.2fx", tts.config.speed))")
+                    .font(.caption)
+                    .foregroundColor(p.textSecondary)
+                    .frame(width: 78, alignment: .leading)
+                Slider(
+                    value: Binding(
+                        get: { tts.config.speed },
+                        set: { tts.updateSpeed($0) }
+                    ),
+                    in: 0.6...1.8,
+                    step: 0.05
+                )
+                .tint(p.accent)
+            }
+
+            VStack(alignment: .leading, spacing: 6) {
+                Text("定时关闭")
+                    .font(.caption)
+                    .foregroundColor(p.textSecondary)
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 8) {
+                        ForEach(TTSSleepTimerOption.allCases) { opt in
+                            let selected = (tts.sleepTimerOption == opt)
+                            Button {
+                                tts.setSleepTimer(opt)
+                            } label: {
+                                Text(opt.rawValue)
+                                    .font(.caption.weight(selected ? .semibold : .regular))
+                                    .foregroundColor(selected ? .white : p.textSecondary)
+                                    .padding(.horizontal, 10)
+                                    .padding(.vertical, 6)
+                                    .background(selected ? p.accent : p.bgElevated)
+                                    .clipShape(Capsule())
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                }
+            }
+
+            Button {
+                dismiss()
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) {
+                    onOpenEngineConfig()
+                }
+            } label: {
+                HStack {
+                    Image(systemName: "waveform.badge.magnifyingglass")
+                        .foregroundColor(p.accent)
+                    Text("配置朗读引擎（系统语音 / Fish Studio / 自建）")
+                        .font(.subheadline)
+                        .foregroundColor(p.textPrimary)
+                    Spacer()
+                    Image(systemName: "chevron.right")
+                        .font(.caption)
+                        .foregroundColor(p.textSecondary)
+                }
+                .padding(12)
+                .background(p.bgElevated)
+                .clipShape(RoundedRectangle(cornerRadius: 10))
+            }
+            .buttonStyle(.plain)
+        }
+        .padding(14)
+        .background(p.bgSurface)
+        .clipShape(RoundedRectangle(cornerRadius: 14))
+    }
+
+    @ViewBuilder
+    private func autoPageTurnSection(p: AntigravityPalette) -> some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Label("自动翻页", systemImage: "book.pages")
+                .font(.subheadline.weight(.semibold))
+                .foregroundColor(p.textPrimary)
+
+            Toggle(isOn: $theme.autoPageTurnEnabled) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("开启自动翻页")
+                        .font(.subheadline)
+                        .foregroundColor(p.textPrimary)
+                    Text("翻页模式下按设定秒数自动翻页并无缝跨章")
+                        .font(.caption2)
+                        .foregroundColor(p.textSecondary)
+                }
+            }
+            .tint(p.accent)
+
+            HStack {
+                Text("间隔 \(Int(theme.autoPageTurnInterval)) 秒")
+                    .font(.caption)
+                    .foregroundColor(p.textSecondary)
+                    .frame(width: 78, alignment: .leading)
+                Slider(value: $theme.autoPageTurnInterval, in: 3...30, step: 1)
+                    .tint(p.accent)
+            }
+        }
+        .padding(14)
+        .background(p.bgSurface)
+        .clipShape(RoundedRectangle(cornerRadius: 14))
+    }
+}
+
+// MARK: - 小说书架（支持实时搜索 + 上传本地 TXT / EPUB）
+
+struct BookshelfSheet: View {
+    @EnvironmentObject var connection: ConnectionManager
+    @EnvironmentObject var theme: ThemeManager
+    @Environment(\.dismiss) private var dismiss
+
+    let onSelect: (NovelProject) -> Void
+
+    @State private var searchText: String = ""
+    @State private var isImporterPresented = false
+    @State private var isImporting = false
+    @State private var importMessage: String?
+    @State private var isImportError = false
+
+    private var filteredProjects: [NovelProject] {
+        let q = searchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !q.isEmpty else { return connection.projects }
+        return connection.projects.filter { $0.name.lowercased().contains(q) }
+    }
+
+    private var allowedBookTypes: [UTType] {
+        var types: [UTType] = [.plainText]
+        if let epub = UTType(filenameExtension: "epub") {
+            types.append(epub)
+        }
+        types.append(.data)
+        return types
+    }
+
+    var body: some View {
+        let p = theme.palette
+        NavigationStack {
+            VStack(spacing: 0) {
+                // 书架顶部搜索框
+                HStack(spacing: 8) {
+                    Image(systemName: "magnifyingglass")
+                        .foregroundColor(p.textSecondary)
+                    TextField("搜索书架中的小说...", text: $searchText)
+                        .foregroundColor(p.textPrimary)
+                    if !searchText.isEmpty {
+                        Button { searchText = "" } label: {
+                            Image(systemName: "xmark.circle.fill")
+                                .foregroundColor(p.textSecondary)
+                        }
+                    }
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 9)
+                .background(p.bgElevated)
+                .clipShape(RoundedRectangle(cornerRadius: 10))
+                .padding(.horizontal, 16)
+                .padding(.top, 10)
+                .padding(.bottom, 8)
+
+                if isImporting {
+                    HStack(spacing: 8) {
+                        ProgressView().scaleEffect(0.8)
+                        Text("正在上传并解析分章，请稍候...")
+                            .font(.caption)
+                            .foregroundColor(p.textSecondary)
+                    }
+                    .padding(.vertical, 6)
+                } else if let importMessage {
+                    Text(importMessage)
+                        .font(.caption)
+                        .foregroundColor(isImportError ? p.danger : .green)
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 6)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+
+                if filteredProjects.isEmpty {
+                    VStack(spacing: 10) {
+                        Spacer()
+                        Image(systemName: searchText.isEmpty ? "books.vertical" : "magnifyingglass")
+                            .font(.title2)
+                            .foregroundColor(p.textSecondary)
+                        Text(searchText.isEmpty ? "书架为空，点击右上角上传本地 TXT 或 EPUB" : "未找到匹配「\(searchText)」的小说")
+                            .font(.subheadline)
+                            .foregroundColor(p.textSecondary)
+                            .multilineTextAlignment(.center)
+                            .padding(.horizontal, 24)
+                        Spacer()
+                    }
+                } else {
+                    List(filteredProjects) { proj in
+                        Button {
+                            onSelect(proj)
+                            dismiss()
+                        } label: {
+                            HStack {
+                                VStack(alignment: .leading, spacing: 4) {
+                                    Text(proj.name)
+                                        .font(.headline)
+                                        .foregroundColor(p.textPrimary)
+                                    Text("共 \(proj.chapterCount) 章")
+                                        .font(.caption)
+                                        .foregroundColor(p.textSecondary)
+                                }
+                                Spacer()
+                                if proj.id == connection.selectedProjectId {
+                                    Image(systemName: "checkmark.circle.fill")
+                                        .foregroundColor(p.accent)
+                                }
+                            }
+                        }
+                        .listRowBackground(p.bgSurface)
+                    }
+                    .scrollContentBackground(.hidden)
+                }
+            }
+            .background(p.bgCanvas.ignoresSafeArea())
+            .navigationTitle("小说书架")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("关闭") { dismiss() }
+                }
+                ToolbarItem(placement: .primaryAction) {
+                    Button {
+                        isImporterPresented = true
+                    } label: {
+                        Label("上传", systemImage: "doc.badge.plus")
+                    }
+                    .disabled(isImporting)
+                }
+            }
+            .fileImporter(
+                isPresented: $isImporterPresented,
+                allowedContentTypes: allowedBookTypes,
+                allowsMultipleSelection: false
+            ) { result in
+                handleFileImport(result)
+            }
+        }
+        .preferredColorScheme(theme.preferredColorScheme)
+    }
+
+    private func handleFileImport(_ result: Result<[URL], Error>) {
+        switch result {
+        case .failure(let err):
+            importMessage = "选择文件失败：\(err.localizedDescription)"
+            isImportError = true
+        case .success(let urls):
+            guard let url = urls.first else { return }
+            let ext = url.pathExtension.lowercased()
+            guard ext == "txt" || ext == "epub" else {
+                importMessage = "仅支持上传 .txt 或 .epub 格式文件"
+                isImportError = true
+                return
+            }
+            isImporting = true
+            importMessage = nil
+            isImportError = false
+            Task {
+                defer { isImporting = false }
+                let accessed = url.startAccessingSecurityScopedResource()
+                defer { if accessed { url.stopAccessingSecurityScopedResource() } }
+                do {
+                    let data = try Data(contentsOf: url)
+                    let res = try await connection.importBook(fileName: url.lastPathComponent, data: data)
+                    importMessage = "已导入《\(res.project.name)》，共 \(res.importedChapters) 章"
+                    isImportError = false
+                    onSelect(res.project)
+                    dismiss()
+                } catch {
+                    importMessage = "导入失败：\(error.localizedDescription)"
+                    isImportError = true
+                }
             }
         }
     }

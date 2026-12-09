@@ -5,8 +5,14 @@ from __future__ import annotations
 import re
 import time
 from dataclasses import dataclass
+from html.parser import HTMLParser
+import io
+import posixpath
 from pathlib import Path
 from typing import Iterable
+from urllib.parse import unquote
+import xml.etree.ElementTree as ET
+import zipfile
 
 
 CHAPTER_DIR_CANDIDATES = ("正文", "chapters", "Chapters")
@@ -16,6 +22,15 @@ META_DIR_NAME = ".novelagy"
 ATTACHMENTS_DIR_NAME = "attachments"
 
 _NUM_PREFIX_RE = re.compile(r"(\d+)")
+_IMPORTED_ORDER_PREFIX_RE = re.compile(r"^(\d{4})_(.+)$")
+_TXT_CHAPTER_HEADING_RE = re.compile(
+    r"^\s*(?:"
+    r"第[零〇一二两三四五六七八九十百千万\d]+[章节回卷集部篇](?:[\s：:·\-—]+[^\n]{0,45})?"
+    r"|(?:序章|序言|楔子|引子|前言|后记|尾声|终章|番外)(?:[\s：:·\-—]*[^\n]{0,35})?"
+    r"|(?:Chapter|CHAPTER)\s+\d+(?:[\s:：\-—]+[^\n]{0,50})?"
+    r")\s*$"
+)
+_ILLEGAL_FILENAME_RE = re.compile(r'[\\/:*?"<>|\x00-\x1f]+')
 _CN_DIGITS = {
     "零": 0,
     "〇": 0,
@@ -58,8 +73,11 @@ def _cn_to_int(s: str) -> int | None:
 
 
 def natural_chapter_sort_key(path: Path) -> tuple[int, int, str]:
-    """按章回序号优先的自然排序键，兼容 `001_xxx.txt` 与 `第十二章 xxx.txt`。"""
+    """按章回序号优先的自然排序键，兼容导入的四位序号前缀、`001_xxx.txt` 与 `第十二章 xxx.txt`。"""
     stem = path.stem
+    imp_match = _IMPORTED_ORDER_PREFIX_RE.match(stem)
+    if imp_match:
+        return (-1, int(imp_match.group(1)), stem)
     cn_match = _CN_CHAPTER_RE.search(stem)
     if cn_match:
         num = _cn_to_int(cn_match.group(1))
@@ -71,15 +89,316 @@ def natural_chapter_sort_key(path: Path) -> tuple[int, int, str]:
     return (2, 0, stem)
 
 
-def read_text_auto_encoding(path: Path) -> str:
-    """自动兼容 UTF-8 / UTF-8-BOM / GB18030 读取本地 TXT。"""
-    raw = path.read_bytes()
+def display_chapter_title(path: Path) -> str:
+    """展示章节标题：若是导入生成的 `0001_章节名` 则隐藏前导序号。"""
+    stem = path.stem
+    m = _IMPORTED_ORDER_PREFIX_RE.match(stem)
+    return m.group(2).strip() if m else stem
+
+
+def decode_text_bytes(raw: bytes) -> str:
+    """自动兼容 UTF-8-BOM / UTF-8 / GB18030 / UTF-16 解码文本字节。"""
+    if raw.startswith((b"\xff\xfe", b"\xfe\xff")):
+        try:
+            return raw.decode("utf-16")
+        except UnicodeDecodeError:
+            pass
     for encoding in ("utf-8-sig", "utf-8", "gb18030"):
         try:
             return raw.decode(encoding)
         except UnicodeDecodeError:
             continue
     return raw.decode("utf-8", errors="replace")
+
+
+def read_text_auto_encoding(path: Path) -> str:
+    """自动兼容 UTF-8 / UTF-8-BOM / GB18030 读取本地 TXT。"""
+    return decode_text_bytes(path.read_bytes())
+
+
+def _sanitize_name(raw: str, fallback: str = "未命名", max_len: int = 60) -> str:
+    cleaned = _ILLEGAL_FILENAME_RE.sub(" ", raw or "").strip().strip(".")
+    cleaned = re.sub(r"\s+", " ", cleaned)
+    if len(cleaned) > max_len:
+        cleaned = cleaned[:max_len].strip()
+    return cleaned or fallback
+
+
+def _split_txt_into_chapters(text: str, default_title: str) -> list[tuple[str, str]]:
+    """将整本 TXT 智能分章；无章回标题的长文本按自然段约 4000 字切片。"""
+    normalized = text.replace("\r\n", "\n").replace("\r", "\n")
+    lines = normalized.split("\n")
+
+    matches: list[tuple[int, str]] = []
+    for idx, line in enumerate(lines):
+        stripped = line.strip()
+        if not stripped or len(stripped) > 60:
+            continue
+        if _TXT_CHAPTER_HEADING_RE.match(stripped):
+            matches.append((idx, stripped))
+
+    chapters: list[tuple[str, str]] = []
+    if len(matches) >= 2 or (len(matches) == 1 and len(normalized) < 12000):
+        first_idx = matches[0][0]
+        preface = "\n".join(lines[:first_idx]).strip()
+        if len(preface) >= 20:
+            chapters.append(("序言", preface))
+        for i, (line_idx, title) in enumerate(matches):
+            end_idx = matches[i + 1][0] if i + 1 < len(matches) else len(lines)
+            body = "\n".join(lines[line_idx + 1 : end_idx]).strip()
+            if not body:
+                body = title
+            chapters.append((title, body))
+        if chapters:
+            return chapters
+
+    trimmed = normalized.strip()
+    if not trimmed:
+        return []
+    if len(trimmed) <= 5000:
+        return [(default_title, trimmed)]
+
+    # 无明显章回标题的长文本：按自然段每 ~4000 字切分
+    chunks: list[tuple[str, str]] = []
+    buf: list[str] = []
+    buf_len = 0
+    part_no = 1
+    for line in lines:
+        buf.append(line)
+        buf_len += len(line) + 1
+        if buf_len >= 4000 and not line.strip():
+            body = "\n".join(buf).strip()
+            if body:
+                chunks.append((f"第{part_no}节", body))
+                part_no += 1
+            buf = []
+            buf_len = 0
+    rest = "\n".join(buf).strip()
+    if rest:
+        chunks.append((f"第{part_no}节", rest))
+    return chunks
+
+
+class _EpubHtmlExtractor(HTMLParser):
+    """从 EPUB XHTML 中提取保留段落结构的纯文本与首个标题。"""
+
+    _BLOCK_TAGS = frozenset({"p", "div", "br", "li", "tr", "blockquote", "h1", "h2", "h3", "h4", "h5", "h6", "section"})
+    _SKIP_TAGS = frozenset({"script", "style", "head", "title"})
+    _HEADING_TAGS = frozenset({"h1", "h2", "h3"})
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self._skip_depth = 0
+        self._in_heading = False
+        self._heading_buf: list[str] = []
+        self.first_heading: str = ""
+        self._parts: list[str] = []
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        t = tag.lower()
+        if t in self._SKIP_TAGS:
+            self._skip_depth += 1
+            return
+        if self._skip_depth > 0:
+            return
+        if t in self._HEADING_TAGS and not self.first_heading:
+            self._in_heading = True
+            self._heading_buf = []
+        if t == "br":
+            self._parts.append("\n")
+
+    def handle_endtag(self, tag: str) -> None:
+        t = tag.lower()
+        if t in self._SKIP_TAGS:
+            self._skip_depth = max(0, self._skip_depth - 1)
+            return
+        if self._skip_depth > 0:
+            return
+        if t in self._HEADING_TAGS and self._in_heading:
+            self._in_heading = False
+            candidate = re.sub(r"\s+", " ", "".join(self._heading_buf)).strip()
+            if candidate and len(candidate) <= 60:
+                self.first_heading = candidate
+        if t in self._BLOCK_TAGS:
+            self._parts.append("\n")
+
+    def handle_data(self, data: str) -> None:
+        if self._skip_depth > 0:
+            return
+        if self._in_heading:
+            self._heading_buf.append(data)
+        self._parts.append(data)
+
+    def get_text(self) -> str:
+        raw = "".join(self._parts)
+        lines = [line.strip() for line in raw.replace("\r\n", "\n").split("\n")]
+        cleaned: list[str] = []
+        for line in lines:
+            if line:
+                cleaned.append(line)
+        return "\n\n".join(cleaned)
+
+
+def _xml_local_name(tag: str) -> str:
+    return tag.rsplit("}", 1)[-1] if "}" in tag else tag
+
+
+def _parse_epub_bytes(data: bytes, fallback_title: str) -> tuple[str, list[tuple[str, str]]]:
+    """使用 Python 标准库解析 EPUB 电子书，返回 (书名, [(章节标题, 正文), ...])。"""
+    try:
+        zf = zipfile.ZipFile(io.BytesIO(data), "r")
+    except zipfile.BadZipFile as exc:
+        raise NovelStoreError("EPUB 文件损坏或格式不正确") from exc
+
+    with zf:
+        names = set(zf.namelist())
+
+        def read_entry(path: str) -> bytes | None:
+            norm = posixpath.normpath(unquote(path)).lstrip("/")
+            if norm in names:
+                return zf.read(norm)
+            return None
+
+        # 1. 定位 OPF 路径
+        opf_path: str | None = None
+        container_raw = read_entry("META-INF/container.xml")
+        if container_raw:
+            try:
+                root = ET.fromstring(container_raw)
+                for el in root.iter():
+                    if _xml_local_name(el.tag) == "rootfile" and el.attrib.get("full-path"):
+                        opf_path = el.attrib["full-path"]
+                        break
+            except ET.ParseError:
+                pass
+        if not opf_path:
+            for name in sorted(names):
+                if name.lower().endswith(".opf"):
+                    opf_path = name
+                    break
+        if not opf_path:
+            raise NovelStoreError("EPUB 缺少 OPF 清单文件")
+
+        opf_raw = read_entry(opf_path)
+        if not opf_raw:
+            raise NovelStoreError("无法读取 EPUB 清单文件")
+        try:
+            opf_root = ET.fromstring(opf_raw)
+        except ET.ParseError as exc:
+            raise NovelStoreError("EPUB 清单 XML 解析失败") from exc
+
+        opf_dir = posixpath.dirname(opf_path)
+
+        def resolve_rel(base_dir: str, href: str) -> str:
+            clean_href = href.split("#", 1)[0]
+            joined = posixpath.join(base_dir, clean_href) if base_dir else clean_href
+            return posixpath.normpath(unquote(joined)).lstrip("/")
+
+        book_title = ""
+        manifest: dict[str, tuple[str, str, str]] = {}  # id -> (resolved_path, media_type, properties)
+        spine_ids: list[str] = []
+        toc_id: str | None = None
+
+        for el in opf_root.iter():
+            lname = _xml_local_name(el.tag)
+            if lname == "title" and not book_title and el.text and el.text.strip():
+                book_title = el.text.strip()
+            elif lname == "item":
+                item_id = el.attrib.get("id", "")
+                href = el.attrib.get("href", "")
+                mtype = el.attrib.get("media-type", "")
+                props = el.attrib.get("properties", "")
+                if item_id and href:
+                    manifest[item_id] = (resolve_rel(opf_dir, href), mtype, props)
+            elif lname == "spine":
+                toc_id = el.attrib.get("toc")
+            elif lname == "itemref":
+                idref = el.attrib.get("idref", "")
+                if idref:
+                    spine_ids.append(idref)
+
+        # 2. 解析目录标题映射（优先 toc.ncx，其次 EPUB3 nav）
+        toc_titles: dict[str, str] = {}
+        ncx_path: str | None = None
+        if toc_id and toc_id in manifest:
+            ncx_path = manifest[toc_id][0]
+        else:
+            for resolved, mtype, _ in manifest.values():
+                if "dtbncx" in mtype or resolved.lower().endswith(".ncx"):
+                    ncx_path = resolved
+                    break
+
+        if ncx_path:
+            ncx_raw = read_entry(ncx_path)
+            if ncx_raw:
+                try:
+                    ncx_root = ET.fromstring(ncx_raw)
+                    ncx_dir = posixpath.dirname(ncx_path)
+                    for el in ncx_root.iter():
+                        if _xml_local_name(el.tag) == "navPoint":
+                            label_text = ""
+                            src_href = ""
+                            for child in el:
+                                cn = _xml_local_name(child.tag)
+                                if cn == "navLabel":
+                                    for t in child.iter():
+                                        if _xml_local_name(t.tag) == "text" and t.text:
+                                            label_text = t.text.strip()
+                                            break
+                                elif cn == "content":
+                                    src_href = child.attrib.get("src", "")
+                            if label_text and src_href:
+                                target = resolve_rel(ncx_dir, src_href)
+                                toc_titles.setdefault(target, label_text)
+                except ET.ParseError:
+                    pass
+
+        if not toc_titles:
+            for resolved, _, props in manifest.values():
+                if "nav" in props.split():
+                    nav_raw = read_entry(resolved)
+                    if nav_raw:
+                        nav_dir = posixpath.dirname(resolved)
+                        nav_text = decode_text_bytes(nav_raw)
+                        for href_m, label_m in re.findall(r'<a[^>]+href=["\']([^"\']+)["\'][^>]*>(.*?)</a>', nav_text, flags=re.I | re.S):
+                            clean_label = re.sub(r"<[^>]+>", "", label_m).strip()
+                            if clean_label:
+                                toc_titles.setdefault(resolve_rel(nav_dir, href_m), clean_label)
+                    break
+
+        # 3. 按 spine 顺序提取正文
+        chapters: list[tuple[str, str]] = []
+        ordered_paths: list[str] = []
+        if spine_ids:
+            for sid in spine_ids:
+                item = manifest.get(sid)
+                if item:
+                    ordered_paths.append(item[0])
+        else:
+            for resolved, mtype, _ in manifest.values():
+                if "html" in mtype or resolved.lower().endswith((".xhtml", ".html", ".htm")):
+                    ordered_paths.append(resolved)
+
+        for idx, entry_path in enumerate(ordered_paths, start=1):
+            raw = read_entry(entry_path)
+            if not raw:
+                continue
+            html_str = decode_text_bytes(raw)
+            extractor = _EpubHtmlExtractor()
+            extractor.feed(html_str)
+            extractor.close()
+            body = extractor.get_text()
+            if len(body.strip()) < 15:
+                continue
+            title = toc_titles.get(entry_path) or extractor.first_heading or f"第{idx}章"
+            # 如果正文第一行与标题重复则去掉重复行，避免重复显示两行标题
+            lines = body.split("\n\n")
+            if len(lines) > 1 and lines[0].strip() == title.strip():
+                body = "\n\n".join(lines[1:]).strip()
+            chapters.append((title, body))
+
+        final_title = _sanitize_name(book_title, fallback=fallback_title)
+        return final_title, chapters
 
 
 @dataclass
@@ -221,7 +540,7 @@ class NovelStore:
             result.append(
                 ChapterInfo(
                     id=rel,
-                    title=f.stem,
+                    title=display_chapter_title(f),
                     rel_path=rel,
                     char_count=len(text),
                     updated_at=f.stat().st_mtime,
@@ -245,7 +564,7 @@ class NovelStore:
         content = read_text_auto_encoding(path)
         info = ChapterInfo(
             id=chapter_id,
-            title=path.stem,
+            title=display_chapter_title(path),
             rel_path=chapter_id,
             char_count=len(content),
             updated_at=path.stat().st_mtime,
@@ -257,7 +576,7 @@ class NovelStore:
         path.write_text(content, encoding="utf-8")
         return ChapterInfo(
             id=chapter_id,
-            title=path.stem,
+            title=display_chapter_title(path),
             rel_path=chapter_id,
             char_count=len(content),
             updated_at=path.stat().st_mtime,
@@ -307,12 +626,53 @@ class NovelStore:
         path.write_text(updated, encoding="utf-8")
         info = ChapterInfo(
             id=chapter_id,
-            title=path.stem,
+            title=display_chapter_title(path),
             rel_path=chapter_id,
             char_count=len(updated),
             updated_at=path.stat().st_mtime,
         )
         return info, updated
+
+    def import_book(self, filename: str, data: bytes, book_name: str | None = None) -> tuple[ProjectInfo, int]:
+        """导入本地 TXT 或 EPUB 电子书，自动解析分章并创建标准小说项目目录。"""
+        if not data:
+            raise NovelStoreError("上传的文件为空")
+        safe_filename = Path(filename or "导入小说.txt").name
+        suffix = Path(safe_filename).suffix.lower()
+        fallback_title = _sanitize_name(Path(safe_filename).stem, fallback="导入小说")
+
+        if suffix == ".txt":
+            text = decode_text_bytes(data)
+            parsed_title = _sanitize_name(book_name, fallback=fallback_title) if book_name else fallback_title
+            chapters = _split_txt_into_chapters(text, default_title=parsed_title)
+        elif suffix == ".epub":
+            epub_title, chapters = _parse_epub_bytes(data, fallback_title=fallback_title)
+            parsed_title = _sanitize_name(book_name, fallback=epub_title) if book_name else epub_title
+        else:
+            raise NovelStoreError("仅支持上传 .txt 或 .epub 格式的小说文件")
+
+        if not chapters:
+            raise NovelStoreError("未在文件中解析到有效正文内容")
+
+        # 避免覆盖已有同名书籍，自动追加序号
+        candidate = parsed_title
+        if candidate in self.ignored_dirs or candidate.startswith("."):
+            candidate = f"书籍_{candidate}"
+        suffix_idx = 2
+        while (self.root / candidate).exists():
+            candidate = f"{parsed_title} ({suffix_idx})"
+            suffix_idx += 1
+
+        proj = self.create_project(candidate)
+        chapters_dir = proj.path / "正文"
+        for idx, (ch_title, ch_body) in enumerate(chapters, start=1):
+            safe_ch_title = _sanitize_name(ch_title, fallback=f"第{idx}章", max_len=50)
+            file_path = chapters_dir / f"{idx:04d}_{safe_ch_title}.txt"
+            file_path.write_text(ch_body, encoding="utf-8")
+
+        proj.chapter_count = len(chapters)
+        proj.updated_at = time.time()
+        return proj, len(chapters)
 
     def search_project(self, project_id: str, query: str, max_results: int = 300) -> list[dict[str, object]]:
         """在整本小说所有章节中搜索关键词，返回命中章节、归一化字符偏移与上下文片段。"""

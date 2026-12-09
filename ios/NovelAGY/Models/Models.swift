@@ -242,3 +242,100 @@ struct SavedReadingPosition: Equatable {
     let chapterId: String
     let charOffset: Int
 }
+
+struct ImportedBookResponse: Codable {
+    let project: NovelProject
+    let importedChapters: Int
+
+    enum CodingKeys: String, CodingKey {
+        case project
+        case importedChapters = "imported_chapters"
+    }
+}
+
+// MARK: - 朗读引擎配置模型（支持系统离线语音 / Fish Studio 官方 / 自建 Fish Speech）
+
+enum TTSProviderMode: String, Codable, CaseIterable, Identifiable {
+    case systemOffline = "system_offline"
+    case fishOfficial = "fish_official"
+    case fishSelfHosted = "fish_self_hosted"
+
+    var id: String { rawValue }
+
+    var displayName: String {
+        switch self {
+        case .systemOffline: return "系统语音"
+        case .fishOfficial: return "Fish 官方"
+        case .fishSelfHosted: return "自建接口"
+        }
+    }
+}
+
+struct TTSVoicePreset: Codable, Identifiable, Hashable {
+    let id: String
+    var name: String
+    var referenceId: String
+    var model: String
+
+    init(id: String = UUID().uuidString, name: String, referenceId: String, model: String = "s3-pro") {
+        self.id = id
+        self.name = name
+        self.referenceId = referenceId
+        self.model = model
+    }
+}
+
+struct TTSConfig: Codable, Equatable {
+    var mode: TTSProviderMode
+    var systemVoiceIdentifier: String
+    var officialBaseURL: String
+    var selfHostedBaseURL: String
+    var officialModel: String
+    var referenceId: String
+    var format: String
+    var speed: Double
+    var volume: Double
+    var normalizeLoudness: Bool
+    var temperature: Double
+    var topP: Double
+    var presets: [TTSVoicePreset]
+
+    static let defaultModels: [String] = ["s3-pro", "s2-pro", "s1", "speech-1.6", "speech-1.5"]
+
+    static let `default` = TTSConfig(
+        mode: .systemOffline,
+        systemVoiceIdentifier: "",
+        officialBaseURL: "https://api.fish.audio",
+        selfHostedBaseURL: "",
+        officialModel: "s3-pro",
+        referenceId: "",
+        format: "mp3",
+        speed: 1.0,
+        volume: 0.0,
+        normalizeLoudness: true,
+        temperature: 0.7,
+        topP: 0.7,
+        presets: []
+    )
+
+    var activeEndpointURL: URL? {
+        let raw = (mode == .fishOfficial ? officialBaseURL : selfHostedBaseURL)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !raw.isEmpty else { return nil }
+        let trimmed = raw.hasSuffix("/") ? String(raw.dropLast()) : raw
+        if trimmed.lowercased().hasSuffix("/v1/tts") {
+            return URL(string: trimmed)
+        }
+        return URL(string: trimmed + "/v1/tts")
+    }
+
+    var activeReferencesListURL: URL? {
+        let raw = officialBaseURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !raw.isEmpty else { return nil }
+        var base = raw.hasSuffix("/") ? String(raw.dropLast()) : raw
+        if base.lowercased().hasSuffix("/v1/tts") {
+            base = String(base.dropLast("/v1/tts".count))
+        }
+        return URL(string: base + "/model?self=true&page_size=50")
+    }
+}

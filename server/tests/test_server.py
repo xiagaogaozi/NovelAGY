@@ -351,3 +351,118 @@ def test_acp_session_not_found_auto_recovery(tmp_path: Path) -> None:
     events2 = asyncio.run(run2())
     assert [e.type for e in events2] == ["text_delta", "done"]
     assert events2[-1].data["agy_conversation_id"] == "persisted-uuid"
+
+
+def test_import_txt_and_epub_book(tmp_path: Path) -> None:
+    """验证通过 API 上传本地 GB18030 TXT 与标准 EPUB 电子书能正确解析分章、保持顺序且防重名。"""
+    import io
+    import zipfile
+
+    cfg = ServerConfig(novels_root=tmp_path, pairing_token="tok-import")
+    app = create_app(cfg, backend=_MockAgentBackend())
+    client = TestClient(app)
+    headers = {"Authorization": "Bearer tok-import"}
+
+    # 1. 上传 GB18030 编码的多章节 TXT（含前言 + 序章 + 第一章 + 第二章）
+    txt_content = (
+        "这是一段长度超过二十个字的开篇内容简介，用于测试序言保留逻辑。\n\n"
+        "序章 风起云涌\n"
+        "黑云压城，少年站在雨夜屋檐下。\n\n"
+        "第一章 初入江湖\n"
+        "清晨的露水打湿了青石板路。\n\n"
+        "第二章 夜探古寺\n"
+        "残月如钩，庙门吱呀一声被推开。\n"
+    ).encode("gb18030")
+    resp_txt = client.post(
+        "/api/projects/import",
+        files={"file": ("雪中剑行.txt", txt_content, "text/plain")},
+        headers=headers,
+    )
+    assert resp_txt.status_code == 200
+    body_txt = resp_txt.json()
+    assert body_txt["project"]["name"] == "雪中剑行"
+    assert body_txt["imported_chapters"] == 4
+
+    ch_list = client.get("/api/projects/雪中剑行/chapters", headers=headers).json()["chapters"]
+    assert [c["title"] for c in ch_list] == ["序言", "序章 风起云涌", "第一章 初入江湖", "第二章 夜探古寺"]
+    ch2_content = client.get(
+        "/api/projects/雪中剑行/chapters/content",
+        params={"chapter_id": ch_list[2]["id"]},
+        headers=headers,
+    ).json()["chapter"]["content"]
+    assert "青石板路" in ch2_content
+
+    # 再次同名上传应自动防覆盖重命名
+    resp_dup = client.post(
+        "/api/projects/import",
+        files={"file": ("雪中剑行.txt", txt_content, "text/plain")},
+        headers=headers,
+    )
+    assert resp_dup.status_code == 200
+    assert resp_dup.json()["project"]["name"] == "雪中剑行 (2)"
+
+    # 2. 构造标准最小 EPUB 上传验证
+    epub_buf = io.BytesIO()
+    with zipfile.ZipFile(epub_buf, "w") as zf:
+        zf.writestr(
+            "META-INF/container.xml",
+            '<?xml version="1.0"?><container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">'
+            '<rootfiles><rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/></rootfiles>'
+            "</container>",
+        )
+        zf.writestr(
+            "OEBPS/content.opf",
+            '<?xml version="1.0" encoding="utf-8"?>'
+            '<package xmlns="http://www.idpf.org/2007/opf" version="2.0">'
+            '<metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:title>星海漂流记</dc:title></metadata>'
+            "<manifest>"
+            '<item id="ncx" href="toc.ncx" media-type="application/x-dtbncx+xml"/>'
+            '<item id="c1" href="ch1.xhtml" media-type="application/xhtml+xml"/>'
+            '<item id="c2" href="ch2.xhtml" media-type="application/xhtml+xml"/>'
+            "</manifest>"
+            '<spine toc="ncx"><itemref idref="c1"/><itemref idref="c2"/></spine>'
+            "</package>",
+        )
+        zf.writestr(
+            "OEBPS/toc.ncx",
+            '<?xml version="1.0" encoding="utf-8"?><ncx xmlns="http://www.daisy.org/z3986/2005/ncx/">'
+            "<navMap>"
+            '<navPoint id="p1"><navLabel><text>启程之前</text></navLabel><content src="ch1.xhtml"/></navPoint>'
+            '<navPoint id="p2"><navLabel><text>穿越星门</text></navLabel><content src="ch2.xhtml"/></navPoint>'
+            "</navMap></ncx>",
+        )
+        zf.writestr(
+            "OEBPS/ch1.xhtml",
+            "<html><head><title>1</title><style>p{color:red}</style></head><body>"
+            "<h1>启程之前</h1><p>飞船引擎发出了低沉的轰鸣声，远方星云闪烁着幽蓝光芒。</p></body></html>",
+        )
+        zf.writestr(
+            "OEBPS/ch2.xhtml",
+            "<html><body><h1>穿越星门</h1><p>跃迁倒计时归零，舱窗外的星光瞬间拉成了银色的长线。</p></body></html>",
+        )
+
+    resp_epub = client.post(
+        "/api/projects/import",
+        files={"file": ("star.epub", epub_buf.getvalue(), "application/epub+zip")},
+        headers=headers,
+    )
+    assert resp_epub.status_code == 200
+    body_epub = resp_epub.json()
+    assert body_epub["project"]["name"] == "星海漂流记"
+    assert body_epub["imported_chapters"] == 2
+    epub_chs = client.get("/api/projects/星海漂流记/chapters", headers=headers).json()["chapters"]
+    assert [c["title"] for c in epub_chs] == ["启程之前", "穿越星门"]
+    c1_text = client.get(
+        "/api/projects/星海漂流记/chapters/content",
+        params={"chapter_id": epub_chs[0]["id"]},
+        headers=headers,
+    ).json()["chapter"]["content"]
+    assert "飞船引擎" in c1_text and "color:red" not in c1_text
+
+    # 3. 拒绝非法格式
+    resp_bad = client.post(
+        "/api/projects/import",
+        files={"file": ("notes.pdf", b"%PDF-1.4", "application/pdf")},
+        headers=headers,
+    )
+    assert resp_bad.status_code == 400

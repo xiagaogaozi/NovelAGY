@@ -370,6 +370,31 @@ def create_app(config: ServerConfig | None = None, backend: Any | None = None) -
             }
         }
 
+    @app.post("/api/projects/import", dependencies=[Depends(verify_token)])
+    async def import_book_project(
+        file: UploadFile = File(...),
+        name: str | None = Query(default=None),
+    ) -> dict[str, Any]:
+        """上传本地 TXT 或 EPUB 电子书，自动解析分章并生成新小说项目。"""
+        data = await file.read()
+        if len(data) > 80 * 1024 * 1024:
+            raise HTTPException(status_code=413, detail="文件过大，单个小说文件上限为 80MB")
+        try:
+            p, imported_chapters = store.import_book(file.filename or "导入小说.txt", data, book_name=name)
+        except NovelStoreError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return {
+            "project": {
+                "id": p.id,
+                "name": p.name,
+                "chapter_count": p.chapter_count,
+                "has_lore_dir": p.has_lore_dir,
+                "has_style_dir": p.has_style_dir,
+                "updated_at": p.updated_at,
+            },
+            "imported_chapters": imported_chapters,
+        }
+
     @app.delete("/api/projects/{project_id}", dependencies=[Depends(verify_token)])
     async def delete_project(project_id: str) -> dict[str, Any]:
         try:

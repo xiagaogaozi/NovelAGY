@@ -106,6 +106,12 @@ final class ThemeManager: ObservableObject {
     @Published var pageTransition: PageTransitionMode {
         didSet { UserDefaults.standard.set(pageTransition.rawValue, forKey: "novelagy.pageTransition") }
     }
+    @Published var autoPageTurnEnabled: Bool {
+        didSet { UserDefaults.standard.set(autoPageTurnEnabled, forKey: "novelagy.autoPageTurnEnabled") }
+    }
+    @Published var autoPageTurnInterval: Double {
+        didSet { UserDefaults.standard.set(autoPageTurnInterval, forKey: "novelagy.autoPageTurnInterval") }
+    }
 
     init() {
         let savedMode = UserDefaults.standard.string(forKey: "novelagy.themeMode") ?? AppColorSchemeMode.dark.rawValue
@@ -130,6 +136,10 @@ final class ThemeManager: ObservableObject {
 
         let savedTrans = UserDefaults.standard.string(forKey: "novelagy.pageTransition") ?? PageTransitionMode.curl.rawValue
         self.pageTransition = PageTransitionMode(rawValue: savedTrans) ?? .curl
+
+        self.autoPageTurnEnabled = UserDefaults.standard.bool(forKey: "novelagy.autoPageTurnEnabled")
+        let savedAutoSec = UserDefaults.standard.double(forKey: "novelagy.autoPageTurnInterval")
+        self.autoPageTurnInterval = savedAutoSec >= 3 ? min(30, savedAutoSec) : 8.0
     }
 
     var typographySignature: String {
