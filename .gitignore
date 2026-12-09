@@ -3,6 +3,7 @@ __pycache__/
 .pytest_cache/
 server/.pairing_token
 server/.colab_config.json
+server/.drama3_assets/
 server/.venv/
 novels/*
 !novels/.gitkeep

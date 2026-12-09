@@ -3,16 +3,26 @@
 from __future__ import annotations
 
 import asyncio
+import base64
+import hashlib
 import json
 import os
 import re
 import subprocess
 import time
+import uuid
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 import httpx
+
+
+def _strip_xssi(text: str) -> Any:
+    s = (text or "").strip()
+    if s.startswith(")]}'"):
+        s = s[s.find("\n") + 1 :] if "\n" in s else s[4:]
+    return json.loads(s.strip())
 
 
 # 常见 Colab GPU 每小时参考计算单元消耗（用于实时估算本次开销）
@@ -61,6 +71,10 @@ class ColabController:
         self.power = ColabPowerState()
         self._op_lock = asyncio.Lock()
         self._start_task: asyncio.Task[Any] | None = None
+        self._keepalive_task: asyncio.Task[Any] | None = None
+        self._active_endpoint: str = ""
+        self._proxy_url: str = ""
+        self._proxy_token: str = ""
         # 保持运行期的持久化 Playwright 句柄，避免 Pro+ 关闭浏览器后断连
         self._pw_manager: Any = None
         self._pw_context: Any = None
@@ -338,7 +352,7 @@ class ColabController:
                     await self._close_browser()
                 return {"ok": False, "message": f"刷新额度失败：{exc}"}
 
-    # MARK: - 一键远程开机（家宽沙盒触发 Colab Run All）
+    # MARK: - 一键远程开机（优先走 Colab 官方 L4 直连 + Jupyter Kernel，零弹窗）
 
     async def start_colab(self, wait_ready: bool = False) -> dict[str, Any]:
         if await self.probe_tts_health(timeout=3.0) is not None:
@@ -350,13 +364,364 @@ class ColabController:
                 await self._start_task
             return {"started": True, "in_progress": True, "status": await self.get_status()}
 
-        self._set_power("starting", "正在通过家宽沙盒拉起浏览器打开 Colab 笔记本...")
+        self._set_power("starting", "正在通过家宽沙盒申请 Colab L4 GPU 运行时...")
         self._start_task = asyncio.create_task(self._run_start_flow())
         if wait_ready:
             await self._start_task
         return {"started": True, "status": await self.get_status()}
 
+    def _assets_dir(self) -> Path:
+        return self.config_path.parent / ".drama3_assets"
+
+    async def _assign_l4_runtime(self) -> tuple[str, str, str]:
+        """使用沙盒持久化登录态，通过 Colab 官方 /tun/m/assign 两步握手分配或复用 L4 24GB 运行时。"""
+        hdrs = {"X-Colab-Tunnel": "Google", "Accept": "application/json"}
+        async with self._op_lock:
+            await self._ensure_browser_page()
+            ctx = self._pw_context
+            try:
+                # 1. 先检查当前账号是否已有在线 L4 实例可复用
+                r_list = await ctx.request.get(
+                    "https://colab.research.google.com/tun/m/assignments?authuser=0",
+                    headers=hdrs,
+                    timeout=20000,
+                )
+                if r_list.status in (401, 403) or self._is_login_or_challenge_url(r_list.url or ""):
+                    raise PermissionError("Google 登录已失效，请在沙盒 VNC 桌面重新登录一次")
+                if r_list.status == 200:
+                    adata = _strip_xssi(await r_list.text())
+                    for item in adata.get("assignments") or []:
+                        acc = str(item.get("accelerator") or "").upper()
+                        proxy = item.get("runtimeProxyInfo") or {}
+                        if acc == "L4" and item.get("endpoint") and proxy.get("url") and proxy.get("token"):
+                            await self._read_quota_from_context(page=None)
+                            return str(item["endpoint"]), str(proxy["url"]).rstrip("/"), str(proxy["token"])
+
+                # 2. 发起新 L4 GPU 分配请求
+                nbh = hashlib.sha256(f"novelagy-l4-{uuid.uuid4()}".encode()).hexdigest()[:44]
+                assign_url = f"https://colab.research.google.com/tun/m/assign?nbh={nbh}&variant=GPU&accelerator=L4&authuser=0"
+                r1 = await ctx.request.get(assign_url, headers=hdrs, timeout=25000)
+                if r1.status in (401, 403) or self._is_login_or_challenge_url(r1.url or ""):
+                    raise PermissionError("Google 登录已失效，请在沙盒 VNC 桌面重新登录一次")
+                if r1.status != 200:
+                    raise RuntimeError(f"Colab assign 预检失败 (HTTP {r1.status})")
+                d1 = _strip_xssi(await r1.text())
+                if d1.get("endpoint") and (d1.get("runtimeProxyInfo") or {}).get("url"):
+                    proxy = d1["runtimeProxyInfo"]
+                    await self._read_quota_from_context(page=None)
+                    return str(d1["endpoint"]), str(proxy["url"]).rstrip("/"), str(proxy["token"])
+
+                xsrf = str(d1.get("token") or "")
+                if not xsrf:
+                    raise RuntimeError(f"Colab assign 未返回 XSRF Token: {list(d1.keys())}")
+
+                r2 = await ctx.request.post(
+                    assign_url,
+                    headers={
+                        **hdrs,
+                        "X-Goog-Colab-Token": xsrf,
+                        "Origin": "https://colab.research.google.com",
+                        "Referer": "https://colab.research.google.com/",
+                    },
+                    timeout=90000,
+                )
+                if r2.status != 200:
+                    raise RuntimeError(f"Colab 分配 L4 GPU 失败 (HTTP {r2.status}): {(await r2.text())[:200]}")
+                d2 = _strip_xssi(await r2.text())
+                ep = str(d2.get("endpoint") or "")
+                proxy = d2.get("runtimeProxyInfo") or {}
+                purl = str(proxy.get("url") or "").rstrip("/")
+                ptok = str(proxy.get("token") or "")
+                if not ep or not purl or not ptok:
+                    raise RuntimeError(f"Colab 返回的 L4 运行时信息不完整: {d2}")
+                await self._read_quota_from_context(page=None)
+                return ep, purl, ptok
+            finally:
+                # 拿到 runtimeProxyInfo 后立即关闭无头浏览器，释放沙盒内存
+                await self._close_browser()
+
+    async def _unassign_all_runtimes(self) -> int:
+        """强制销毁当前账号所有活跃 Colab 运行时（即使 Drama 3 未就绪也能 1 秒停费）。"""
+        hdrs = {"X-Colab-Tunnel": "Google", "Accept": "application/json"}
+        unassigned = 0
+        async with self._op_lock:
+            try:
+                await self._ensure_browser_page()
+                ctx = self._pw_context
+                r_list = await ctx.request.get(
+                    "https://colab.research.google.com/tun/m/assignments?authuser=0",
+                    headers=hdrs,
+                    timeout=20000,
+                )
+                endpoints: list[str] = []
+                if r_list.status == 200:
+                    adata = _strip_xssi(await r_list.text())
+                    for item in adata.get("assignments") or []:
+                        ep = str(item.get("endpoint") or "")
+                        if ep:
+                            endpoints.append(ep)
+                if self._active_endpoint and self._active_endpoint not in endpoints:
+                    endpoints.append(self._active_endpoint)
+
+                for ep in endpoints:
+                    try:
+                        u1 = await ctx.request.get(
+                            f"https://colab.research.google.com/tun/m/unassign/{ep}?authuser=0",
+                            headers=hdrs,
+                            timeout=15000,
+                        )
+                        if u1.status == 200:
+                            utok = str(_strip_xssi(await u1.text()).get("token") or "")
+                            if utok:
+                                u2 = await ctx.request.post(
+                                    f"https://colab.research.google.com/tun/m/unassign/{ep}?authuser=0",
+                                    headers={
+                                        **hdrs,
+                                        "X-Goog-Colab-Token": utok,
+                                        "Origin": "https://colab.research.google.com",
+                                        "Referer": "https://colab.research.google.com/",
+                                    },
+                                    timeout=15000,
+                                )
+                                if u2.status in (200, 204):
+                                    unassigned += 1
+                    except Exception:
+                        pass
+                await self._read_quota_from_context(page=None)
+            finally:
+                await self._close_browser()
+        self._active_endpoint = ""
+        self._proxy_url = ""
+        self._proxy_token = ""
+        return unassigned
+
+    async def _upload_drama3_assets(self, client: httpx.AsyncClient, purl: str, phdrs: dict[str, str], assets_dir: Path) -> None:
+        """通过 Jupyter Contents API 将私有配置、SSH 隧道密钥与自定义音色上传至 Colab 本地盘。"""
+        # 创建 /content/drama3_voices 目录
+        await client.put(f"{purl}/api/contents/drama3_voices", headers=phdrs, json={"type": "directory"})
+
+        # 上传除 .ipynb / drama3_config.json 外的所有资产（SSH 私钥、mucheng.wav 等）
+        for fp in sorted(assets_dir.iterdir()):
+            if not fp.is_file():
+                continue
+            if fp.suffix.lower() == ".ipynb" or fp.name == "drama3_config.json":
+                continue
+            b64 = base64.b64encode(fp.read_bytes()).decode("ascii")
+            resp = await client.put(
+                f"{purl}/api/contents/drama3_voices/{fp.name}",
+                headers=phdrs,
+                json={"type": "file", "format": "base64", "content": b64},
+            )
+            if resp.status_code not in (200, 201):
+                raise RuntimeError(f"上传资产 {fp.name} 失败 (HTTP {resp.status_code})")
+
+        # 生成并上传 /content/drama3_runtime_cfg.json（免 Drive 弹窗模式，本地盘运行）
+        cfg = json.loads((assets_dir / "drama3_config.json").read_text(encoding="utf-8"))
+        runtime_cfg = dict(cfg)
+        runtime_cfg["voice_dir"] = "/content/drama3_voices"
+        runtime_cfg["no_drive_mode"] = True
+        runtime_cfg["vps_ssh_key_or_pass"] = "/content/drama3_voices/id_ed25519"
+        if str(runtime_cfg.get("tunnel_mode") or "auto") in ("auto", "vps_ssh"):
+            runtime_cfg["tunnel_mode"] = "vps_ssh"
+            runtime_cfg["resolved_tunnel"] = "vps_ssh"
+        else:
+            runtime_cfg["resolved_tunnel"] = runtime_cfg.get("tunnel_mode")
+        cfg_b64 = base64.b64encode(json.dumps(runtime_cfg, ensure_ascii=False, indent=2).encode("utf-8")).decode("ascii")
+        r_cfg = await client.put(
+            f"{purl}/api/contents/drama3_runtime_cfg.json",
+            headers=phdrs,
+            json={"type": "file", "format": "base64", "content": cfg_b64},
+        )
+        if r_cfg.status_code not in (200, 201):
+            raise RuntimeError(f"上传 drama3_runtime_cfg.json 失败 (HTTP {r_cfg.status_code})")
+
+    async def _run_jupyter_cell(
+        self,
+        purl: str,
+        ptok: str,
+        kernel_id: str,
+        code: str,
+        stage_label: str,
+        timeout_sec: float = 480.0,
+    ) -> str:
+        """通过标准 Jupyter WebSocket 执行一个单元格代码并实时更新开机进度文案。"""
+        import websockets
+
+        ws_base = purl.replace("https://", "wss://").replace("http://", "ws://")
+        ws_url = f"{ws_base}/api/kernels/{kernel_id}/channels"
+        msg_id = uuid.uuid4().hex
+        session_id = uuid.uuid4().hex
+        exec_msg = {
+            "header": {
+                "msg_id": msg_id,
+                "username": "novelagy",
+                "session": session_id,
+                "msg_type": "execute_request",
+                "version": "5.3",
+            },
+            "parent_header": {},
+            "metadata": {},
+            "content": {
+                "code": code,
+                "silent": False,
+                "store_history": False,
+                "user_expressions": {},
+                "allow_stdin": False,
+                "stop_on_error": True,
+            },
+            "channel": "shell",
+        }
+        headers = {
+            "X-Colab-Runtime-Proxy-Token": ptok,
+            "X-Colab-Client-Agent": "vscode",
+        }
+        output_tail: list[str] = []
+        deadline = time.time() + timeout_sec
+
+        async with websockets.connect(ws_url, additional_headers=headers, max_size=8 * 1024 * 1024, ping_interval=25) as ws:
+            await ws.send(json.dumps(exec_msg))
+            while True:
+                if self.power.state == "stopping":
+                    raise asyncio.CancelledError("用户取消开机")
+                rem = deadline - time.time()
+                if rem <= 0:
+                    raise TimeoutError(f"{stage_label} 执行超时 ({int(timeout_sec)}s)")
+                try:
+                    raw = await asyncio.wait_for(ws.recv(), timeout=min(10.0, rem))
+                except asyncio.TimeoutError:
+                    continue
+                if not isinstance(raw, str):
+                    continue
+                try:
+                    msg = json.loads(raw)
+                except Exception:
+                    continue
+                parent = msg.get("parent_header") or {}
+                if parent.get("msg_id") != msg_id:
+                    continue
+                mtype = msg.get("msg_type")
+                content = msg.get("content") or {}
+                if mtype == "stream":
+                    text = str(content.get("text") or "")
+                    for line in text.splitlines():
+                        clean = line.strip()
+                        if clean:
+                            output_tail.append(clean)
+                            if len(output_tail) > 40:
+                                output_tail.pop(0)
+                            # 过滤刷屏百分比进度条，仅把关键步骤推到手机状态栏
+                            if not clean.startswith(("\r", "%")) and len(clean) >= 4:
+                                self._set_power("starting", f"{stage_label} | {clean[:72]}")
+                elif mtype == "error":
+                    ename = content.get("ename") or "Error"
+                    evalue = content.get("evalue") or ""
+                    raise RuntimeError(f"{stage_label} 报错: {ename}: {evalue}")
+                elif mtype == "status" and content.get("execution_state") == "idle":
+                    break
+        return "\n".join(output_tail[-12:])
+
+    async def _keepalive_loop(self, purl: str, ptok: str) -> None:
+        """每 45 秒向 Colab Jupyter 发一次轻量心跳，防止长时间空闲断开。"""
+        phdrs = {"X-Colab-Runtime-Proxy-Token": ptok, "X-Colab-Client-Agent": "vscode"}
+        while self._proxy_url == purl and self.power.state not in ("stopping", "idle"):
+            await asyncio.sleep(45.0)
+            try:
+                async with httpx.AsyncClient(timeout=12.0) as client:
+                    await client.get(f"{purl}/api/status", headers=phdrs)
+            except Exception:
+                pass
+
+    async def _run_direct_l4_start_flow(self, assets_dir: Path) -> None:
+        """Colab 官方 L4 直连 + Jupyter Kernel 全自动开机（零弹窗、100% L4 显卡）。"""
+        try:
+            self._set_power("starting", "[1/4] 正在通过家宽沙盒申请 Colab L4 (24GB) GPU...")
+            ep, purl, ptok = await self._assign_l4_runtime()
+            self._active_endpoint = ep
+            self._proxy_url = purl
+            self._proxy_token = ptok
+
+            # 若复用了已有 L4 且 Drama 3 本就在线，直接秒通
+            health = await self.probe_tts_health(timeout=4.0)
+            if health is not None:
+                gpu = health.get("gpu_name") or "NVIDIA L4"
+                self._set_power("running", f"开机成功！{gpu} 已就绪，加载 {len(health.get('voices') or [])} 个音色")
+                self._start_keepalive(purl, ptok)
+                return
+
+            phdrs = {"X-Colab-Runtime-Proxy-Token": ptok, "X-Colab-Client-Agent": "vscode"}
+            async with httpx.AsyncClient(timeout=60.0) as client:
+                self._set_power("starting", "[1/4] L4 已就绪，正在同步私有配置、SSH 密钥与音色...")
+                await self._upload_drama3_assets(client, purl, phdrs, assets_dir)
+
+                rk = await client.post(f"{purl}/api/kernels", headers=phdrs, json={"name": "python3"})
+                if rk.status_code not in (200, 201):
+                    raise RuntimeError(f"创建 Colab Python Kernel 失败 (HTTP {rk.status_code})")
+                kernel_id = str(rk.json()["id"])
+
+            # 等待 Kernel 就绪
+            await asyncio.sleep(1.5)
+
+            # 读取本地权威笔记本，提取 Cell 2 / Cell 3 / Cell 4 源码（跳过需要弹窗挂载 Drive 的 Cell 1）
+            nb = json.loads((assets_dir / "Drama3_TTS_Distributable_Colab.ipynb").read_text(encoding="utf-8"))
+            code_cells = [
+                "".join(c.get("source") or [])
+                for c in (nb.get("cells") or [])
+                if c.get("cell_type") == "code"
+            ]
+            if len(code_cells) < 4:
+                raise RuntimeError("Drama3 笔记本代码单元数量不足")
+
+            prep_code = (
+                "import os, subprocess\n"
+                "os.chmod('/content/drama3_voices/id_ed25519', 0o600)\n"
+                "print('GPU:', subprocess.check_output(['nvidia-smi','--query-gpu=name,memory.total','--format=csv,noheader'], text=True).strip())\n"
+            )
+            await self._run_jupyter_cell(purl, ptok, kernel_id, prep_code, "[1/4] 校验 L4 硬件", timeout_sec=60.0)
+
+            cell2_code = code_cells[1]
+            cell3_code = code_cells[2]
+            # 将 Cell 4 改为非阻塞后台模式（由沙盒保活协程保持连接，且 /v1/admin/shutdown + /tun/m/unassign 双保险关机）
+            cell4_code = code_cells[3].replace(
+                "FOREGROUND_LOG_STREAM = True",
+                "FOREGROUND_LOG_STREAM = False",
+            )
+
+            await self._run_jupyter_cell(purl, ptok, kernel_id, cell2_code, "[2/4] 安装引擎与拉取权重", timeout_sec=600.0)
+            await self._run_jupyter_cell(purl, ptok, kernel_id, cell3_code, "[3/4] 生成 Drama 3 服务端", timeout_sec=60.0)
+            await self._run_jupyter_cell(purl, ptok, kernel_id, cell4_code, "[4/4] 启动 Drama 3 与隧道预热", timeout_sec=420.0)
+
+            # 校验内网直连 /v1/health 变绿
+            for _ in range(18):
+                if self.power.state == "stopping":
+                    return
+                health = await self.probe_tts_health(timeout=4.0)
+                if health is not None:
+                    gpu = health.get("gpu_name") or "NVIDIA L4"
+                    voices_cnt = len(health.get("voices") or [])
+                    self._set_power("running", f"开机成功！{gpu} 已就绪，加载 {voices_cnt} 个音色")
+                    self._start_keepalive(purl, ptok)
+                    return
+                await asyncio.sleep(3.0)
+
+            self._set_power("error", "Colab 笔记本执行完毕，但 Drama 3 健康检查未就绪，请检查隧道配置")
+        except PermissionError as pe:
+            self._set_power("needs_login", str(pe))
+        except asyncio.CancelledError:
+            return
+        except Exception as exc:
+            self._set_power("error", f"自动开机异常：{exc}")
+
+    def _start_keepalive(self, purl: str, ptok: str) -> None:
+        if self._keepalive_task and not self._keepalive_task.done():
+            self._keepalive_task.cancel()
+        self._keepalive_task = asyncio.create_task(self._keepalive_loop(purl, ptok))
+
     async def _run_start_flow(self) -> None:
+        assets_dir = self._assets_dir()
+        if (assets_dir / "Drama3_TTS_Distributable_Colab.ipynb").is_file() and (assets_dir / "drama3_config.json").is_file():
+            await self._run_direct_l4_start_flow(assets_dir)
+            return
+
         async with self._op_lock:
             try:
                 page = await self._ensure_browser_page()
@@ -367,7 +732,6 @@ class ColabController:
 
                 self._set_power("starting", "正在家宽沙盒中加载 Drama 3 Colab 笔记本...")
                 await page.goto(nb_url, wait_until="commit", timeout=45000)
-                # 等待笔记本单元格渲染出来（家宽环境下约 10~25s）
                 for _ in range(25):
                     await asyncio.sleep(2.0)
                     if self._is_login_or_challenge_url(page.url):
@@ -386,18 +750,15 @@ class ColabController:
                     await self._close_browser()
                     return
 
-                # 检查页面是否提示“Sign in / 登录”
                 sign_in_btn = page.locator("a:has-text('Sign in'), button:has-text('Sign in'), a:has-text('登录')")
                 if await sign_in_btn.count() > 0 and await sign_in_btn.first.is_visible():
                     self._set_power("needs_login", "Colab 处于未登录状态，请先在沙盒 VNC 桌面登录 Google 账号")
                     await self._close_browser()
                     return
 
-                # 顺手读取真实计算单元余额
                 await self._read_quota_from_context(page=page)
 
                 self._set_power("starting", "已进入笔记本，正在触发全部运行（Ctrl+F9）...")
-                # 点击页面主体获得焦点后发 Ctrl+F9
                 try:
                     await page.mouse.click(500, 300)
                 except Exception:
@@ -405,7 +766,6 @@ class ColabController:
                 await page.keyboard.press("Control+F9")
                 await asyncio.sleep(2.0)
 
-                # 若弹出“Run anyway / 仍然运行”或“Connect to Google Drive”提示框做安全点击（绝不碰 CAPTCHA）
                 for _ in range(3):
                     for label in ("Run anyway", "仍然运行", "OK", "确定"):
                         btn = page.locator(f"button:has-text('{label}'), mwc-button:has-text('{label}')")
@@ -417,7 +777,6 @@ class ColabController:
                             except Exception:
                                 pass
 
-                # 轮询等待公网 Drama 3 /v1/health 变绿（最长 6 分钟）
                 deadline = time.time() + 360.0
                 while time.time() < deadline:
                     if self.power.state == "stopping":
@@ -430,12 +789,9 @@ class ColabController:
                         if not bool(self._config.get("keep_browser_alive", True)):
                             await self._close_browser()
                         return
-
-                    # 检测是否弹出了 Google Drive OAuth 授权窗口或人机验证，若是立刻告知用户
                     if self._is_login_or_challenge_url(page.url):
                         self._set_power("needs_login", "Colab 运行过程中需要 Google 人工授权/验证，请在沙盒 VNC 确认")
                         return
-
                     elapsed = int(time.time() - (deadline - 360.0))
                     self._set_power("starting", f"L4 显卡正在加载 Drama 3 模型并打通隧道（已等待 {elapsed}s）...")
                     await asyncio.sleep(5.0)
@@ -447,7 +803,10 @@ class ColabController:
     # MARK: - 一键关机并彻底释放 Colab GPU
 
     async def shutdown_colab(self) -> dict[str, Any]:
-        self._set_power("stopping", "正在发送关机信号释放 Colab GPU...")
+        self._set_power("stopping", "正在彻底销毁 Colab GPU 运行时...")
+        if self._keepalive_task and not self._keepalive_task.done():
+            self._keepalive_task.cancel()
+            self._keepalive_task = None
         if self._start_task and not self._start_task.done():
             self._start_task.cancel()
 
@@ -458,29 +817,34 @@ class ColabController:
             if self.tts_api_key:
                 headers["Authorization"] = f"Bearer {self.tts_api_key}"
             try:
-                async with httpx.AsyncClient(timeout=8.0, follow_redirects=True) as client:
+                async with httpx.AsyncClient(timeout=6.0, follow_redirects=True) as client:
                     resp = await client.post(f"{base}/v1/admin/shutdown", headers=headers)
                     if resp.status_code == 200:
                         api_shutdown_ok = True
             except Exception:
                 pass
 
-        # 若有开着的沙盒浏览器且接口关机未命中，兜底通过页面释放运行时，然后关闭浏览器释放沙盒内存
-        async with self._op_lock:
-            if self._pw_page is not None:
-                if not api_shutdown_ok:
-                    try:
-                        # 尝试刷新一次最新额度再断开
-                        await self._read_quota_from_context(page=self._pw_page)
-                    except Exception:
-                        pass
-                await self._close_browser()
+        # 始终调用 Colab 官方 /tun/m/unassign/{endpoint} 确保 1 秒彻底销毁所有云端 GPU 实例
+        unassigned_count = 0
+        try:
+            unassigned_count = await self._unassign_all_runtimes()
+        except Exception:
+            pass
 
-        self._set_power(
-            "idle",
-            "已发送 runtime.unassign() 释放 Colab GPU，并关闭沙盒浏览器" if api_shutdown_ok else "已关闭沙盒浏览器（若 Colab 未升级新版笔记本，请在网页确认断开）",
-        )
-        return {"ok": True, "api_shutdown_sent": api_shutdown_ok, "status": await self.get_status()}
+        if unassigned_count > 0:
+            msg = f"已强制释放 {unassigned_count} 台 Colab GPU 运行时（停止计费）"
+        elif api_shutdown_ok:
+            msg = "已发送 runtime.unassign() 释放 Colab GPU"
+        else:
+            msg = "当前无运行中的 Colab GPU 实例"
+
+        self._set_power("idle", msg)
+        return {
+            "ok": True,
+            "api_shutdown_sent": api_shutdown_ok,
+            "unassigned_count": unassigned_count,
+            "status": await self.get_status(),
+        }
 
     # MARK: - 按需启停沙盒 VNC 桌面（用于首次人工登录 Google）
 
