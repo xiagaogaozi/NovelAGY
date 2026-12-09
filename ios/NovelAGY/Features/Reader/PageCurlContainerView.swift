@@ -46,6 +46,10 @@ struct PageCurlContainerView: UIViewControllerRepresentable {
         pvc.dataSource = context.coordinator
         pvc.delegate = context.coordinator
         pvc.view.backgroundColor = palette.uiBgCanvas
+        // 禁用 UIPageViewController 内置点击手势，彻底消除与自定义左/中/右三区点击冲突，确保点中间呼出顶底栏与点击翻页百分百灵敏
+        for g in pvc.gestureRecognizers where g is UITapGestureRecognizer {
+            g.isEnabled = false
+        }
         context.coordinator.pageViewController = pvc
         let safePage = max(0, min(currentPage, max(0, slices.count - 1)))
         if let firstVC = context.coordinator.makeVC(for: safePage) {
@@ -187,16 +191,99 @@ struct PageCurlContainerView: UIViewControllerRepresentable {
                 case .center:
                     self.parent.onToggleOverlay()
                 case .left:
-                    if vc.pageIndex > 0 {
-                        self.parent.currentPage = vc.pageIndex - 1
-                    } else if self.parent.hasPreviousChapter {
-                        self.parent.onNeedPreviousChapter()
-                    }
+                    self.performAnimatedTapTurn(direction: .reverse, from: vc)
                 case .right:
-                    if vc.pageIndex + 1 < self.parent.slices.count {
-                        self.parent.currentPage = vc.pageIndex + 1
-                    } else if self.parent.hasNextChapter {
+                    self.performAnimatedTapTurn(direction: .forward, from: vc)
+                }
+            }
+        }
+
+        /// 点击左侧/右侧时触发与手势一致的真实翻页动画（支持章内与预加载跨章无缝动画）
+        private func performAnimatedTapTurn(direction: UIPageViewController.NavigationDirection, from currentVC: NovelPageViewController) {
+            guard !isUserTransitioning, let pvc = pageViewController else { return }
+
+            let targetVC: NovelPageViewController?
+            var crossedToNext: PreloadedChapter? = nil
+            var crossedToPrev: PreloadedChapter? = nil
+            var targetSameChapterPage: Int? = nil
+
+            if direction == .forward {
+                if currentVC.chapterId == parent.chapterId && currentVC.pageIndex + 1 < parent.slices.count {
+                    let nextIdx = currentVC.pageIndex + 1
+                    targetVC = makeVC(for: nextIdx)
+                    targetSameChapterPage = nextIdx
+                } else if parent.hasNextChapter {
+                    if let next = parent.nextPreload, !next.slices.isEmpty {
+                        targetVC = makeAdjacentVC(preload: next, pageIndex: 0)
+                        crossedToNext = next
+                    } else {
+                        parent.onNeedNextChapter()
+                        return
+                    }
+                } else {
+                    return
+                }
+            } else {
+                if currentVC.chapterId == parent.chapterId && currentVC.pageIndex > 0 {
+                    let prevIdx = currentVC.pageIndex - 1
+                    targetVC = makeVC(for: prevIdx)
+                    targetSameChapterPage = prevIdx
+                } else if parent.hasPreviousChapter {
+                    if let prev = parent.prevPreload, !prev.slices.isEmpty {
+                        targetVC = makeAdjacentVC(preload: prev, pageIndex: prev.slices.count - 1)
+                        crossedToPrev = prev
+                    } else {
+                        parent.onNeedPreviousChapter()
+                        return
+                    }
+                } else {
+                    return
+                }
+            }
+
+            guard let nextFrontVC = targetVC else { return }
+
+            let viewControllersToSet: [UIViewController]
+            if pvc.isDoubleSided {
+                // UIKit 规范：spineLocation == .min 且 isDoubleSided == true 且 animated == true 时必须传入 [新正面, 纸背] 两个控制器
+                let backVC: PageBacksideViewController
+                if direction == .forward {
+                    backVC = makeBacksideVC(for: currentVC)
+                } else {
+                    nextFrontVC.view.frame = pvc.view.bounds
+                    nextFrontVC.view.layoutIfNeeded()
+                    backVC = makeBacksideVC(for: nextFrontVC)
+                }
+                viewControllersToSet = [nextFrontVC, backVC]
+            } else {
+                viewControllersToSet = [nextFrontVC]
+            }
+
+            isUserTransitioning = true
+            pendingReloadAfterTransition = false
+            pvc.setViewControllers(viewControllersToSet, direction: direction, animated: true) { [weak self, weak pvc] completed in
+                guard let self else { return }
+                self.isUserTransitioning = false
+                if completed {
+                    if let next = crossedToNext {
+                        self.recordPreloadedSnapshot(preload: next, styleSignature: self.parent.styleSignature)
                         self.parent.onNeedNextChapter()
+                    } else if let prev = crossedToPrev {
+                        self.recordPreloadedSnapshot(preload: prev, styleSignature: self.parent.styleSignature)
+                        self.parent.onNeedPreviousChapter()
+                    } else if let samePage = targetSameChapterPage {
+                        self.recordSnapshot(for: self.parent, page: samePage)
+                        self.parent.currentPage = samePage
+                    }
+                }
+                if self.pendingReloadAfterTransition, let pvc {
+                    self.pendingReloadAfterTransition = false
+                    let safePage = max(0, min(self.parent.currentPage, max(0, self.parent.slices.count - 1)))
+                    DispatchQueue.main.async { [weak self, weak pvc] in
+                        guard let self, let pvc, !self.isUserTransitioning else { return }
+                        if self.needsReload(pvc: pvc, parent: self.parent, safePage: safePage) {
+                            self.applyReload(pvc: pvc, safePage: safePage)
+                        }
                     }
                 }
             }
@@ -356,7 +443,11 @@ private final class PageBacksideViewController: UIViewController {
         self.pageIndex = pageIndex
         self.backColor = isDark ? UIColor(hex: 0x161617) : UIColor(hex: 0xEFEFF2)
         if let sourceView, sourceView.bounds.width > 0, sourceView.bounds.height > 0 {
-            let renderer = UIGraphicsImageRenderer(bounds: sourceView.bounds)
+            // 使用 1x 缩放渲染纸背透印，渲染像素减少 9 倍，大幅提升翻页起手灵敏度
+            let format = UIGraphicsImageRendererFormat()
+            format.scale = 1.0
+            format.opaque = true
+            let renderer = UIGraphicsImageRenderer(bounds: sourceView.bounds, format: format)
             self.snapshotImage = renderer.image { ctx in
                 sourceView.layer.render(in: ctx.cgContext)
             }

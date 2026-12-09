@@ -35,6 +35,8 @@ final class NovelPageViewController: UIViewController, UITextViewDelegate, UIGes
     private let bookmarkIcon = UIImageView()
     private let footerLabel = UILabel()
     private let textView = UITextView()
+    private var tapGesture: UITapGestureRecognizer?
+    private var swipeDownGesture: UISwipeGestureRecognizer?
 
     init(
         chapterId: String,
@@ -101,10 +103,26 @@ final class NovelPageViewController: UIViewController, UITextViewDelegate, UIGes
         textView.isEditable = false
         textView.isSelectable = true
         textView.isScrollEnabled = false
+        textView.panGestureRecognizer.isEnabled = false
+        textView.delaysContentTouches = false
         textView.textContainerInset = .zero
         textView.textContainer.lineFragmentPadding = 0
         textView.delegate = self
         textView.translatesAutoresizingMaskIntoConstraints = false
+
+        // 降低 UITextView 内部非长按手势对单击唤出菜单与左右横滑翻页的抢占（保留长按划词改稿）
+        if let tvGestures = textView.gestureRecognizers {
+            for g in tvGestures {
+                if let lp = g as? UILongPressGestureRecognizer {
+                    lp.minimumPressDuration = max(lp.minimumPressDuration, 0.38)
+                } else if g is UITapGestureRecognizer {
+                    // 仅保留双击/长按后的选词，不让内部单击抢走阅读器三区点击
+                    if let tapG = g as? UITapGestureRecognizer, tapG.numberOfTapsRequired == 1 {
+                        tapG.cancelsTouchesInView = false
+                    }
+                }
+            }
+        }
 
         view.addSubview(headerLabel)
         view.addSubview(bookmarkIcon)
@@ -134,18 +152,43 @@ final class NovelPageViewController: UIViewController, UITextViewDelegate, UIGes
         ])
 
         let tap = UITapGestureRecognizer(target: self, action: #selector(handleTap(_:)))
+        tap.numberOfTapsRequired = 1
         tap.cancelsTouchesInView = false
+        tap.delegate = self
         view.addGestureRecognizer(tap)
+        self.tapGesture = tap
 
         // 垂直向下滑手势触发添加/取消当前页书签，不干扰左右翻页
         let swipeDown = UISwipeGestureRecognizer(target: self, action: #selector(handleSwipeDown(_:)))
         swipeDown.direction = .down
+        swipeDown.cancelsTouchesInView = false
         swipeDown.delegate = self
         view.addGestureRecognizer(swipeDown)
+        self.swipeDownGesture = swipeDown
     }
 
     func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldRecognizeSimultaneouslyWith otherGestureRecognizer: UIGestureRecognizer) -> Bool {
-        return true
+        if gestureRecognizer === tapGesture {
+            // 与 UITextView 内部单击共存以确保点中间 100% 灵敏，但滑动/长按开始时让位不误触点击
+            if otherGestureRecognizer is UIPanGestureRecognizer || otherGestureRecognizer is UILongPressGestureRecognizer {
+                return false
+            }
+            return true
+        }
+        if gestureRecognizer === swipeDownGesture {
+            return !(otherGestureRecognizer is UITapGestureRecognizer)
+        }
+        return false
+    }
+
+    func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldRequireFailureOf otherGestureRecognizer: UIGestureRecognizer) -> Bool {
+        if gestureRecognizer === tapGesture {
+            // 仅在真正拖动手势识别失败时才触发点击，防止轻滑翻页被误判为点击
+            if otherGestureRecognizer is UIPanGestureRecognizer {
+                return true
+            }
+        }
+        return false
     }
 
     @objc private func handleSwipeDown(_ gesture: UISwipeGestureRecognizer) {
@@ -155,13 +198,15 @@ final class NovelPageViewController: UIViewController, UITextViewDelegate, UIGes
 
     @objc private func handleTap(_ gesture: UITapGestureRecognizer) {
         if textView.selectedRange.length > 0 {
+            textView.selectedRange = NSRange(location: 0, length: 0)
             return
         }
         let loc = gesture.location(in: view)
         let width = view.bounds.width
-        if loc.x < width * 0.28 {
+        // 放宽中间呼出区为 25%~75%，左右点击翻页各占 25%，手感更灵敏
+        if loc.x < width * 0.25 {
             onTapZone?(.left)
-        } else if loc.x > width * 0.72 {
+        } else if loc.x > width * 0.75 {
             onTapZone?(.right)
         } else {
             onTapZone?(.center)
