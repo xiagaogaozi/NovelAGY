@@ -15,8 +15,8 @@ struct TTSSettingsView: View {
     @State private var isLoadingVoices = false
     @State private var statusText: String?
     @State private var isError = false
-
-    private let systemVoices = SpeechTTSManager.availableChineseSystemVoices()
+    @State private var systemVoices: [SpeechTTSManager.SystemVoiceOption] = []
+    @State private var isLoadingSystemVoices = false
 
     var body: some View {
         let p = theme.palette
@@ -62,6 +62,13 @@ struct TTSSettingsView: View {
             .onAppear {
                 officialKeyInput = tts.officialAPIKey
                 selfHostedKeyInput = tts.selfHostedAPIKey
+            }
+            .task {
+                if systemVoices.isEmpty {
+                    isLoadingSystemVoices = true
+                    systemVoices = await SpeechTTSManager.loadChineseSystemVoicesAsync()
+                    isLoadingSystemVoices = false
+                }
             }
         }
         .preferredColorScheme(theme.preferredColorScheme)
@@ -109,14 +116,23 @@ struct TTSSettingsView: View {
 
             VStack(spacing: 6) {
                 systemVoiceRow(identifier: "", title: "系统默认中文语音", subtitle: "自动跟随 iOS 语音设置", p: p)
-                ForEach(systemVoices.prefix(12), id: \.identifier) { voice in
-                    let qualityTag = voice.quality == .premium ? " · 优质" : (voice.quality == .enhanced ? " · 增强" : "")
-                    systemVoiceRow(
-                        identifier: voice.identifier,
-                        title: "\(voice.name)\(qualityTag)",
-                        subtitle: voice.language,
-                        p: p
-                    )
+                if isLoadingSystemVoices {
+                    HStack(spacing: 8) {
+                        ProgressView().scaleEffect(0.75)
+                        Text("正在加载系统中文发音人...")
+                            .font(.caption)
+                            .foregroundColor(p.textSecondary)
+                    }
+                    .padding(.vertical, 8)
+                } else {
+                    ForEach(systemVoices.prefix(12)) { voice in
+                        systemVoiceRow(
+                            identifier: voice.id,
+                            title: "\(voice.name)\(voice.qualityTag)",
+                            subtitle: voice.language,
+                            p: p
+                        )
+                    }
                 }
             }
         }

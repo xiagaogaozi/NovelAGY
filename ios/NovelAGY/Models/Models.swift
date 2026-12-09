@@ -300,7 +300,7 @@ struct TTSConfig: Codable, Equatable {
     var topP: Double
     var presets: [TTSVoicePreset]
 
-    static let defaultModels: [String] = ["s3-pro", "s2-pro", "s1", "speech-1.6", "speech-1.5"]
+    static let defaultModels: [String] = ["s3-pro-free", "s3-pro", "s2-pro", "s1", "speech-1.6"]
 
     static let `default` = TTSConfig(
         mode: .systemOffline,

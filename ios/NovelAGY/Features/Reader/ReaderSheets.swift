@@ -266,41 +266,49 @@ struct ChapterSidebarDrawer: View {
                 if chapters.isEmpty {
                     emptyLabel("暂无 TXT 章节", p: p)
                 } else {
-                    ScrollView {
-                        LazyVStack(alignment: .leading, spacing: 6) {
-                            ForEach(chapters) { ch in
-                                let isCurrent = ch.id == currentChapterId
-                                Button {
-                                    onSelectChapter(ch)
-                                    withAnimation(.easeOut(duration: 0.2)) { isOpen = false }
-                                } label: {
-                                    HStack {
-                                        VStack(alignment: .leading, spacing: 3) {
-                                            Text(ch.title)
-                                                .font(.subheadline.weight(isCurrent ? .semibold : .regular))
-                                                .foregroundColor(isCurrent ? p.accent : p.textPrimary)
-                                                .lineLimit(2)
-                                                .multilineTextAlignment(.leading)
-                                            Text("\(ch.charCount) 字")
-                                                .font(.caption2)
-                                                .foregroundColor(p.textSecondary)
-                                        }
-                                        Spacer()
-                                        if isCurrent {
-                                            Image(systemName: "checkmark")
-                                                .font(.caption.weight(.bold))
-                                                .foregroundColor(p.accent)
-                                        }
+                    ScrollViewReader { proxy in
+                        List(chapters) { ch in
+                            let isCurrent = ch.id == currentChapterId
+                            Button {
+                                onSelectChapter(ch)
+                                withAnimation(.easeOut(duration: 0.2)) { isOpen = false }
+                            } label: {
+                                HStack {
+                                    VStack(alignment: .leading, spacing: 3) {
+                                        Text(ch.title)
+                                            .font(.subheadline.weight(isCurrent ? .semibold : .regular))
+                                            .foregroundColor(isCurrent ? p.accent : p.textPrimary)
+                                            .lineLimit(2)
+                                            .multilineTextAlignment(.leading)
+                                        Text("\(ch.charCount) 字")
+                                            .font(.caption2)
+                                            .foregroundColor(p.textSecondary)
                                     }
-                                    .padding(.horizontal, 14)
-                                    .padding(.vertical, 10)
-                                    .background(isCurrent ? p.bgElevated : Color.clear)
-                                    .clipShape(RoundedRectangle(cornerRadius: 10))
+                                    Spacer()
+                                    if isCurrent {
+                                        Image(systemName: "checkmark")
+                                            .font(.caption.weight(.bold))
+                                            .foregroundColor(p.accent)
+                                    }
                                 }
-                                .padding(.horizontal, 8)
+                                .padding(.vertical, 4)
+                                .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                            .id(ch.id)
+                            .listRowBackground(isCurrent ? p.bgElevated : p.bgCanvas)
+                            .listRowSeparatorTint(p.borderSubtle)
+                        }
+                        .listStyle(.plain)
+                        .scrollContentBackground(.hidden)
+                        .background(p.bgCanvas)
+                        .onAppear {
+                            if let curId = currentChapterId {
+                                DispatchQueue.main.async {
+                                    proxy.scrollTo(curId, anchor: .center)
+                                }
                             }
                         }
-                        .padding(.vertical, 10)
                     }
                 }
             } else {
@@ -630,7 +638,9 @@ struct ReaderFunctionSettingsSheet: View {
                         tts.togglePlayPause()
                     } else {
                         dismiss()
-                        onStartReading()
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.18) {
+                            onStartReading()
+                        }
                     }
                 } label: {
                     Label(

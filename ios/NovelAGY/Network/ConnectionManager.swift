@@ -44,6 +44,7 @@ final class ConnectionManager: ObservableObject {
     private var draftAttachmentsByKey: [String: [UploadedAttachment]] = [:]
     private var cachedChaptersByProject: [String: [ChapterSummary]] = [:]
     private var cachedDetailByKey: [String: ChapterDetail] = [:]
+    private let diskCacheQueue = DispatchQueue(label: "com.novelagy.readerDiskCache", qos: .utility)
     @Published var availableModels: [AGYModelOption] = [
         AGYModelOption(id: "gemini-4-neon-high", name: "Gemini 4 Neon (High)"),
         AGYModelOption(id: "gemini-4-neon-medium", name: "Gemini 4 Neon (Medium)"),
@@ -286,9 +287,13 @@ final class ConnectionManager: ObservableObject {
 
     func saveCachedChapters(_ list: [ChapterSummary], projectId: String) {
         cachedChaptersByProject[projectId] = list
-        guard let dir = readerCacheDir, let data = try? JSONEncoder().encode(list) else { return }
+        guard let dir = readerCacheDir else { return }
         let url = dir.appendingPathComponent(safeCacheFileName("chapters::\(projectId)"))
-        try? data.write(to: url, options: .atomic)
+        diskCacheQueue.async {
+            if let data = try? JSONEncoder().encode(list) {
+                try? data.write(to: url, options: .atomic)
+            }
+        }
     }
 
     func loadCachedChapterDetail(projectId: String, chapterId: String) -> ChapterDetail? {
@@ -309,9 +314,13 @@ final class ConnectionManager: ObservableObject {
     func saveCachedChapterDetail(_ detail: ChapterDetail, projectId: String) {
         let key = "\(projectId)::\(detail.id)"
         cachedDetailByKey[key] = detail
-        guard let dir = readerCacheDir, let data = try? JSONEncoder().encode(detail) else { return }
+        guard let dir = readerCacheDir else { return }
         let url = dir.appendingPathComponent(safeCacheFileName("detail::\(key)"))
-        try? data.write(to: url, options: .atomic)
+        diskCacheQueue.async {
+            if let data = try? JSONEncoder().encode(detail) {
+                try? data.write(to: url, options: .atomic)
+            }
+        }
     }
 
     func fetchChapters(projectId: String) async throws -> [ChapterSummary] {
@@ -319,7 +328,9 @@ final class ConnectionManager: ObservableObject {
         let req = try authorizedRequest(path: "/api/projects/\(encodedPid)/chapters")
         let (data, _) = try await session.data(for: req)
         struct Res: Codable { let chapters: [ChapterSummary] }
-        let list = try JSONDecoder().decode(Res.self, from: data).chapters
+        let list = try await Task.detached(priority: .userInitiated) {
+            try JSONDecoder().decode(Res.self, from: data).chapters
+        }.value
         saveCachedChapters(list, projectId: projectId)
         return list
     }

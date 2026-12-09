@@ -43,6 +43,12 @@ enum SpeechTTSError: LocalizedError {
         case .missingAPIKey:
             return "请先在朗读引擎设置中填写 Fish Studio API Key"
         case .httpError(let code, let body):
+            if code == 402 {
+                return "HTTP 402（余额不足）：Fish Studio 账户 API 额度不足或所选模型需付费，请在朗读引擎设置中切换免费模型 s3-pro-free、充值余额，或改用系统语音/自建接口"
+            }
+            if code == 401 {
+                return "HTTP 401（鉴权失败）：请检查 Fish Studio API Key 是否填写正确"
+            }
             return body.isEmpty ? "朗读服务返回 HTTP \(code)" : "HTTP \(code)：\(body)"
         case .emptyAudio:
             return "朗读接口返回空音频"
@@ -79,9 +85,20 @@ final class SpeechTTSManager: NSObject, ObservableObject {
     private let session: URLSession
     private var segments: [TTSSegment] = []
     private var audioPlayer: AVAudioPlayer?
-    private let speechSynthesizer = AVSpeechSynthesizer()
+    private var _speechSynthesizer: AVSpeechSynthesizer?
     private var speechGenerationId: Int = 0
     private var isTestSpeakingSystemVoice = false
+    private var isAudioSessionConfigured = false
+
+    private var speechSynthesizer: AVSpeechSynthesizer {
+        if let existing = _speechSynthesizer {
+            return existing
+        }
+        let synth = AVSpeechSynthesizer()
+        synth.delegate = self
+        _speechSynthesizer = synth
+        return synth
+    }
 
     private var playbackTask: Task<Void, Never>?
     private var prefetchTasks: [Int: Task<URL, Error>] = [:]
@@ -109,7 +126,6 @@ final class SpeechTTSManager: NSObject, ObservableObject {
         }
 
         super.init()
-        speechSynthesizer.delegate = self
         setupRemoteCommandCenter()
         setupAudioSessionNotifications()
     }
@@ -142,20 +158,40 @@ final class SpeechTTSManager: NSObject, ObservableObject {
         }
     }
 
-    static func availableChineseSystemVoices() -> [AVSpeechSynthesisVoice] {
-        let all = AVSpeechSynthesisVoice.speechVoices().filter {
-            $0.language.lowercased().hasPrefix("zh")
+    struct SystemVoiceOption: Identifiable, Hashable, Sendable {
+        let id: String
+        let name: String
+        let language: String
+        let qualityTag: String
+    }
+
+    private static var cachedSystemVoices: [SystemVoiceOption]?
+
+    static func loadChineseSystemVoicesAsync() async -> [SystemVoiceOption] {
+        if let cached = cachedSystemVoices {
+            return cached
         }
-        return all.sorted { a, b in
-            if a.quality.rawValue != b.quality.rawValue {
-                return a.quality.rawValue > b.quality.rawValue
+        let voices: [SystemVoiceOption] = await Task.detached(priority: .userInitiated) {
+            let all = AVSpeechSynthesisVoice.speechVoices().filter {
+                $0.language.lowercased().hasPrefix("zh")
             }
-            if a.language != b.language {
-                if a.language == "zh-CN" { return true }
-                if b.language == "zh-CN" { return false }
+            let sorted = all.sorted { a, b in
+                if a.quality.rawValue != b.quality.rawValue {
+                    return a.quality.rawValue > b.quality.rawValue
+                }
+                if a.language != b.language {
+                    if a.language == "zh-CN" { return true }
+                    if b.language == "zh-CN" { return false }
+                }
+                return a.name < b.name
             }
-            return a.name < b.name
-        }
+            return sorted.prefix(16).map { v in
+                let tag = v.quality == .premium ? " · 优质" : (v.quality == .enhanced ? " · 增强" : "")
+                return SystemVoiceOption(id: v.identifier, name: v.name, language: v.language, qualityTag: tag)
+            }
+        }.value
+        cachedSystemVoices = voices
+        return voices
     }
 
     // MARK: - 启动与控制朗读
@@ -307,8 +343,8 @@ final class SpeechTTSManager: NSObject, ObservableObject {
 
         speechGenerationId &+= 1
         isTestSpeakingSystemVoice = false
-        if speechSynthesizer.isSpeaking || speechSynthesizer.isPaused {
-            speechSynthesizer.stopSpeaking(at: .immediate)
+        if let synth = _speechSynthesizer, (synth.isSpeaking || synth.isPaused) {
+            synth.stopSpeaking(at: .immediate)
         }
 
         audioPlayer?.stop()
@@ -322,8 +358,11 @@ final class SpeechTTSManager: NSObject, ObservableObject {
             sleepTimerTask?.cancel()
             sleepTimerTask = nil
             sleepRemainingSeconds = nil
+            isAudioSessionConfigured = false
             MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
-            try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+            DispatchQueue.global(qos: .utility).async {
+                try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+            }
         }
     }
 
@@ -418,8 +457,8 @@ final class SpeechTTSManager: NSObject, ObservableObject {
         audioPlayer = nil
         speechGenerationId &+= 1
         isTestSpeakingSystemVoice = false
-        if speechSynthesizer.isSpeaking || speechSynthesizer.isPaused {
-            speechSynthesizer.stopSpeaking(at: .immediate)
+        if let synth = _speechSynthesizer, (synth.isSpeaking || synth.isPaused) {
+            synth.stopSpeaking(at: .immediate)
         }
 
         currentSegmentIndex = index
@@ -455,6 +494,7 @@ final class SpeechTTSManager: NSObject, ObservableObject {
                 self.updateNowPlayingInfo()
             } catch {
                 guard !Task.isCancelled else { return }
+                self.cancelAllPrefetch()
                 self.isSynthesizing = false
                 self.isPlaying = false
                 self.lastError = error.localizedDescription
@@ -678,12 +718,16 @@ final class SpeechTTSManager: NSObject, ObservableObject {
     // MARK: - 后台音频会话与锁屏控播
 
     private func configureAudioSessionForBackgroundPlayback() {
-        let audioSession = AVAudioSession.sharedInstance()
-        do {
-            try audioSession.setCategory(.playback, mode: .spokenAudio, options: [])
-            try audioSession.setActive(true)
-        } catch {
-            // 静默容错
+        guard !isAudioSessionConfigured else { return }
+        isAudioSessionConfigured = true
+        DispatchQueue.global(qos: .userInitiated).async {
+            let audioSession = AVAudioSession.sharedInstance()
+            do {
+                try audioSession.setCategory(.playback, mode: .spokenAudio, options: [])
+                try audioSession.setActive(true)
+            } catch {
+                // 静默容错
+            }
         }
     }
 

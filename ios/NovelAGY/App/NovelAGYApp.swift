@@ -638,7 +638,9 @@ private struct RootContainerView: View {
                     BottomBarActionButton(icon: "list.bullet", title: "章节列表", color: p.textPrimary) {
                         if let pid = connection.selectedProjectId {
                             bookmarks = connection.loadBookmarks(projectId: pid)
-                            Task { await connection.refreshChapters(projectId: pid) }
+                            if connection.chapters.isEmpty {
+                                Task { await connection.refreshChapters(projectId: pid) }
+                            }
                         }
                         withAnimation(drawerSpring) {
                             showReaderOverlay = false

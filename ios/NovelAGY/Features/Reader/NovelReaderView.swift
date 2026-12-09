@@ -53,6 +53,8 @@ struct NovelReaderView: View {
     @State private var programmaticTurnDirection: Int = 1
     @State private var isAutoTurnPaused: Bool = false
     @State private var autoTurnResetTick: Int = 0
+    @State private var preloadTask: Task<Void, Never>?
+    @State private var chapterUpdateDebounceTask: Task<Void, Never>?
 
     private var currentHighlightRange: NSRange? {
         guard !activeSearchHits.isEmpty,
@@ -90,6 +92,8 @@ struct NovelReaderView: View {
             slices = []
             prevChapterPreload = nil
             nextChapterPreload = nil
+            preloadTask?.cancel()
+            preloadTask = nil
             currentChapterIndex = 0
             currentPage = 0
             crossPageSelectionRange = nil
@@ -135,15 +139,20 @@ struct NovelReaderView: View {
         .onChange(of: tts.currentSegmentRange) { newRange in
             handleTTSSegmentChanged(newRange)
         }
-        .onChange(of: theme.fontSize) { _ in repaginate(keepProgress: true) }
-        .onChange(of: theme.lineSpacing) { _ in repaginate(keepProgress: true) }
-        .onChange(of: theme.paragraphSpacing) { _ in repaginate(keepProgress: true) }
-        .onChange(of: theme.firstLineIndent) { _ in repaginate(keepProgress: true) }
-        .onChange(of: theme.horizontalPadding) { _ in repaginate(keepProgress: true) }
-        .onChange(of: theme.mode) { _ in repaginate(keepProgress: true) }
+        .onChange(of: theme.fontSize) { _ in repaginate(keepProgress: true, reformatPreloads: true) }
+        .onChange(of: theme.lineSpacing) { _ in repaginate(keepProgress: true, reformatPreloads: true) }
+        .onChange(of: theme.paragraphSpacing) { _ in repaginate(keepProgress: true, reformatPreloads: true) }
+        .onChange(of: theme.firstLineIndent) { _ in repaginate(keepProgress: true, reformatPreloads: true) }
+        .onChange(of: theme.horizontalPadding) { _ in repaginate(keepProgress: true, reformatPreloads: true) }
+        .onChange(of: theme.mode) { _ in repaginate(keepProgress: true, reformatPreloads: true) }
         .onReceive(connection.chapterUpdatedSubject) { pid, _ in
             guard pid == connection.selectedProjectId else { return }
-            Task { await syncChaptersSilently() }
+            chapterUpdateDebounceTask?.cancel()
+            chapterUpdateDebounceTask = Task {
+                try? await Task.sleep(nanoseconds: 800_000_000)
+                guard !Task.isCancelled else { return }
+                await syncChaptersSilently()
+            }
         }
         .task(id: connection.isStreaming) {
             guard connection.isStreaming else { return }
@@ -1000,7 +1009,7 @@ struct NovelReaderView: View {
 
         if hydratedFromCache {
             await syncChaptersSilently()
-            await preloadAdjacentChapters()
+            schedulePreloadAdjacentChapters()
             return
         }
 
@@ -1071,7 +1080,7 @@ struct NovelReaderView: View {
                 if listChanged {
                     prevChapterPreload = nil
                     nextChapterPreload = nil
-                    await preloadAdjacentChapters()
+                    schedulePreloadAdjacentChapters()
                 }
             } else {
                 let safeIdx = min(currentChapterIndex, list.count - 1)
@@ -1082,8 +1091,14 @@ struct NovelReaderView: View {
 
     private func loadChapter(at index: Int, keepPage: Bool, jumpToEnd: Bool = false, restoredPage: Int? = nil, targetCharOffset: Int? = nil) async {
         guard let pid = connection.selectedProjectId, index >= 0, index < chapters.count else { return }
+        let isSwitchingChapter = (chapterDetail?.id != chapters[index].id)
         currentChapterIndex = index
         let summary = chapters[index]
+        if isSwitchingChapter {
+            preloadTask?.cancel()
+            prevChapterPreload = nil
+            nextChapterPreload = nil
+        }
 
         if let cached = connection.loadCachedChapterDetail(projectId: pid, chapterId: summary.id),
            cached.updatedAt == summary.updatedAt,
@@ -1100,12 +1115,12 @@ struct NovelReaderView: View {
                existing.title == cached.title,
                !slices.isEmpty {
                 syncBridge()
-                await preloadAdjacentChapters()
+                schedulePreloadAdjacentChapters()
                 return
             }
             chapterDetail = cached
             repaginate(keepProgress: keepPage, jumpToEnd: jumpToEnd, restoredPage: restoredPage, targetCharOffset: targetCharOffset)
-            await preloadAdjacentChapters()
+            schedulePreloadAdjacentChapters()
             return
         }
 
@@ -1126,8 +1141,18 @@ struct NovelReaderView: View {
             }
             chapterDetail = detail
             repaginate(keepProgress: keepPage, jumpToEnd: jumpToEnd, restoredPage: restoredPage, targetCharOffset: targetCharOffset)
-            await preloadAdjacentChapters()
+            schedulePreloadAdjacentChapters()
         } catch {}
+    }
+
+    /// 延迟 250ms 在后台错峰预加载相邻章，优先确保当前章切换 0 卡顿上屏
+    private func schedulePreloadAdjacentChapters() {
+        preloadTask?.cancel()
+        preloadTask = Task {
+            try? await Task.sleep(nanoseconds: 250_000_000)
+            guard !Task.isCancelled else { return }
+            await preloadAdjacentChapters()
+        }
     }
 
     private func paginateChapter(_ detail: ChapterDetail) -> [PageSlice] {
@@ -1229,7 +1254,7 @@ struct NovelReaderView: View {
             nextChapterPreload = oldCurrent
             prevChapterPreload = nil
             syncBridge()
-            Task { await preloadAdjacentChapters() }
+            schedulePreloadAdjacentChapters()
             return
         }
         prevChapterPreload = nil
@@ -1250,14 +1275,14 @@ struct NovelReaderView: View {
             prevChapterPreload = oldCurrent
             nextChapterPreload = nil
             syncBridge()
-            Task { await preloadAdjacentChapters() }
+            schedulePreloadAdjacentChapters()
             return
         }
         nextChapterPreload = nil
         Task { await loadChapter(at: targetIdx, keepPage: false) }
     }
 
-    private func repaginate(keepProgress: Bool, jumpToEnd: Bool = false, restoredPage: Int? = nil, targetCharOffset: Int? = nil) {
+    private func repaginate(keepProgress: Bool, jumpToEnd: Bool = false, restoredPage: Int? = nil, targetCharOffset: Int? = nil, reformatPreloads: Bool = false) {
         guard let detail = chapterDetail else {
             syncBridge()
             return
@@ -1278,11 +1303,13 @@ struct NovelReaderView: View {
         } else {
             currentPage = 0
         }
-        if let prev = prevChapterPreload {
-            prevChapterPreload = PreloadedChapter(detail: prev.detail, slices: paginateChapter(prev.detail))
-        }
-        if let next = nextChapterPreload {
-            nextChapterPreload = PreloadedChapter(detail: next.detail, slices: paginateChapter(next.detail))
+        if reformatPreloads {
+            if let prev = prevChapterPreload {
+                prevChapterPreload = PreloadedChapter(detail: prev.detail, slices: paginateChapter(prev.detail))
+            }
+            if let next = nextChapterPreload {
+                nextChapterPreload = PreloadedChapter(detail: next.detail, slices: paginateChapter(next.detail))
+            }
         }
         syncBridge()
     }
