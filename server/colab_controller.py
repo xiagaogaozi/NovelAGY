@@ -405,20 +405,23 @@ class ColabController:
 
                 # 2. 通道 A：按性价比顺位直连申请 L4 -> G4 -> A100（L4 区域满载时自动切备用高显存卡，免傻等 240s）
                 last_err = ""
-                for target_gpu in ("L4", "G4", "A100"):
-                    if target_gpu != "L4":
-                        self._set_power("starting", f"[1/4] L4 机房暂时繁忙，自动切换申请 {target_gpu} GPU...")
+                for idx, target_gpu in enumerate(("L4", "G4", "A100")):
+                    if idx == 0:
+                        self._set_power("starting", f"[1/4] 正在向 Google 申请 {target_gpu} GPU...")
+                    else:
+                        prev_gpu = ("L4", "G4", "A100")[idx - 1]
+                        self._set_power("starting", f"[1/4] {prev_gpu} 暂不可用（{last_err}），自动切换申请 {target_gpu} GPU...")
                     nbh = hashlib.sha256(f"novelagy-{target_gpu.lower()}-{uuid.uuid4()}".encode()).hexdigest()[:44]
                     assign_url = f"https://colab.research.google.com/tun/m/assign?nbh={nbh}&variant=GPU&accelerator={target_gpu}&authuser=0"
                     try:
-                        r1 = await ctx.request.get(assign_url, headers=hdrs, timeout=25000)
+                        r1 = await ctx.request.get(assign_url, headers=hdrs, timeout=22000)
                     except Exception as exc:
-                        last_err = f"Colab {target_gpu} 预检网络波动: {exc}"
+                        last_err = f"{target_gpu} 预检波动"
                         continue
                     if r1.status in (401, 403) or self._is_login_or_challenge_url(r1.url or ""):
                         raise PermissionError("Google 登录已失效，请在沙盒 VNC 桌面重新登录一次")
                     if r1.status != 200:
-                        last_err = f"Colab {target_gpu} 预检返回 HTTP {r1.status}"
+                        last_err = f"HTTP {r1.status}"
                         continue
                     d1 = _strip_xssi(await r1.text())
                     if d1.get("endpoint") and (d1.get("runtimeProxyInfo") or {}).get("url"):
@@ -428,7 +431,7 @@ class ColabController:
 
                     xsrf = str(d1.get("token") or "")
                     if not xsrf:
-                        last_err = f"Colab {target_gpu} 未返回 XSRF Token"
+                        last_err = "无 XSRF Token"
                         continue
 
                     try:
@@ -440,10 +443,10 @@ class ColabController:
                                 "Origin": "https://colab.research.google.com",
                                 "Referer": "https://colab.research.google.com/",
                             },
-                            timeout=45000,
+                            timeout=38000,
                         )
                     except Exception as exc:
-                        last_err = f"Colab {target_gpu} 分配网络波动: {exc}"
+                        last_err = f"{target_gpu} 分配超时"
                         continue
                     if r2.status == 200:
                         d2 = _strip_xssi(await r2.text())
@@ -454,11 +457,11 @@ class ColabController:
                         if ep and purl and ptok:
                             await self._read_quota_from_context(page=None)
                             return ep, purl, ptok
-                    last_err = f"直连分配 {target_gpu} 遇到 HTTP {r2.status}"
-                    await asyncio.sleep(1.0)
+                    last_err = f"HTTP {r2.status}"
+                    await asyncio.sleep(0.8)
 
-                # 3. 通道 B：通过 Colab 网页前端选择 L4 并连接，轮询 /tun/m/assignments 接管新分配的 L4
-                self._set_power("starting", "[1/4] L4 直连排队超时，自动切换 Colab 网页通道申请 L4...")
+                # 3. 通道 B：通过 Colab 网页前端选择 L4 并连接，轮询 /tun/m/assignments 接管新分配的高显存 GPU
+                self._set_power("starting", "[1/4] L4/G4/A100 直连均繁忙，自动切换 Colab 网页通道申请 L4...")
                 nb_url = str(self._config.get("notebook_url") or "https://colab.research.google.com/")
                 page = self._pw_page
                 await page.goto(nb_url, wait_until="commit", timeout=45000)
@@ -510,9 +513,28 @@ class ColabController:
                             for item in adata.get("assignments") or []:
                                 acc = str(item.get("accelerator") or "").upper()
                                 proxy = item.get("runtimeProxyInfo") or {}
-                                if acc in ("L4", "A100", "G4", "H100") and item.get("endpoint") and proxy.get("url") and proxy.get("token"):
+                                ep = str(item.get("endpoint") or "")
+                                if acc in ("L4", "A100", "G4", "H100") and ep and proxy.get("url") and proxy.get("token"):
                                     await self._read_quota_from_context(page=None)
-                                    return str(item["endpoint"]), str(proxy["url"]).rstrip("/"), str(proxy["token"])
+                                    return ep, str(proxy["url"]).rstrip("/"), str(proxy["token"])
+                                # 若网页误分配了无法运行 Drama 3 的 T4，立即释放防止僵尸扣费
+                                if acc == "T4" and ep:
+                                    try:
+                                        u1 = await ctx.request.get(
+                                            f"https://colab.research.google.com/tun/m/unassign/{ep}?authuser=0",
+                                            headers=hdrs,
+                                            timeout=12000,
+                                        )
+                                        if u1.status == 200:
+                                            utok = str(_strip_xssi(await u1.text()).get("token") or "")
+                                            if utok:
+                                                await ctx.request.post(
+                                                    f"https://colab.research.google.com/tun/m/unassign/{ep}?authuser=0",
+                                                    headers={**hdrs, "X-Goog-Colab-Token": utok},
+                                                    timeout=12000,
+                                                )
+                                    except Exception:
+                                        pass
                     except Exception:
                         pass
 

@@ -722,7 +722,7 @@ final class SpeechTTSManager: NSObject, ObservableObject {
             throw SpeechTTSError.missingAPIKey
         }
 
-        let cacheKey = "\(config.mode.rawValue)|\(endpoint.absoluteString)|\(config.officialModel)|\(config.referenceId)|\(String(format: "%.2f", config.speed))|\(String(format: "%.1f", config.volume))|\(config.normalizeLoudness)|\(text)"
+        let cacheKey = "\(config.mode.rawValue)|\(endpoint.absoluteString)|\(config.officialModel)|\(config.activeReferenceId)|\(String(format: "%.2f", config.speed))|\(String(format: "%.1f", config.volume))|\(config.normalizeLoudness)|\(text)"
         let digest = SHA256.hash(data: Data(cacheKey.utf8)).map { String(format: "%02x", $0) }.joined()
         let cachedFile = cacheDir.appendingPathComponent("\(digest).\(config.format)")
         if FileManager.default.fileExists(atPath: cachedFile.path),
@@ -753,7 +753,7 @@ final class SpeechTTSManager: NSObject, ObservableObject {
                 "normalize_loudness": config.normalizeLoudness,
             ],
         ]
-        let refId = config.referenceId.trimmingCharacters(in: .whitespacesAndNewlines)
+        let refId = config.activeReferenceId.trimmingCharacters(in: .whitespacesAndNewlines)
         if !refId.isEmpty {
             bodyDict["reference_id"] = refId
         }

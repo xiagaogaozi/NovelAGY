@@ -191,6 +191,7 @@ struct AudiobookColabConsoleView: View {
                 .padding(16)
             }
             .background(p.bgCanvas.ignoresSafeArea())
+            .scrollDismissesKeyboard(.interactively)
             .navigationTitle("离线配音与 Colab 控制")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -204,6 +205,12 @@ struct AudiobookColabConsoleView: View {
                         Image(systemName: "arrow.clockwise")
                     }
                     .disabled(isLoadingStatus)
+                }
+                ToolbarItemGroup(placement: .keyboard) {
+                    Spacer()
+                    Button("收起键盘") {
+                        UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
+                    }
                 }
             }
             .task {

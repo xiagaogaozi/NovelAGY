@@ -14,6 +14,7 @@ struct NovelAGYApp: App {
                 .environmentObject(theme)
                 .environmentObject(tts)
                 .preferredColorScheme(theme.preferredColorScheme)
+                .background(GlobalKeyboardDismissInstaller())
         }
     }
 }
@@ -694,6 +695,119 @@ private struct RootContainerView: View {
                         }
                     }
             )
+        }
+    }
+}
+
+/// 全局窗口级点击空白收键盘安装器：覆盖主界面及所有 Sheet/模态弹窗；仅在键盘弹出时激活，零干扰阅读器翻页与按钮点击。
+private struct GlobalKeyboardDismissInstaller: UIViewRepresentable {
+    final class Coordinator: NSObject, UIGestureRecognizerDelegate {
+        private weak var installedWindow: UIWindow?
+        private var showObserver: NSObjectProtocol?
+        private var hideObserver: NSObjectProtocol?
+        private var isKeyboardVisible = false
+
+        func attachIfNeeded(to window: UIWindow?) {
+            guard let window, installedWindow !== window else { return }
+            installedWindow = window
+            installTap(on: window)
+
+            if showObserver == nil {
+                showObserver = NotificationCenter.default.addObserver(
+                    forName: UIResponder.keyboardWillShowNotification,
+                    object: nil,
+                    queue: .main
+                ) { [weak self] _ in
+                    guard let self else { return }
+                    self.isKeyboardVisible = true
+                    for scene in UIApplication.shared.connectedScenes {
+                        guard let ws = scene as? UIWindowScene else { continue }
+                        for w in ws.windows where !w.isHidden {
+                            let cls = NSStringFromClass(type(of: w))
+                            if cls.contains("Keyboard") || cls.contains("TextEffects") { continue }
+                            self.installTap(on: w)
+                        }
+                    }
+                }
+            }
+            if hideObserver == nil {
+                hideObserver = NotificationCenter.default.addObserver(
+                    forName: UIResponder.keyboardWillHideNotification,
+                    object: nil,
+                    queue: .main
+                ) { [weak self] _ in
+                    self?.isKeyboardVisible = false
+                }
+            }
+        }
+
+        private func installTap(on window: UIWindow) {
+            let tagName = "NovelAGY.GlobalKeyboardDismissTap"
+            if window.gestureRecognizers?.contains(where: { $0.name == tagName }) == true {
+                return
+            }
+            let tap = UITapGestureRecognizer(target: self, action: #selector(handleWindowTap(_:)))
+            tap.name = tagName
+            tap.cancelsTouchesInView = false
+            tap.delaysTouchesBegan = false
+            tap.delaysTouchesEnded = false
+            tap.delegate = self
+            window.addGestureRecognizer(tap)
+        }
+
+        deinit {
+            if let showObserver {
+                NotificationCenter.default.removeObserver(showObserver)
+            }
+            if let hideObserver {
+                NotificationCenter.default.removeObserver(hideObserver)
+            }
+        }
+
+        @objc private func handleWindowTap(_ recognizer: UITapGestureRecognizer) {
+            guard isKeyboardVisible, recognizer.state == .ended else { return }
+            UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
+        }
+
+        func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
+            guard isKeyboardVisible else { return false }
+            var v = touch.view
+            while let cur = v {
+                if cur is UITextField || cur is UITextView || cur is UISearchBar || cur is UISlider || cur is UISwitch {
+                    return false
+                }
+                let cls = NSStringFromClass(type(of: cur))
+                if cls.contains("TextField") || cls.contains("TextView") || cls.contains("TextEditor") || cls.contains("Keyboard") {
+                    return false
+                }
+                v = cur.superview
+            }
+            return true
+        }
+
+        func gestureRecognizer(
+            _ gestureRecognizer: UIGestureRecognizer,
+            shouldRecognizeSimultaneouslyWith otherGestureRecognizer: UIGestureRecognizer
+        ) -> Bool {
+            true
+        }
+    }
+
+    func makeCoordinator() -> Coordinator { Coordinator() }
+
+    func makeUIView(context: Context) -> UIView {
+        let v = UIView(frame: .zero)
+        v.isUserInteractionEnabled = false
+        v.backgroundColor = .clear
+        DispatchQueue.main.async {
+            context.coordinator.attachIfNeeded(to: v.window)
+        }
+        return v
+    }
+
+    func updateUIView(_ uiView: UIView, context: Context) {
+        DispatchQueue.main.async {
+            context.coordinator.attachIfNeeded(to: uiView.window)
         }
     }
 }

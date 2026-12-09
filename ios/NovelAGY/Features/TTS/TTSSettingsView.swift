@@ -52,11 +52,18 @@ struct TTSSettingsView: View {
                 .padding(18)
             }
             .background(p.bgCanvas.ignoresSafeArea())
+            .scrollDismissesKeyboard(.interactively)
             .navigationTitle("朗读引擎配置")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("完成") { dismiss() }
+                }
+                ToolbarItemGroup(placement: .keyboard) {
+                    Spacer()
+                    Button("收起键盘") {
+                        UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
+                    }
                 }
             }
             .onAppear {
@@ -88,6 +95,8 @@ struct TTSSettingsView: View {
                         withAnimation(.easeInOut(duration: 0.16)) {
                             tts.config.mode = mode
                             statusText = nil
+                            newPresetName = ""
+                            newPresetRefId = ""
                         }
                     } label: {
                         Text(mode.displayName)
@@ -234,13 +243,14 @@ struct TTSSettingsView: View {
 
     @ViewBuilder
     private func fishVoicePresetsSection(p: AntigravityPalette) -> some View {
+        let isSelfHosted = (tts.config.mode == .fishSelfHosted)
         VStack(alignment: .leading, spacing: 10) {
             HStack {
-                Text("音色 ID（reference_id）")
+                Text(isSelfHosted ? "自建接口音色 ID（reference_id）" : "Fish 官方音色 ID（reference_id）")
                     .font(.caption.weight(.semibold))
                     .foregroundColor(p.textSecondary)
                 Spacer()
-                if tts.config.mode == .fishOfficial {
+                if !isSelfHosted {
                     Button {
                         loadOfficialVoices()
                     } label: {
@@ -255,7 +265,10 @@ struct TTSSettingsView: View {
                 }
             }
 
-            TextField("32 位音色 ID（可留空使用默认音色）", text: $tts.config.referenceId)
+            TextField(
+                isSelfHosted ? "例如 mucheng / mucheng_drama（留空使用默认）" : "32 位官方音色 ID（可留空使用默认音色）",
+                text: $tts.config.activeReferenceId
+            )
                 .textInputAutocapitalization(.never)
                 .autocorrectionDisabled()
                 .padding(12)
@@ -270,7 +283,7 @@ struct TTSSettingsView: View {
                     .foregroundColor(p.textPrimary)
                     .clipShape(RoundedRectangle(cornerRadius: 8))
                     .frame(width: 96)
-                TextField("reference_id", text: $newPresetRefId)
+                TextField(isSelfHosted ? "自建音色 ID" : "官方 reference_id", text: $newPresetRefId)
                     .textInputAutocapitalization(.never)
                     .autocorrectionDisabled()
                     .padding(10)
@@ -281,8 +294,9 @@ struct TTSSettingsView: View {
                     let name = newPresetName.trimmingCharacters(in: .whitespacesAndNewlines)
                     let ref = newPresetRefId.trimmingCharacters(in: .whitespacesAndNewlines)
                     guard !name.isEmpty, !ref.isEmpty else { return }
-                    tts.config.presets.insert(TTSVoicePreset(name: name, referenceId: ref, model: tts.config.officialModel), at: 0)
-                    tts.config.referenceId = ref
+                    let modelTag = isSelfHosted ? "self-hosted" : tts.config.officialModel
+                    tts.config.activePresets.insert(TTSVoicePreset(name: name, referenceId: ref, model: modelTag), at: 0)
+                    tts.config.activeReferenceId = ref
                     newPresetName = ""
                     newPresetRefId = ""
                 }
@@ -294,13 +308,13 @@ struct TTSSettingsView: View {
                 .clipShape(RoundedRectangle(cornerRadius: 8))
             }
 
-            if !tts.config.presets.isEmpty {
+            if !tts.config.activePresets.isEmpty {
                 VStack(spacing: 6) {
-                    ForEach(tts.config.presets) { preset in
-                        let selected = (tts.config.referenceId == preset.referenceId)
+                    ForEach(tts.config.activePresets) { preset in
+                        let selected = (tts.config.activeReferenceId == preset.referenceId)
                         HStack {
                             Button {
-                                tts.config.referenceId = preset.referenceId
+                                tts.config.activeReferenceId = preset.referenceId
                             } label: {
                                 HStack {
                                     Image(systemName: selected ? "checkmark.circle.fill" : "circle")
@@ -320,7 +334,7 @@ struct TTSSettingsView: View {
                             .buttonStyle(.plain)
 
                             Button {
-                                tts.config.presets.removeAll { $0.id == preset.id }
+                                tts.config.activePresets.removeAll { $0.id == preset.id }
                             } label: {
                                 Image(systemName: "trash")
                                     .font(.caption)

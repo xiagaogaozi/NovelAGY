@@ -292,6 +292,7 @@ struct TTSConfig: Codable, Equatable {
     var selfHostedBaseURL: String
     var officialModel: String
     var referenceId: String
+    var selfHostedReferenceId: String
     var format: String
     var speed: Double
     var volume: Double
@@ -299,6 +300,7 @@ struct TTSConfig: Codable, Equatable {
     var temperature: Double
     var topP: Double
     var presets: [TTSVoicePreset]
+    var selfHostedPresets: [TTSVoicePreset]
 
     static let defaultModels: [String] = ["s3-pro-free", "s3-pro", "s2-pro", "s1", "speech-1.6"]
 
@@ -309,14 +311,93 @@ struct TTSConfig: Codable, Equatable {
         selfHostedBaseURL: "",
         officialModel: "s3-pro",
         referenceId: "",
+        selfHostedReferenceId: "",
         format: "mp3",
         speed: 1.0,
         volume: 0.0,
         normalizeLoudness: true,
         temperature: 0.7,
         topP: 0.7,
-        presets: []
+        presets: [],
+        selfHostedPresets: []
     )
+
+    init(
+        mode: TTSProviderMode,
+        systemVoiceIdentifier: String,
+        officialBaseURL: String,
+        selfHostedBaseURL: String,
+        officialModel: String,
+        referenceId: String,
+        selfHostedReferenceId: String = "",
+        format: String,
+        speed: Double,
+        volume: Double,
+        normalizeLoudness: Bool,
+        temperature: Double,
+        topP: Double,
+        presets: [TTSVoicePreset],
+        selfHostedPresets: [TTSVoicePreset] = []
+    ) {
+        self.mode = mode
+        self.systemVoiceIdentifier = systemVoiceIdentifier
+        self.officialBaseURL = officialBaseURL
+        self.selfHostedBaseURL = selfHostedBaseURL
+        self.officialModel = officialModel
+        self.referenceId = referenceId
+        self.selfHostedReferenceId = selfHostedReferenceId
+        self.format = format
+        self.speed = speed
+        self.volume = volume
+        self.normalizeLoudness = normalizeLoudness
+        self.temperature = temperature
+        self.topP = topP
+        self.presets = presets
+        self.selfHostedPresets = selfHostedPresets
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let def = TTSConfig.default
+        self.mode = (try? c.decode(TTSProviderMode.self, forKey: .mode)) ?? def.mode
+        self.systemVoiceIdentifier = (try? c.decode(String.self, forKey: .systemVoiceIdentifier)) ?? def.systemVoiceIdentifier
+        self.officialBaseURL = (try? c.decode(String.self, forKey: .officialBaseURL)) ?? def.officialBaseURL
+        self.selfHostedBaseURL = (try? c.decode(String.self, forKey: .selfHostedBaseURL)) ?? def.selfHostedBaseURL
+        self.officialModel = (try? c.decode(String.self, forKey: .officialModel)) ?? def.officialModel
+        self.referenceId = (try? c.decode(String.self, forKey: .referenceId)) ?? def.referenceId
+        self.selfHostedReferenceId = (try? c.decodeIfPresent(String.self, forKey: .selfHostedReferenceId)) ?? def.selfHostedReferenceId
+        self.format = (try? c.decode(String.self, forKey: .format)) ?? def.format
+        self.speed = (try? c.decode(Double.self, forKey: .speed)) ?? def.speed
+        self.volume = (try? c.decode(Double.self, forKey: .volume)) ?? def.volume
+        self.normalizeLoudness = (try? c.decode(Bool.self, forKey: .normalizeLoudness)) ?? def.normalizeLoudness
+        self.temperature = (try? c.decode(Double.self, forKey: .temperature)) ?? def.temperature
+        self.topP = (try? c.decode(Double.self, forKey: .topP)) ?? def.topP
+        self.presets = (try? c.decode([TTSVoicePreset].self, forKey: .presets)) ?? def.presets
+        self.selfHostedPresets = (try? c.decodeIfPresent([TTSVoicePreset].self, forKey: .selfHostedPresets)) ?? def.selfHostedPresets
+    }
+
+    /// 按当前模式分流：Fish 官方与自建接口各自独立存储当前音色 ID 与预设列表
+    var activeReferenceId: String {
+        get { mode == .fishSelfHosted ? selfHostedReferenceId : referenceId }
+        set {
+            if mode == .fishSelfHosted {
+                selfHostedReferenceId = newValue
+            } else {
+                referenceId = newValue
+            }
+        }
+    }
+
+    var activePresets: [TTSVoicePreset] {
+        get { mode == .fishSelfHosted ? selfHostedPresets : presets }
+        set {
+            if mode == .fishSelfHosted {
+                selfHostedPresets = newValue
+            } else {
+                presets = newValue
+            }
+        }
+    }
 
     var activeEndpointURL: URL? {
         let raw = (mode == .fishOfficial ? officialBaseURL : selfHostedBaseURL)
