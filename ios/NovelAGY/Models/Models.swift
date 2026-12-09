@@ -403,9 +403,16 @@ struct TTSConfig: Codable, Equatable {
         let raw = (mode == .fishOfficial ? officialBaseURL : selfHostedBaseURL)
             .trimmingCharacters(in: .whitespacesAndNewlines)
         guard !raw.isEmpty else { return nil }
-        let trimmed = raw.hasSuffix("/") ? String(raw.dropLast()) : raw
-        if trimmed.lowercased().hasSuffix("/v1/tts") {
+        var trimmed = raw
+        while trimmed.hasSuffix("/") {
+            trimmed.removeLast()
+        }
+        let lower = trimmed.lowercased()
+        if lower.hasSuffix("/v1/tts") {
             return URL(string: trimmed)
+        }
+        if lower.hasSuffix("/v1") {
+            return URL(string: trimmed + "/tts")
         }
         return URL(string: trimmed + "/v1/tts")
     }
@@ -413,9 +420,14 @@ struct TTSConfig: Codable, Equatable {
     var activeReferencesListURL: URL? {
         let raw = officialBaseURL.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !raw.isEmpty else { return nil }
-        var base = raw.hasSuffix("/") ? String(raw.dropLast()) : raw
+        var base = raw
+        while base.hasSuffix("/") {
+            base.removeLast()
+        }
         if base.lowercased().hasSuffix("/v1/tts") {
             base = String(base.dropLast("/v1/tts".count))
+        } else if base.lowercased().hasSuffix("/v1") {
+            base = String(base.dropLast("/v1".count))
         }
         return URL(string: base + "/model?self=true&page_size=50")
     }

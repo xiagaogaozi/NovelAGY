@@ -33,6 +33,7 @@ struct ManualEditSheet: View {
                     .font(.body)
                     .foregroundColor(p.textPrimary)
                     .scrollContentBackground(.hidden)
+                    .scrollDismissesKeyboard(.interactively)
                     .padding(10)
                     .background(p.bgElevated)
                     .clipShape(RoundedRectangle(cornerRadius: 12))
@@ -68,6 +69,12 @@ struct ManualEditSheet: View {
                         }
                     }
                     .disabled(isSaving || editedText == originalText)
+                }
+                ToolbarItemGroup(placement: .keyboard) {
+                    Spacer()
+                    Button("收起键盘") {
+                        UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
+                    }
                 }
             }
         }

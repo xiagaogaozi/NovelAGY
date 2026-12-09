@@ -773,16 +773,35 @@ private struct GlobalKeyboardDismissInstaller: UIViewRepresentable {
             guard isKeyboardVisible else { return false }
             var v = touch.view
             while let cur = v {
-                if cur is UITextField || cur is UITextView || cur is UISearchBar || cur is UISlider || cur is UISwitch {
+                if cur is UITextField || cur is UITextView || cur is UISearchBar || cur is UISlider || cur is UISwitch || cur is UITextInput {
                     return false
                 }
                 let cls = NSStringFromClass(type(of: cur))
-                if cls.contains("TextField") || cls.contains("TextView") || cls.contains("TextEditor") || cls.contains("Keyboard") {
+                if cls.contains("TextField") || cls.contains("TextView") || cls.contains("TextEditor") || cls.contains("TextLayout") || cls.contains("TextContainer") || cls.contains("Keyboard") {
                     return false
                 }
                 v = cur.superview
             }
+            // 若点击落在当前活跃输入框（及其外扩 12pt 边距）内，绝不收起键盘，避免编辑区边缘误触
+            if let win = touch.window, let activeInput = Self.findFirstResponderView(in: win) {
+                let rectInWin = activeInput.convert(activeInput.bounds, to: win).insetBy(dx: -12, dy: -12)
+                if rectInWin.contains(touch.location(in: win)) {
+                    return false
+                }
+            }
             return true
+        }
+
+        private static func findFirstResponderView(in view: UIView) -> UIView? {
+            if view.isFirstResponder {
+                return view
+            }
+            for sub in view.subviews {
+                if let found = findFirstResponderView(in: sub) {
+                    return found
+                }
+            }
+            return nil
         }
 
         func gestureRecognizer(

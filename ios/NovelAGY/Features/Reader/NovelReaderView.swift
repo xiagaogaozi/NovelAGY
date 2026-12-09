@@ -47,7 +47,7 @@ struct NovelReaderView: View {
     @State private var isLoading = false
     @State private var bookmarkToast: String?
 
-    @State private var manualEditPayload: TextSelectionPayload?
+    @State private var manualEditItem: IdentifiablePayload?
     @State private var crossPageSelectionRange: NSRange?
     @State private var programmaticTurnToken: Int = 0
     @State private var programmaticTurnDirection: Int = 1
@@ -173,10 +173,7 @@ struct NovelReaderView: View {
         .onAppear {
             attachTTSNextChapterHook()
         }
-        .sheet(item: Binding(
-            get: { manualEditPayload.map { IdentifiablePayload(payload: $0) } },
-            set: { if $0 == nil { manualEditPayload = nil } }
-        )) { wrapper in
+        .sheet(item: $manualEditItem) { wrapper in
             if let pid = connection.selectedProjectId, let detail = chapterDetail {
                 ManualEditSheet(chapterTitle: detail.title, originalText: wrapper.payload.selectedText) { newText in
                     let updated = try await connection.replaceExcerpt(
@@ -250,7 +247,7 @@ struct NovelReaderView: View {
                             onSwipeDownBookmark: { toggleCurrentPageBookmark() },
                             onManualEdit: { payload in
                                 crossPageSelectionRange = nil
-                                manualEditPayload = payload
+                                manualEditItem = IdentifiablePayload(payload: payload)
                             },
                             onSendToAGY: { payload in
                                 crossPageSelectionRange = nil
@@ -282,7 +279,7 @@ struct NovelReaderView: View {
                 Task { await loadCurrentProjectChapters() }
             }
             .onChange(of: geo.size) { _ in
-                if manualEditPayload == nil {
+                if manualEditItem == nil {
                     updateContainerSize(size)
                 }
             }
@@ -374,7 +371,7 @@ struct NovelReaderView: View {
                 Button {
                     if let payload = buildPayloadFromGlobalRange(range, detail: detail) {
                         crossPageSelectionRange = nil
-                        manualEditPayload = payload
+                        manualEditItem = IdentifiablePayload(payload: payload)
                     }
                 } label: {
                     Label("修改", systemImage: "pencil")
