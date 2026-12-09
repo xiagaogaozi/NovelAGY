@@ -223,10 +223,13 @@ class AgyAcpBackend:
         return found or self.agy_bin
 
     async def start(self) -> None:
-        """启动并初始化常驻 `agy acp` 进程（幂等）。"""
+        """启动并初始化常驻 `agy acp` 进程（幂等；若读循环已退出则先清理僵尸进程再重启）。"""
         async with self._start_lock:
-            if self._proc is not None and self._proc.returncode is None:
+            reader_alive = self._reader_task is not None and not self._reader_task.done()
+            if self._proc is not None and self._proc.returncode is None and reader_alive:
                 return
+            if self._proc is not None or self._reader_task is not None:
+                await self.stop()
             # 新启 ACP 进程后，旧进程内存中的 sessionId 均已失效
             self._local_to_acp_session.clear()
             cmd = [
@@ -244,6 +247,7 @@ class AgyAcpBackend:
                 stdin=asyncio.subprocess.PIPE,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.DEVNULL,
+                limit=64 * 1024 * 1024,  # 64MB 行缓冲，避免长章节/tool_call 超过 64KB 默认上限炸毁读循环
                 env=env,
             )
             self._reader_task = asyncio.create_task(self._read_loop())
@@ -294,10 +298,17 @@ class AgyAcpBackend:
         await self._send_raw({"jsonrpc": "2.0", "method": method, "params": params})
 
     async def _read_loop(self) -> None:
-        assert self._proc is not None and self._proc.stdout is not None
+        proc = self._proc
+        assert proc is not None and proc.stdout is not None
+        exit_reason = "Antigravity ACP 进程已退出"
         try:
             while True:
-                raw_line = await self._proc.stdout.readline()
+                try:
+                    raw_line = await proc.stdout.readline()
+                except ValueError as exc:
+                    # 极端超长单行兜底（超过 64MB）：跳过该残片而不崩溃整个读循环
+                    print(f"[NovelAGY] ACP 输出单行超限已跳过: {exc!r}")
+                    continue
                 if not raw_line:
                     break
                 line = raw_line.decode("utf-8", errors="replace").strip()
@@ -326,10 +337,22 @@ class AgyAcpBackend:
                             await q.put(ev)
         except asyncio.CancelledError:
             raise
+        except Exception as exc:
+            exit_reason = f"Antigravity ACP 通信异常: {exc!r}"
+            print(f"[NovelAGY] {exit_reason}")
         finally:
+            # 读循环一旦结束，立即清理可能仍存活的僵尸子进程，避免后续请求假死
+            if self._proc is proc:
+                if proc.returncode is None:
+                    try:
+                        proc.terminate()
+                    except Exception:
+                        pass
+                self._proc = None
+                self._local_to_acp_session.clear()
             for fut in list(self._pending.values()):
                 if not fut.done():
-                    fut.set_exception(RuntimeError("Antigravity ACP 进程已退出"))
+                    fut.set_exception(RuntimeError(exit_reason))
             for q in list(self._session_queues.values()):
                 await q.put(None)
 
@@ -422,7 +445,7 @@ class AgyAcpBackend:
         except Exception as exc:
             if self._is_session_not_found(exc):
                 raise
-            print(f"[NovelAGY] 切换模型 {model} 警告（继续使用默认模型）: {exc}")
+            print(f"[NovelAGY] 切换模型 {model} 警告（继续使用默认模型）: {exc!r}")
 
     async def stream_chat(
         self,

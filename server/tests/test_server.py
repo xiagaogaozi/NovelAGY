@@ -567,3 +567,63 @@ def test_audiobook_import_manifest_and_colab_status(tmp_path: Path) -> None:
     assert isinstance(v_list.json().get("voices"), list)
     v_missing = client.get("/api/colab/voices/nonexistent_voice/audio", headers=headers)
     assert v_missing.status_code == 404
+
+
+def test_acp_large_json_line_and_reader_recovery(tmp_path: Path) -> None:
+    """验证 ACP 读循环可安全处理超过 64KB 的超长 JSON-RPC 行，且读循环退出后会清理僵尸进程句柄。"""
+    import asyncio
+    from agent_backend import AgyAcpBackend
+
+    backend = AgyAcpBackend(default_cwd=tmp_path)
+
+    async def run() -> None:
+        reader = asyncio.StreamReader(limit=64 * 1024 * 1024)
+        big_text = "甲" * 40000  # UTF-8 约 120KB，远超 Python 默认 64KB limit
+        payload = (
+            json.dumps(
+                {
+                    "jsonrpc": "2.0",
+                    "method": "session/update",
+                    "params": {
+                        "sessionId": "sid-big",
+                        "update": {
+                            "sessionUpdate": "agent_message_chunk",
+                            "content": {"type": "text", "text": big_text},
+                        },
+                    },
+                },
+                ensure_ascii=False,
+            )
+            + "\n"
+        ).encode("utf-8")
+        assert len(payload) > 100000
+        reader.feed_data(payload)
+        reader.feed_eof()
+
+        terminated = {"flag": False}
+
+        class _FakeProc:
+            returncode = None
+            stdout = reader
+
+            def terminate(self) -> None:
+                terminated["flag"] = True
+
+        q: asyncio.Queue[AgentEvent | None] = asyncio.Queue()
+        backend._proc = _FakeProc()  # type: ignore[assignment]
+        backend._session_queues["sid-big"] = q
+        backend._local_to_acp_session["c1"] = "sid-big"
+
+        await backend._read_loop()
+
+        ev = await q.get()
+        assert ev is not None and ev.type == "text_delta"
+        assert len(ev.data["text"]) == 40000
+        assert await q.get() is None
+        # 读循环结束后，僵尸子进程必须被终止并置空句柄，保证下次 start() 会自动重启
+        assert terminated["flag"] is True
+        assert backend._proc is None
+        assert backend._local_to_acp_session == {}
+
+    asyncio.run(run())
+
