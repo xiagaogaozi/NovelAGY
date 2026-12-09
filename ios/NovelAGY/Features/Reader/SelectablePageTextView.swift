@@ -9,6 +9,7 @@ struct TextSelectionPayload {
 }
 
 final class NovelPageViewController: UIViewController, UITextViewDelegate, UIGestureRecognizerDelegate {
+    let chapterId: String
     let pageIndex: Int
     private let slice: PageSlice
     private let fullChapterText: String
@@ -36,6 +37,7 @@ final class NovelPageViewController: UIViewController, UITextViewDelegate, UIGes
     private let textView = UITextView()
 
     init(
+        chapterId: String,
         pageIndex: Int,
         slice: PageSlice,
         fullChapterText: String,
@@ -46,6 +48,7 @@ final class NovelPageViewController: UIViewController, UITextViewDelegate, UIGes
         isBookmarked: Bool = false,
         highlightGlobalRange: NSRange? = nil
     ) {
+        self.chapterId = chapterId
         self.pageIndex = pageIndex
         self.slice = slice
         self.fullChapterText = fullChapterText

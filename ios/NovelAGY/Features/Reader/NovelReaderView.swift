@@ -35,6 +35,8 @@ struct NovelReaderView: View {
     @State private var currentChapterIndex: Int = 0
     @State private var chapterDetail: ChapterDetail?
     @State private var slices: [PageSlice] = []
+    @State private var prevChapterPreload: PreloadedChapter?
+    @State private var nextChapterPreload: PreloadedChapter?
     @State private var currentPage: Int = 0
     @State private var containerSize: CGSize = .zero
     @State private var isLoading = false
@@ -87,6 +89,8 @@ struct NovelReaderView: View {
                                 isDark: theme.mode == .dark,
                                 hasPreviousChapter: currentChapterIndex > 0,
                                 hasNextChapter: currentChapterIndex + 1 < chapters.count,
+                                prevPreload: prevChapterPreload,
+                                nextPreload: nextChapterPreload,
                                 isCurrentPageBookmarked: { pageIdx in
                                     isPageBookmarked(pageIndex: pageIdx)
                                 },
@@ -424,6 +428,8 @@ struct NovelReaderView: View {
         guard let pid = connection.selectedProjectId else {
             chapters = []
             chapterDetail = nil
+            prevChapterPreload = nil
+            nextChapterPreload = nil
             bookmarks = []
             syncBridge()
             return
@@ -438,6 +444,8 @@ struct NovelReaderView: View {
             if list.isEmpty {
                 chapterDetail = nil
                 slices = []
+                prevChapterPreload = nil
+                nextChapterPreload = nil
                 syncBridge()
                 return
             }
@@ -483,6 +491,11 @@ struct NovelReaderView: View {
                 } else if listChanged {
                     syncBridge()
                 }
+                if listChanged {
+                    prevChapterPreload = nil
+                    nextChapterPreload = nil
+                    await preloadAdjacentChapters()
+                }
             } else if chapterDetail == nil {
                 await loadChapter(at: 0, keepPage: false)
             } else {
@@ -513,7 +526,56 @@ struct NovelReaderView: View {
             }
             chapterDetail = detail
             repaginate(keepProgress: keepPage, jumpToEnd: jumpToEnd, restoredPage: restoredPage, targetCharOffset: targetCharOffset)
+            await preloadAdjacentChapters()
         } catch {}
+    }
+
+    private func paginateChapter(_ detail: ChapterDetail) -> [PageSlice] {
+        PaginationEngine.paginate(
+            text: detail.content,
+            chapterTitle: detail.title,
+            containerSize: containerSize,
+            fontSize: theme.fontSize,
+            lineSpacing: theme.lineSpacing,
+            paragraphSpacing: theme.paragraphSpacing,
+            firstLineIndent: theme.firstLineIndent,
+            textColor: theme.palette.uiTextPrimary
+        )
+    }
+
+    /// 后台静默预加载上一章与下一章并提前完成分页，实现真正的零闪烁无缝跨章翻页
+    private func preloadAdjacentChapters() async {
+        guard let pid = connection.selectedProjectId,
+              containerSize.width > 50,
+              containerSize.height > 100 else { return }
+
+        let idx = currentChapterIndex
+        let prevTargetId: String? = (idx > 0 && idx - 1 < chapters.count) ? chapters[idx - 1].id : nil
+        let nextTargetId: String? = (idx + 1 < chapters.count) ? chapters[idx + 1].id : nil
+
+        if let prevId = prevTargetId {
+            if prevChapterPreload?.detail.id != prevId {
+                if let detail = try? await connection.fetchChapterDetail(projectId: pid, chapterId: prevId) {
+                    if currentChapterIndex == idx {
+                        prevChapterPreload = PreloadedChapter(detail: detail, slices: paginateChapter(detail))
+                    }
+                }
+            }
+        } else {
+            prevChapterPreload = nil
+        }
+
+        if let nextId = nextTargetId {
+            if nextChapterPreload?.detail.id != nextId {
+                if let detail = try? await connection.fetchChapterDetail(projectId: pid, chapterId: nextId) {
+                    if currentChapterIndex == idx {
+                        nextChapterPreload = PreloadedChapter(detail: detail, slices: paginateChapter(detail))
+                    }
+                }
+            }
+        } else {
+            nextChapterPreload = nil
+        }
     }
 
     private func jumpToSavedLocation(_ loc: SavedReadingPosition) async {
@@ -543,12 +605,45 @@ struct NovelReaderView: View {
 
     private func goPreviousChapter(jumpToLastPage: Bool) {
         guard currentChapterIndex > 0 else { return }
-        Task { await loadChapter(at: currentChapterIndex - 1, keepPage: false, jumpToEnd: jumpToLastPage) }
+        let targetIdx = currentChapterIndex - 1
+        if targetIdx < chapters.count,
+           let preloaded = prevChapterPreload,
+           preloaded.detail.id == chapters[targetIdx].id,
+           !preloaded.slices.isEmpty {
+            let oldCurrent = chapterDetail.map { PreloadedChapter(detail: $0, slices: slices) }
+            currentChapterIndex = targetIdx
+            chapterDetail = preloaded.detail
+            slices = preloaded.slices
+            currentPage = jumpToLastPage ? max(0, preloaded.slices.count - 1) : 0
+            nextChapterPreload = oldCurrent
+            prevChapterPreload = nil
+            syncBridge()
+            Task { await preloadAdjacentChapters() }
+            return
+        }
+        prevChapterPreload = nil
+        Task { await loadChapter(at: targetIdx, keepPage: false, jumpToEnd: jumpToLastPage) }
     }
 
     private func goNextChapter() {
         guard currentChapterIndex + 1 < chapters.count else { return }
-        Task { await loadChapter(at: currentChapterIndex + 1, keepPage: false) }
+        let targetIdx = currentChapterIndex + 1
+        if let preloaded = nextChapterPreload,
+           preloaded.detail.id == chapters[targetIdx].id,
+           !preloaded.slices.isEmpty {
+            let oldCurrent = chapterDetail.map { PreloadedChapter(detail: $0, slices: slices) }
+            currentChapterIndex = targetIdx
+            chapterDetail = preloaded.detail
+            slices = preloaded.slices
+            currentPage = 0
+            prevChapterPreload = oldCurrent
+            nextChapterPreload = nil
+            syncBridge()
+            Task { await preloadAdjacentChapters() }
+            return
+        }
+        nextChapterPreload = nil
+        Task { await loadChapter(at: targetIdx, keepPage: false) }
     }
 
     private func repaginate(keepProgress: Bool, jumpToEnd: Bool = false, restoredPage: Int? = nil, targetCharOffset: Int? = nil) {
@@ -557,16 +652,7 @@ struct NovelReaderView: View {
             return
         }
         let prevOffset: Int? = (keepProgress && currentPage < slices.count) ? slices[currentPage].range.location : nil
-        let computed = PaginationEngine.paginate(
-            text: detail.content,
-            chapterTitle: detail.title,
-            containerSize: containerSize,
-            fontSize: theme.fontSize,
-            lineSpacing: theme.lineSpacing,
-            paragraphSpacing: theme.paragraphSpacing,
-            firstLineIndent: theme.firstLineIndent,
-            textColor: theme.palette.uiTextPrimary
-        )
+        let computed = paginateChapter(detail)
         slices = computed
         if let targetCharOffset, let idx = computed.firstIndex(where: { NSLocationInRange(targetCharOffset, $0.range) }) {
             currentPage = idx
@@ -576,8 +662,18 @@ struct NovelReaderView: View {
             currentPage = max(0, min(restoredPage, max(0, computed.count - 1)))
         } else if let prevOffset, let idx = computed.firstIndex(where: { NSLocationInRange(prevOffset, $0.range) }) {
             currentPage = idx
-        } else {
+        } else if keepProgress {
             currentPage = max(0, min(currentPage, max(0, computed.count - 1)))
+        } else {
+            // 切换到全新章节时强制回到第一页，绝不继承上一章页码
+            currentPage = 0
+        }
+        // 排版样式变更时同步重排已预加载的相邻章，避免翻章后字号/配色不一致
+        if let prev = prevChapterPreload {
+            prevChapterPreload = PreloadedChapter(detail: prev.detail, slices: paginateChapter(prev.detail))
+        }
+        if let next = nextChapterPreload {
+            nextChapterPreload = PreloadedChapter(detail: next.detail, slices: paginateChapter(next.detail))
         }
         syncBridge()
     }

@@ -1,7 +1,7 @@
 {
   "name": "novel-agy",
   "displayName": "NovelAGY 手机连接",
-  "version": "1.0.1",
+  "version": "1.0.2",
   "description": "在 Antigravity 侧边栏直接开关 NovelAGY 手机桥接服务并显示扫码二维码。",
   "logo": "assets/logo.svg",
   "suggestedPrompts": [

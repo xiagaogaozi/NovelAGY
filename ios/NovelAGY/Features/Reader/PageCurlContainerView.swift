@@ -1,6 +1,11 @@
 import SwiftUI
 import UIKit
 
+struct PreloadedChapter {
+    let detail: ChapterDetail
+    let slices: [PageSlice]
+}
+
 struct PageCurlContainerView: UIViewControllerRepresentable {
     let chapterId: String
     let slices: [PageSlice]
@@ -14,6 +19,8 @@ struct PageCurlContainerView: UIViewControllerRepresentable {
     let isDark: Bool
     let hasPreviousChapter: Bool
     let hasNextChapter: Bool
+    let prevPreload: PreloadedChapter?
+    let nextPreload: PreloadedChapter?
     let isCurrentPageBookmarked: (Int) -> Bool
     let highlightGlobalRange: NSRange?
 
@@ -94,13 +101,24 @@ struct PageCurlContainerView: UIViewControllerRepresentable {
             lastHighlightSig = p.highlightGlobalRange.map { "\($0.location)-\($0.length)" } ?? ""
         }
 
+        func recordPreloadedSnapshot(preload: PreloadedChapter, styleSignature: String) {
+            lastChapterId = preload.detail.id
+            lastContentLength = preload.detail.content.count
+            lastContentHash = preload.detail.content.hashValue
+            lastSliceCount = preload.slices.count
+            lastStyleSignature = styleSignature
+            lastBookmarkFlag = false
+            lastHighlightSig = ""
+        }
+
         func needsReload(pvc: UIPageViewController, parent p: PageCurlContainerView, safePage: Int) -> Bool {
             let bmFlag = p.isCurrentPageBookmarked(safePage)
             let hiSig = p.highlightGlobalRange.map { "\($0.location)-\($0.length)" } ?? ""
             guard let currentVC = pvc.viewControllers?.first as? NovelPageViewController else {
                 return true
             }
-            return currentVC.pageIndex != safePage
+            return currentVC.chapterId != p.chapterId
+                || currentVC.pageIndex != safePage
                 || lastChapterId != p.chapterId
                 || lastContentLength != p.fullChapterText.count
                 || lastContentHash != p.fullChapterText.hashValue
@@ -126,6 +144,7 @@ struct PageCurlContainerView: UIViewControllerRepresentable {
         func makeVC(for index: Int) -> NovelPageViewController? {
             guard index >= 0, index < parent.slices.count else { return nil }
             let vc = NovelPageViewController(
+                chapterId: parent.chapterId,
                 pageIndex: index,
                 slice: parent.slices[index],
                 fullChapterText: parent.fullChapterText,
@@ -136,6 +155,29 @@ struct PageCurlContainerView: UIViewControllerRepresentable {
                 isBookmarked: parent.isCurrentPageBookmarked(index),
                 highlightGlobalRange: parent.highlightGlobalRange
             )
+            attachCallbacks(to: vc)
+            return vc
+        }
+
+        func makeAdjacentVC(preload: PreloadedChapter, pageIndex: Int) -> NovelPageViewController? {
+            guard pageIndex >= 0, pageIndex < preload.slices.count else { return nil }
+            let vc = NovelPageViewController(
+                chapterId: preload.detail.id,
+                pageIndex: pageIndex,
+                slice: preload.slices[pageIndex],
+                fullChapterText: preload.detail.content,
+                chapterTitle: preload.detail.title,
+                totalPages: preload.slices.count,
+                horizontalPadding: parent.horizontalPadding,
+                palette: parent.palette,
+                isBookmarked: false,
+                highlightGlobalRange: nil
+            )
+            attachCallbacks(to: vc)
+            return vc
+        }
+
+        private func attachCallbacks(to vc: NovelPageViewController) {
             vc.onManualEdit = parent.onManualEdit
             vc.onSendToAGY = parent.onSendToAGY
             vc.onSwipeDownBookmark = parent.onSwipeDownBookmark
@@ -158,11 +200,11 @@ struct PageCurlContainerView: UIViewControllerRepresentable {
                     }
                 }
             }
-            return vc
         }
 
-        private func makeBacksideVC(for frontVC: NovelPageViewController) -> PageBacksideViewController {
+        private func makeBacksideVC(for frontVC: NovelPageViewController, targetChapterId: String? = nil) -> PageBacksideViewController {
             PageBacksideViewController(
+                chapterId: targetChapterId ?? frontVC.chapterId,
                 pageIndex: frontVC.pageIndex,
                 sourceView: frontVC.view,
                 isDark: parent.isDark,
@@ -172,8 +214,12 @@ struct PageCurlContainerView: UIViewControllerRepresentable {
 
         func pageViewController(_ pageViewController: UIPageViewController, viewControllerBefore viewController: UIViewController) -> UIViewController? {
             if let backVC = viewController as? PageBacksideViewController {
-                if backVC.pageIndex >= 0 && backVC.pageIndex < parent.slices.count {
+                if backVC.chapterId == parent.chapterId, backVC.pageIndex >= 0, backVC.pageIndex < parent.slices.count {
                     return makeVC(for: backVC.pageIndex)
+                }
+                if let prev = parent.prevPreload, backVC.chapterId == prev.detail.id, !prev.slices.isEmpty {
+                    let lastIdx = max(0, min(backVC.pageIndex, prev.slices.count - 1))
+                    return makeAdjacentVC(preload: prev, pageIndex: lastIdx)
                 }
                 if backVC.pageIndex < 0 && parent.hasPreviousChapter {
                     return ChapterEdgeTransitionVC(direction: .previous, palette: parent.palette)
@@ -182,20 +228,29 @@ struct PageCurlContainerView: UIViewControllerRepresentable {
             }
             guard let vc = viewController as? NovelPageViewController else { return nil }
             if pageViewController.isDoubleSided {
-                if vc.pageIndex > 0, let prevFront = makeVC(for: vc.pageIndex - 1) {
+                if vc.chapterId == parent.chapterId && vc.pageIndex > 0, let prevFront = makeVC(for: vc.pageIndex - 1) {
                     prevFront.view.frame = vc.view.bounds
                     prevFront.view.layoutIfNeeded()
                     return makeBacksideVC(for: prevFront)
                 }
-                if parent.hasPreviousChapter {
-                    return PageBacksideViewController(pageIndex: -1, sourceView: nil, isDark: parent.isDark, palette: parent.palette)
+                if vc.chapterId == parent.chapterId && vc.pageIndex == 0 && parent.hasPreviousChapter {
+                    if let prev = parent.prevPreload, !prev.slices.isEmpty,
+                       let prevLast = makeAdjacentVC(preload: prev, pageIndex: prev.slices.count - 1) {
+                        prevLast.view.frame = vc.view.bounds
+                        prevLast.view.layoutIfNeeded()
+                        return makeBacksideVC(for: prevLast, targetChapterId: prev.detail.id)
+                    }
+                    return PageBacksideViewController(chapterId: "__prev__", pageIndex: -1, sourceView: nil, isDark: parent.isDark, palette: parent.palette)
                 }
                 return nil
             } else {
-                if vc.pageIndex > 0 {
+                if vc.chapterId == parent.chapterId && vc.pageIndex > 0 {
                     return makeVC(for: vc.pageIndex - 1)
                 }
-                if parent.hasPreviousChapter {
+                if vc.chapterId == parent.chapterId && vc.pageIndex == 0 && parent.hasPreviousChapter {
+                    if let prev = parent.prevPreload, !prev.slices.isEmpty {
+                        return makeAdjacentVC(preload: prev, pageIndex: prev.slices.count - 1)
+                    }
                     return ChapterEdgeTransitionVC(direction: .previous, palette: parent.palette)
                 }
                 return nil
@@ -204,26 +259,34 @@ struct PageCurlContainerView: UIViewControllerRepresentable {
 
         func pageViewController(_ pageViewController: UIPageViewController, viewControllerAfter viewController: UIViewController) -> UIViewController? {
             if let backVC = viewController as? PageBacksideViewController {
-                let nextIdx = backVC.pageIndex + 1
-                if nextIdx >= 0 && nextIdx < parent.slices.count {
-                    return makeVC(for: nextIdx)
-                }
-                if parent.hasNextChapter {
-                    return ChapterEdgeTransitionVC(direction: .next, palette: parent.palette)
+                if backVC.chapterId == parent.chapterId {
+                    let nextIdx = backVC.pageIndex + 1
+                    if nextIdx >= 0 && nextIdx < parent.slices.count {
+                        return makeVC(for: nextIdx)
+                    }
+                    if parent.hasNextChapter {
+                        if let next = parent.nextPreload, !next.slices.isEmpty {
+                            return makeAdjacentVC(preload: next, pageIndex: 0)
+                        }
+                        return ChapterEdgeTransitionVC(direction: .next, palette: parent.palette)
+                    }
                 }
                 return nil
             }
             guard let vc = viewController as? NovelPageViewController else { return nil }
             if pageViewController.isDoubleSided {
-                if vc.pageIndex + 1 < parent.slices.count || parent.hasNextChapter {
+                if vc.chapterId == parent.chapterId && (vc.pageIndex + 1 < parent.slices.count || parent.hasNextChapter) {
                     return makeBacksideVC(for: vc)
                 }
                 return nil
             } else {
-                if vc.pageIndex + 1 < parent.slices.count {
+                if vc.chapterId == parent.chapterId && vc.pageIndex + 1 < parent.slices.count {
                     return makeVC(for: vc.pageIndex + 1)
                 }
-                if parent.hasNextChapter {
+                if vc.chapterId == parent.chapterId && parent.hasNextChapter {
+                    if let next = parent.nextPreload, !next.slices.isEmpty {
+                        return makeAdjacentVC(preload: next, pageIndex: 0)
+                    }
                     return ChapterEdgeTransitionVC(direction: .next, palette: parent.palette)
                 }
                 return nil
@@ -238,6 +301,20 @@ struct PageCurlContainerView: UIViewControllerRepresentable {
             isUserTransitioning = false
             if completed {
                 if let currentVC = pageViewController.viewControllers?.first as? NovelPageViewController {
+                    if let next = parent.nextPreload, currentVC.chapterId == next.detail.id {
+                        // 无缝翻入下一章第一页：先对齐快照，避免 updateUIViewController 二次重载导致闪烁
+                        pendingReloadAfterTransition = false
+                        recordPreloadedSnapshot(preload: next, styleSignature: parent.styleSignature)
+                        parent.onNeedNextChapter()
+                        return
+                    }
+                    if let prev = parent.prevPreload, currentVC.chapterId == prev.detail.id {
+                        // 无缝翻回上一章最后一页：先对齐快照，零闪烁切章
+                        pendingReloadAfterTransition = false
+                        recordPreloadedSnapshot(preload: prev, styleSignature: parent.styleSignature)
+                        parent.onNeedPreviousChapter()
+                        return
+                    }
                     parent.currentPage = currentVC.pageIndex
                     recordSnapshot(for: parent, page: currentVC.pageIndex)
                 } else if let edgeVC = pageViewController.viewControllers?.first as? ChapterEdgeTransitionVC {
@@ -269,11 +346,13 @@ struct PageCurlContainerView: UIViewControllerRepresentable {
 
 /// 仿真翻页纸背控制器：在黑夜模式下渲染深暗纸张色+微弱镜像背透字，消除白背
 private final class PageBacksideViewController: UIViewController {
+    let chapterId: String
     let pageIndex: Int
     private let snapshotImage: UIImage?
     private let backColor: UIColor
 
-    init(pageIndex: Int, sourceView: UIView?, isDark: Bool, palette: AntigravityPalette) {
+    init(chapterId: String, pageIndex: Int, sourceView: UIView?, isDark: Bool, palette: AntigravityPalette) {
+        self.chapterId = chapterId
         self.pageIndex = pageIndex
         self.backColor = isDark ? UIColor(hex: 0x161617) : UIColor(hex: 0xEFEFF2)
         if let sourceView, sourceView.bounds.width > 0, sourceView.bounds.height > 0 {
