@@ -42,6 +42,8 @@ final class ConnectionManager: ObservableObject {
 
     private var liveMessagesByConv: [String: [ChatMessageItem]] = [:]
     private var draftAttachmentsByKey: [String: [UploadedAttachment]] = [:]
+    private var cachedChaptersByProject: [String: [ChapterSummary]] = [:]
+    private var cachedDetailByKey: [String: ChapterDetail] = [:]
     @Published var availableModels: [AGYModelOption] = [
         AGYModelOption(id: "gemini-4-neon-high", name: "Gemini 4 Neon (High)"),
         AGYModelOption(id: "gemini-4-neon-medium", name: "Gemini 4 Neon (Medium)"),
@@ -248,12 +250,78 @@ final class ConnectionManager: ObservableObject {
         }
     }
 
+    // MARK: - Local Chapter Cache (Memory + Disk)
+
+    private var readerCacheDir: URL? {
+        guard let base = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first else { return nil }
+        let dir = base.appendingPathComponent("NovelAGYReaderCache", isDirectory: true)
+        if !FileManager.default.fileExists(atPath: dir.path) {
+            try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        }
+        return dir
+    }
+
+    private func safeCacheFileName(_ raw: String) -> String {
+        let data = Data(raw.utf8)
+        let b64 = data.base64EncodedString()
+            .replacingOccurrences(of: "+", with: "-")
+            .replacingOccurrences(of: "/", with: "_")
+            .replacingOccurrences(of: "=", with: "")
+        return "\(b64).json"
+    }
+
+    func loadCachedChapters(projectId: String) -> [ChapterSummary]? {
+        if let mem = cachedChaptersByProject[projectId] {
+            return mem
+        }
+        guard let dir = readerCacheDir else { return nil }
+        let url = dir.appendingPathComponent(safeCacheFileName("chapters::\(projectId)"))
+        guard let data = try? Data(contentsOf: url),
+              let decoded = try? JSONDecoder().decode([ChapterSummary].self, from: data) else {
+            return nil
+        }
+        cachedChaptersByProject[projectId] = decoded
+        return decoded
+    }
+
+    func saveCachedChapters(_ list: [ChapterSummary], projectId: String) {
+        cachedChaptersByProject[projectId] = list
+        guard let dir = readerCacheDir, let data = try? JSONEncoder().encode(list) else { return }
+        let url = dir.appendingPathComponent(safeCacheFileName("chapters::\(projectId)"))
+        try? data.write(to: url, options: .atomic)
+    }
+
+    func loadCachedChapterDetail(projectId: String, chapterId: String) -> ChapterDetail? {
+        let key = "\(projectId)::\(chapterId)"
+        if let mem = cachedDetailByKey[key] {
+            return mem
+        }
+        guard let dir = readerCacheDir else { return nil }
+        let url = dir.appendingPathComponent(safeCacheFileName("detail::\(key)"))
+        guard let data = try? Data(contentsOf: url),
+              let decoded = try? JSONDecoder().decode(ChapterDetail.self, from: data) else {
+            return nil
+        }
+        cachedDetailByKey[key] = decoded
+        return decoded
+    }
+
+    func saveCachedChapterDetail(_ detail: ChapterDetail, projectId: String) {
+        let key = "\(projectId)::\(detail.id)"
+        cachedDetailByKey[key] = detail
+        guard let dir = readerCacheDir, let data = try? JSONEncoder().encode(detail) else { return }
+        let url = dir.appendingPathComponent(safeCacheFileName("detail::\(key)"))
+        try? data.write(to: url, options: .atomic)
+    }
+
     func fetchChapters(projectId: String) async throws -> [ChapterSummary] {
         let encodedPid = projectId.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? projectId
         let req = try authorizedRequest(path: "/api/projects/\(encodedPid)/chapters")
         let (data, _) = try await session.data(for: req)
         struct Res: Codable { let chapters: [ChapterSummary] }
-        return try JSONDecoder().decode(Res.self, from: data).chapters
+        let list = try JSONDecoder().decode(Res.self, from: data).chapters
+        saveCachedChapters(list, projectId: projectId)
+        return list
     }
 
     func fetchChapterDetail(projectId: String, chapterId: String) async throws -> ChapterDetail {
@@ -262,7 +330,9 @@ final class ConnectionManager: ObservableObject {
         let req = try authorizedRequest(path: "/api/projects/\(encodedPid)/chapters/content?chapter_id=\(encodedCid)")
         let (data, _) = try await session.data(for: req)
         struct Res: Codable { let chapter: ChapterDetail }
-        return try JSONDecoder().decode(Res.self, from: data).chapter
+        let detail = try JSONDecoder().decode(Res.self, from: data).chapter
+        saveCachedChapterDetail(detail, projectId: projectId)
+        return detail
     }
 
     func replaceExcerpt(projectId: String, chapterId: String, originalText: String, newText: String, offsetHint: Int?) async throws -> ChapterDetail {
@@ -282,7 +352,9 @@ final class ConnectionManager: ObservableObject {
             throw NSError(domain: "NovelAGY", code: http.statusCode, userInfo: [NSLocalizedDescriptionKey: extractError(data)])
         }
         struct Res: Codable { let chapter: ChapterDetail }
-        return try JSONDecoder().decode(Res.self, from: data).chapter
+        let updated = try JSONDecoder().decode(Res.self, from: data).chapter
+        saveCachedChapterDetail(updated, projectId: projectId)
+        return updated
     }
 
     func searchProject(projectId: String, query: String) async throws -> [SearchResultItem] {

@@ -426,6 +426,27 @@ struct NovelReaderView: View {
         }
     }
 
+    private func resolveTargetFromList(_ list: [ChapterSummary], pid: String, preserveCurrent: Bool) -> (index: Int, savedPage: Int?, savedOffset: Int?) {
+        var targetIdx = preserveCurrent ? min(currentChapterIndex, list.count - 1) : 0
+        var initialSavedPage: Int? = nil
+        var initialSavedOffset: Int? = nil
+        if let hint = targetChapterHint {
+            targetChapterHint = nil
+            if let matched = list.firstIndex(where: { $0.id == hint || hint.contains($0.id) || hint.contains($0.title) }) {
+                targetIdx = matched
+            }
+        } else if !preserveCurrent,
+                  let savedChId = UserDefaults.standard.string(forKey: progressChapterKey(pid)),
+                  let matched = list.firstIndex(where: { $0.id == savedChId }) {
+            targetIdx = matched
+            initialSavedPage = max(0, UserDefaults.standard.integer(forKey: progressPageKey(pid)))
+            if UserDefaults.standard.object(forKey: progressOffsetKey(pid)) != nil {
+                initialSavedOffset = UserDefaults.standard.integer(forKey: progressOffsetKey(pid))
+            }
+        }
+        return (targetIdx, initialSavedPage, initialSavedOffset)
+    }
+
     private func loadCurrentProjectChapters(preserveCurrent: Bool = false) async {
         guard let pid = connection.selectedProjectId else {
             chapters = []
@@ -437,6 +458,33 @@ struct NovelReaderView: View {
             return
         }
         bookmarks = connection.loadBookmarks(projectId: pid)
+
+        // 1. 优先命中本地内存/磁盘缓存：0ms 瞬间恢复上次章节与页码，不转圈、不重载
+        var hydratedFromCache = false
+        if let cachedList = connection.loadCachedChapters(projectId: pid), !cachedList.isEmpty {
+            let target = resolveTargetFromList(cachedList, pid: pid, preserveCurrent: preserveCurrent)
+            let targetId = cachedList[target.index].id
+            if let cachedDetail = connection.loadCachedChapterDetail(projectId: pid, chapterId: targetId) {
+                self.chapters = cachedList
+                connection.chapters = cachedList
+                currentChapterIndex = target.index
+                chapterDetail = cachedDetail
+                repaginate(
+                    keepProgress: preserveCurrent,
+                    restoredPage: target.savedPage,
+                    targetCharOffset: target.savedOffset
+                )
+                hydratedFromCache = true
+            }
+        }
+
+        if hydratedFromCache {
+            // 已有缓存秒开后，仅在后台静默检查远端是否有新增章节或正文改动；内容没变绝不重排、不闪烁
+            await syncChaptersSilently()
+            await preloadAdjacentChapters()
+            return
+        }
+
         isLoading = true
         defer { isLoading = false }
         do {
@@ -451,41 +499,25 @@ struct NovelReaderView: View {
                 syncBridge()
                 return
             }
-            var targetIdx = preserveCurrent ? min(currentChapterIndex, list.count - 1) : 0
-            var initialSavedPage: Int? = nil
-            var initialSavedOffset: Int? = nil
-            if let hint = targetChapterHint {
-                targetChapterHint = nil
-                if let matched = list.firstIndex(where: { $0.id == hint || hint.contains($0.id) || hint.contains($0.title) }) {
-                    targetIdx = matched
-                }
-            } else if !preserveCurrent,
-                      let savedChId = UserDefaults.standard.string(forKey: progressChapterKey(pid)),
-                      let matched = list.firstIndex(where: { $0.id == savedChId }) {
-                targetIdx = matched
-                let savedPage = UserDefaults.standard.integer(forKey: progressPageKey(pid))
-                initialSavedPage = max(0, savedPage)
-                if UserDefaults.standard.object(forKey: progressOffsetKey(pid)) != nil {
-                    initialSavedOffset = UserDefaults.standard.integer(forKey: progressOffsetKey(pid))
-                }
-            }
+            let target = resolveTargetFromList(list, pid: pid, preserveCurrent: preserveCurrent)
             await loadChapter(
-                at: targetIdx,
+                at: target.index,
                 keepPage: preserveCurrent,
-                restoredPage: initialSavedPage,
-                targetCharOffset: initialSavedOffset
+                restoredPage: target.savedPage,
+                targetCharOffset: target.savedOffset
             )
         } catch {
-            chapters = []
-            syncBridge()
+            if chapterDetail == nil {
+                chapters = []
+                syncBridge()
+            }
         }
     }
 
-    /// 静默后台同步章节列表与当前章内容：不闪烁 loading、不打断翻页，绝不覆写初始恢复进度
+    /// 静默后台同步章节列表与当前章内容：只要内容与时间戳未变就不发正文请求、不重排、不打断阅读
     private func syncChaptersSilently() async {
         guard let pid = connection.selectedProjectId, !isLoading else { return }
         if chapterDetail == nil {
-            // 空书刚写出第一章时统一走带进度恢复的加载流程，绝不硬编码跳回第 0 章第 0 页
             if chapters.isEmpty {
                 await loadCurrentProjectChapters(preserveCurrent: false)
             }
@@ -501,12 +533,18 @@ struct NovelReaderView: View {
             if list.isEmpty {
                 return
             }
-            if let curId = chapterDetail?.id, let idx = list.firstIndex(where: { $0.id == curId }) {
+            if let cur = chapterDetail, let idx = list.firstIndex(where: { $0.id == cur.id }) {
                 currentChapterIndex = idx
-                let detail = try await connection.fetchChapterDetail(projectId: pid, chapterId: curId)
-                if detail.content != chapterDetail?.content || detail.title != chapterDetail?.title {
-                    chapterDetail = detail
-                    repaginate(keepProgress: true)
+                let summary = list[idx]
+                let currentChanged = (summary.updatedAt != cur.updatedAt || summary.charCount != cur.charCount || summary.title != cur.title)
+                if currentChanged {
+                    let detail = try await connection.fetchChapterDetail(projectId: pid, chapterId: cur.id)
+                    if detail.content != cur.content || detail.title != cur.title {
+                        chapterDetail = detail
+                        repaginate(keepProgress: true)
+                    } else {
+                        chapterDetail = detail
+                    }
                 } else if listChanged {
                     syncBridge()
                 }
@@ -527,8 +565,34 @@ struct NovelReaderView: View {
     private func loadChapter(at index: Int, keepPage: Bool, jumpToEnd: Bool = false, restoredPage: Int? = nil, targetCharOffset: Int? = nil) async {
         guard let pid = connection.selectedProjectId, index >= 0, index < chapters.count else { return }
         currentChapterIndex = index
+        let summary = chapters[index]
+
+        // 若本地缓存已与最新章节摘要完全一致，0ms 直接渲染，无需重复发网络请求
+        if let cached = connection.loadCachedChapterDetail(projectId: pid, chapterId: summary.id),
+           cached.updatedAt == summary.updatedAt,
+           cached.charCount == summary.charCount,
+           cached.title == summary.title {
+            if keepPage,
+               targetCharOffset == nil,
+               !jumpToEnd,
+               restoredPage == nil,
+               let existing = chapterDetail,
+               existing.id == cached.id,
+               existing.content == cached.content,
+               existing.title == cached.title,
+               !slices.isEmpty {
+                syncBridge()
+                await preloadAdjacentChapters()
+                return
+            }
+            chapterDetail = cached
+            repaginate(keepProgress: keepPage, jumpToEnd: jumpToEnd, restoredPage: restoredPage, targetCharOffset: targetCharOffset)
+            await preloadAdjacentChapters()
+            return
+        }
+
         do {
-            let detail = try await connection.fetchChapterDetail(projectId: pid, chapterId: chapters[index].id)
+            let detail = try await connection.fetchChapterDetail(projectId: pid, chapterId: summary.id)
             if keepPage,
                targetCharOffset == nil,
                !jumpToEnd,
@@ -560,34 +624,46 @@ struct NovelReaderView: View {
         )
     }
 
-    /// 后台静默预加载上一章与下一章并提前完成分页，实现真正的零闪烁无缝跨章翻页
+    /// 后台静默预加载上一章与下一章并提前完成分页（优先命中本地缓存，实现真正的零闪烁无缝跨章翻页）
     private func preloadAdjacentChapters() async {
         guard let pid = connection.selectedProjectId,
               containerSize.width > 50,
               containerSize.height > 100 else { return }
 
         let idx = currentChapterIndex
-        let prevTargetId: String? = (idx > 0 && idx - 1 < chapters.count) ? chapters[idx - 1].id : nil
-        let nextTargetId: String? = (idx + 1 < chapters.count) ? chapters[idx + 1].id : nil
+        let prevSummary: ChapterSummary? = (idx > 0 && idx - 1 < chapters.count) ? chapters[idx - 1] : nil
+        let nextSummary: ChapterSummary? = (idx + 1 < chapters.count) ? chapters[idx + 1] : nil
 
-        if let prevId = prevTargetId {
-            if prevChapterPreload?.detail.id != prevId {
-                if let detail = try? await connection.fetchChapterDetail(projectId: pid, chapterId: prevId) {
-                    if currentChapterIndex == idx {
-                        prevChapterPreload = PreloadedChapter(detail: detail, slices: paginateChapter(detail))
-                    }
+        if let prev = prevSummary {
+            if prevChapterPreload?.detail.id != prev.id || prevChapterPreload?.detail.updatedAt != prev.updatedAt {
+                let detail: ChapterDetail?
+                if let cached = connection.loadCachedChapterDetail(projectId: pid, chapterId: prev.id),
+                   cached.updatedAt == prev.updatedAt,
+                   cached.charCount == prev.charCount {
+                    detail = cached
+                } else {
+                    detail = try? await connection.fetchChapterDetail(projectId: pid, chapterId: prev.id)
+                }
+                if let detail, currentChapterIndex == idx {
+                    prevChapterPreload = PreloadedChapter(detail: detail, slices: paginateChapter(detail))
                 }
             }
         } else {
             prevChapterPreload = nil
         }
 
-        if let nextId = nextTargetId {
-            if nextChapterPreload?.detail.id != nextId {
-                if let detail = try? await connection.fetchChapterDetail(projectId: pid, chapterId: nextId) {
-                    if currentChapterIndex == idx {
-                        nextChapterPreload = PreloadedChapter(detail: detail, slices: paginateChapter(detail))
-                    }
+        if let next = nextSummary {
+            if nextChapterPreload?.detail.id != next.id || nextChapterPreload?.detail.updatedAt != next.updatedAt {
+                let detail: ChapterDetail?
+                if let cached = connection.loadCachedChapterDetail(projectId: pid, chapterId: next.id),
+                   cached.updatedAt == next.updatedAt,
+                   cached.charCount == next.charCount {
+                    detail = cached
+                } else {
+                    detail = try? await connection.fetchChapterDetail(projectId: pid, chapterId: next.id)
+                }
+                if let detail, currentChapterIndex == idx {
+                    nextChapterPreload = PreloadedChapter(detail: detail, slices: paginateChapter(detail))
                 }
             }
         } else {

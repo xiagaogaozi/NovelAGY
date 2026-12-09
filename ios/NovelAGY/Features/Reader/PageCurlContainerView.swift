@@ -82,6 +82,7 @@ struct PageCurlContainerView: UIViewControllerRepresentable {
         weak var pageViewController: UIPageViewController?
         var isUserTransitioning: Bool = false
         var pendingReloadAfterTransition: Bool = false
+        var queuedTapTurns: [UIPageViewController.NavigationDirection] = []
 
         var lastChapterId: String = ""
         var lastContentLength: Int = 0
@@ -198,9 +199,16 @@ struct PageCurlContainerView: UIViewControllerRepresentable {
             }
         }
 
-        /// 点击左侧/右侧时触发与手势一致的真实翻页动画（支持章内与预加载跨章无缝动画）
+        /// 点击左侧/右侧时触发与手势一致的真实翻页动画，并支持快速连点队列连续翻页不吞键
         private func performAnimatedTapTurn(direction: UIPageViewController.NavigationDirection, from currentVC: NovelPageViewController) {
-            guard !isUserTransitioning, let pvc = pageViewController else { return }
+            guard let pvc = pageViewController else { return }
+            if isUserTransitioning {
+                // 动画进行中收到快速连点：记录到队列（最多 6 步），当前页一翻完立刻衔接下一击
+                if queuedTapTurns.count < 6 {
+                    queuedTapTurns.append(direction)
+                }
+                return
+            }
 
             let targetVC: NovelPageViewController?
             var crossedToNext: PreloadedChapter? = nil
@@ -217,10 +225,12 @@ struct PageCurlContainerView: UIViewControllerRepresentable {
                         targetVC = makeAdjacentVC(preload: next, pageIndex: 0)
                         crossedToNext = next
                     } else {
+                        queuedTapTurns.removeAll()
                         parent.onNeedNextChapter()
                         return
                     }
                 } else {
+                    queuedTapTurns.removeAll()
                     return
                 }
             } else {
@@ -233,10 +243,12 @@ struct PageCurlContainerView: UIViewControllerRepresentable {
                         targetVC = makeAdjacentVC(preload: prev, pageIndex: prev.slices.count - 1)
                         crossedToPrev = prev
                     } else {
+                        queuedTapTurns.removeAll()
                         parent.onNeedPreviousChapter()
                         return
                     }
                 } else {
+                    queuedTapTurns.removeAll()
                     return
                 }
             }
@@ -261,8 +273,11 @@ struct PageCurlContainerView: UIViewControllerRepresentable {
 
             isUserTransitioning = true
             pendingReloadAfterTransition = false
+            // 略微加快点击翻页节奏（连点队列积压时更轻快），既保留清晰翻页动画又跟手爽快
+            pvc.view.layer.speed = queuedTapTurns.isEmpty ? 1.65 : 2.35
             pvc.setViewControllers(viewControllersToSet, direction: direction, animated: true) { [weak self, weak pvc] completed in
                 guard let self else { return }
+                pvc?.view.layer.speed = 1.0
                 self.isUserTransitioning = false
                 if completed {
                     if let next = crossedToNext {
@@ -276,6 +291,18 @@ struct PageCurlContainerView: UIViewControllerRepresentable {
                         self.parent.currentPage = samePage
                     }
                 }
+
+                // 若用户刚才快速连点了多下，立即在下一拍无缝续播队列中的下一次翻页
+                if !self.queuedTapTurns.isEmpty, let pvc {
+                    let nextDir = self.queuedTapTurns.removeFirst()
+                    DispatchQueue.main.async { [weak self, weak pvc] in
+                        guard let self, let pvc, !self.isUserTransitioning,
+                              let activeVC = pvc.viewControllers?.first as? NovelPageViewController else { return }
+                        self.performAnimatedTapTurn(direction: nextDir, from: activeVC)
+                    }
+                    return
+                }
+
                 if self.pendingReloadAfterTransition, let pvc {
                     self.pendingReloadAfterTransition = false
                     let safePage = max(0, min(self.parent.currentPage, max(0, self.parent.slices.count - 1)))

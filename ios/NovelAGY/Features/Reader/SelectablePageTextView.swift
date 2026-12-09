@@ -110,14 +110,15 @@ final class NovelPageViewController: UIViewController, UITextViewDelegate, UIGes
         textView.delegate = self
         textView.translatesAutoresizingMaskIntoConstraints = false
 
-        // 降低 UITextView 内部非长按手势对单击唤出菜单与左右横滑翻页的抢占（保留长按划词改稿）
+        // 禁用 UITextView 内部双击/多击选词手势，彻底防止快速连点翻页被误判为双击选词（划词改稿继续使用长按）
         if let tvGestures = textView.gestureRecognizers {
             for g in tvGestures {
                 if let lp = g as? UILongPressGestureRecognizer {
                     lp.minimumPressDuration = max(lp.minimumPressDuration, 0.38)
-                } else if g is UITapGestureRecognizer {
-                    // 仅保留双击/长按后的选词，不让内部单击抢走阅读器三区点击
-                    if let tapG = g as? UITapGestureRecognizer, tapG.numberOfTapsRequired == 1 {
+                } else if let tapG = g as? UITapGestureRecognizer {
+                    if tapG.numberOfTapsRequired >= 2 {
+                        tapG.isEnabled = false
+                    } else {
                         tapG.cancelsTouchesInView = false
                     }
                 }
