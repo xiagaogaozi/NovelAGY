@@ -22,14 +22,16 @@ class _TxtDebounceHandler(FileSystemEventHandler):
         ignored_dirs: set[str],
         loop: asyncio.AbstractEventLoop,
         callback: ChapterChangeCallback,
-        debounce_sec: float = 0.35,
+        debounce_sec: float = 0.6,
     ) -> None:
         self.novels_root = novels_root.resolve()
         self.ignored_dirs = ignored_dirs
         self.loop = loop
         self.callback = callback
         self.debounce_sec = debounce_sec
-        self._timers: dict[Path, threading.Timer] = {}
+        # 按项目级合并防抖：批量导入数千章时仅合并触发一次刷新广播，杜绝广播风暴
+        self._timers: dict[str, threading.Timer] = {}
+        self._latest_chapter: dict[str, str] = {}
         self._lock = threading.Lock()
 
     def _extract_project_and_chapter(self, path_str: str) -> tuple[str, str] | None:
@@ -56,20 +58,21 @@ class _TxtDebounceHandler(FileSystemEventHandler):
         if not extracted:
             return
         project_id, chapter_id = extracted
-        key = Path(path_str).resolve()
 
         def fire() -> None:
             with self._lock:
-                self._timers.pop(key, None)
-            asyncio.run_coroutine_threadsafe(self.callback(project_id, chapter_id), self.loop)
+                self._timers.pop(project_id, None)
+                latest_ch = self._latest_chapter.pop(project_id, chapter_id)
+            asyncio.run_coroutine_threadsafe(self.callback(project_id, latest_ch), self.loop)
 
         with self._lock:
-            old = self._timers.pop(key, None)
+            self._latest_chapter[project_id] = chapter_id
+            old = self._timers.pop(project_id, None)
             if old:
                 old.cancel()
             timer = threading.Timer(self.debounce_sec, fire)
             timer.daemon = True
-            self._timers[key] = timer
+            self._timers[project_id] = timer
             timer.start()
 
     def on_modified(self, event: FileSystemEvent) -> None:

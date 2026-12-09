@@ -443,6 +443,7 @@ class NovelStore:
     def __init__(self, root: Path, ignored_dirs: Iterable[str] | None = None) -> None:
         self.root = root.resolve()
         self.ignored_dirs = set(ignored_dirs or ())
+        self._char_count_cache: dict[str, tuple[int, int, int]] = {}
 
     def _safe_project_dir(self, project_id: str) -> Path:
         if not project_id or "/" in project_id or "\\" in project_id or project_id in (".", ".."):
@@ -545,17 +546,28 @@ class NovelStore:
     def list_chapters(self, project_id: str) -> list[ChapterInfo]:
         project_dir = self._safe_project_dir(project_id)
         files = self._find_chapter_files(project_dir)
+        large_book = len(files) > 120
         result: list[ChapterInfo] = []
         for f in files:
             rel = f.relative_to(project_dir).as_posix()
-            text = read_text_auto_encoding(f)
+            st = f.stat()
+            cache_key = str(f)
+            cached = self._char_count_cache.get(cache_key)
+            if cached and cached[0] == st.st_mtime_ns and cached[1] == st.st_size:
+                char_count = cached[2]
+            elif large_book:
+                # 千章级长篇免全文磁盘解码，按 UTF-8 字节估算，毫秒级返回不阻塞
+                char_count = max(1, st.st_size // 3) if st.st_size > 0 else 0
+            else:
+                char_count = len(read_text_auto_encoding(f))
+                self._char_count_cache[cache_key] = (st.st_mtime_ns, st.st_size, char_count)
             result.append(
                 ChapterInfo(
                     id=rel,
                     title=display_chapter_title(f),
                     rel_path=rel,
-                    char_count=len(text),
-                    updated_at=f.stat().st_mtime,
+                    char_count=char_count,
+                    updated_at=st.st_mtime,
                 )
             )
         return result
@@ -574,12 +586,14 @@ class NovelStore:
     def read_chapter(self, project_id: str, chapter_id: str) -> tuple[ChapterInfo, str]:
         path = self._safe_chapter_file(project_id, chapter_id)
         content = read_text_auto_encoding(path)
+        st = path.stat()
+        self._char_count_cache[str(path)] = (st.st_mtime_ns, st.st_size, len(content))
         info = ChapterInfo(
             id=chapter_id,
             title=display_chapter_title(path),
             rel_path=chapter_id,
             char_count=len(content),
-            updated_at=path.stat().st_mtime,
+            updated_at=st.st_mtime,
         )
         return info, content
 

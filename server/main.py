@@ -338,7 +338,7 @@ def create_app(config: ServerConfig | None = None, backend: Any | None = None) -
 
     @app.get("/api/projects", dependencies=[Depends(verify_token)])
     async def list_projects() -> dict[str, Any]:
-        projects = store.list_projects()
+        projects = await asyncio.to_thread(store.list_projects)
         return {
             "projects": [
                 {
@@ -356,7 +356,7 @@ def create_app(config: ServerConfig | None = None, backend: Any | None = None) -
     @app.post("/api/projects", dependencies=[Depends(verify_token)])
     async def create_project(req: CreateProjectReq) -> dict[str, Any]:
         try:
-            p = store.create_project(req.name)
+            p = await asyncio.to_thread(store.create_project, req.name)
         except NovelStoreError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         return {
@@ -380,7 +380,9 @@ def create_app(config: ServerConfig | None = None, backend: Any | None = None) -
         if len(data) > 80 * 1024 * 1024:
             raise HTTPException(status_code=413, detail="文件过大，单个小说文件上限为 80MB")
         try:
-            p, imported_chapters = store.import_book(file.filename or "导入小说.txt", data, book_name=name)
+            p, imported_chapters = await asyncio.to_thread(
+                store.import_book, file.filename or "导入小说.txt", data, name
+            )
         except NovelStoreError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         return {
@@ -398,7 +400,7 @@ def create_app(config: ServerConfig | None = None, backend: Any | None = None) -
     @app.delete("/api/projects/{project_id}", dependencies=[Depends(verify_token)])
     async def delete_project(project_id: str) -> dict[str, Any]:
         try:
-            store.delete_project(project_id)
+            await asyncio.to_thread(store.delete_project, project_id)
         except NovelStoreError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         return {"deleted": True}
@@ -406,7 +408,7 @@ def create_app(config: ServerConfig | None = None, backend: Any | None = None) -
     @app.get("/api/projects/{project_id}/chapters", dependencies=[Depends(verify_token)])
     async def list_chapters(project_id: str) -> dict[str, Any]:
         try:
-            chapters = store.list_chapters(project_id)
+            chapters = await asyncio.to_thread(store.list_chapters, project_id)
         except NovelStoreError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         return {
@@ -425,7 +427,7 @@ def create_app(config: ServerConfig | None = None, backend: Any | None = None) -
     @app.get("/api/projects/{project_id}/chapters/content", dependencies=[Depends(verify_token)])
     async def read_chapter(project_id: str, chapter_id: str = Query(...)) -> dict[str, Any]:
         try:
-            info, content = store.read_chapter(project_id, chapter_id)
+            info, content = await asyncio.to_thread(store.read_chapter, project_id, chapter_id)
         except NovelStoreError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         return {
@@ -481,7 +483,7 @@ def create_app(config: ServerConfig | None = None, backend: Any | None = None) -
     @app.get("/api/projects/{project_id}/search", dependencies=[Depends(verify_token)])
     async def search_project(project_id: str, q: str = Query(default="")) -> dict[str, Any]:
         try:
-            hits = store.search_project(project_id, q)
+            hits = await asyncio.to_thread(store.search_project, project_id, q)
         except NovelStoreError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         return {"results": hits}
@@ -489,15 +491,16 @@ def create_app(config: ServerConfig | None = None, backend: Any | None = None) -
     @app.post("/api/projects/{project_id}/replace_all", dependencies=[Depends(verify_token)])
     async def replace_all_in_project(project_id: str, req: ReplaceAllReq) -> dict[str, Any]:
         try:
-            summary = store.replace_all_in_project(project_id, req.find_text, req.replace_text)
+            summary = await asyncio.to_thread(store.replace_all_in_project, project_id, req.find_text, req.replace_text)
         except NovelStoreError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
-        for cid in summary["modified_chapters"]:
+        modified = summary["modified_chapters"]
+        if modified:
             await hub.broadcast(
                 {
                     "type": "chapter.updated",
                     "project_id": project_id,
-                    "chapter_id": cid,
+                    "chapter_id": modified[0],
                     "timestamp": time.time(),
                 }
             )
