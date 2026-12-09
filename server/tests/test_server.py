@@ -390,6 +390,7 @@ def test_import_txt_and_epub_book(tmp_path: Path) -> None:
         params={"chapter_id": ch_list[2]["id"]},
         headers=headers,
     ).json()["chapter"]["content"]
+    assert ch2_content.splitlines()[0] == "第一章 初入江湖"
     assert "青石板路" in ch2_content
 
     # 再次同名上传应自动防覆盖重命名
@@ -457,6 +458,7 @@ def test_import_txt_and_epub_book(tmp_path: Path) -> None:
         params={"chapter_id": epub_chs[0]["id"]},
         headers=headers,
     ).json()["chapter"]["content"]
+    assert c1_text.splitlines()[0] == "启程之前"
     assert "飞船引擎" in c1_text and "color:red" not in c1_text
 
     # 3. 拒绝非法格式

@@ -124,8 +124,22 @@ def _sanitize_name(raw: str, fallback: str = "未命名", max_len: int = 60) -> 
     return cleaned or fallback
 
 
+def _ensure_leading_title(title: str, body: str) -> str:
+    """确保落盘章节正文的第一行保留章节标题，方便阅读器首行大号加粗渲染且不重复。"""
+    t = title.strip()
+    b = body.strip()
+    if not t:
+        return b
+    if not b:
+        return t
+    first_line = b.split("\n", 1)[0].strip()
+    if first_line == t or (len(first_line) <= 60 and t in first_line):
+        return b
+    return f"{t}\n\n{b}"
+
+
 def _split_txt_into_chapters(text: str, default_title: str) -> list[tuple[str, str]]:
-    """将整本 TXT 智能分章；无章回标题的长文本按自然段约 4000 字切片。"""
+    """将整本 TXT 智能分章并保留章节标题作为每章首行；无章回标题的长文本按自然段约 4000 字切片。"""
     normalized = text.replace("\r\n", "\n").replace("\r", "\n")
     lines = normalized.split("\n")
 
@@ -142,13 +156,11 @@ def _split_txt_into_chapters(text: str, default_title: str) -> list[tuple[str, s
         first_idx = matches[0][0]
         preface = "\n".join(lines[:first_idx]).strip()
         if len(preface) >= 20:
-            chapters.append(("序言", preface))
+            chapters.append(("序言", _ensure_leading_title("序言", preface)))
         for i, (line_idx, title) in enumerate(matches):
             end_idx = matches[i + 1][0] if i + 1 < len(matches) else len(lines)
             body = "\n".join(lines[line_idx + 1 : end_idx]).strip()
-            if not body:
-                body = title
-            chapters.append((title, body))
+            chapters.append((title, _ensure_leading_title(title, body)))
         if chapters:
             return chapters
 
@@ -156,7 +168,7 @@ def _split_txt_into_chapters(text: str, default_title: str) -> list[tuple[str, s
     if not trimmed:
         return []
     if len(trimmed) <= 5000:
-        return [(default_title, trimmed)]
+        return [(default_title, _ensure_leading_title(default_title, trimmed))]
 
     # 无明显章回标题的长文本：按自然段每 ~4000 字切分
     chunks: list[tuple[str, str]] = []
@@ -169,13 +181,15 @@ def _split_txt_into_chapters(text: str, default_title: str) -> list[tuple[str, s
         if buf_len >= 4000 and not line.strip():
             body = "\n".join(buf).strip()
             if body:
-                chunks.append((f"第{part_no}节", body))
+                part_title = f"第{part_no}节"
+                chunks.append((part_title, _ensure_leading_title(part_title, body)))
                 part_no += 1
             buf = []
             buf_len = 0
     rest = "\n".join(buf).strip()
     if rest:
-        chunks.append((f"第{part_no}节", rest))
+        part_title = f"第{part_no}节"
+        chunks.append((part_title, _ensure_leading_title(part_title, rest)))
     return chunks
 
 
@@ -391,10 +405,8 @@ def _parse_epub_bytes(data: bytes, fallback_title: str) -> tuple[str, list[tuple
             if len(body.strip()) < 15:
                 continue
             title = toc_titles.get(entry_path) or extractor.first_heading or f"第{idx}章"
-            # 如果正文第一行与标题重复则去掉重复行，避免重复显示两行标题
-            lines = body.split("\n\n")
-            if len(lines) > 1 and lines[0].strip() == title.strip():
-                body = "\n\n".join(lines[1:]).strip()
+            # 保留/补全章节标题作为正文首行，让阅读器首行自动以大号加粗渲染
+            body = _ensure_leading_title(title, body)
             chapters.append((title, body))
 
         final_title = _sanitize_name(book_title, fallback=fallback_title)
