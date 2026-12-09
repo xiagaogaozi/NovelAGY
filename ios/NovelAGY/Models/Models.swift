@@ -5,9 +5,57 @@ struct ServerPairing: Codable, Equatable {
     let port: Int
     let token: String
     let name: String
+    let scheme: String?
+    let basePath: String?
+
+    enum CodingKeys: String, CodingKey {
+        case host, port, token, name, scheme
+        case basePath = "base_path"
+    }
+
+    init(host: String, port: Int, token: String, name: String, scheme: String? = nil, basePath: String? = nil) {
+        self.host = host
+        self.port = port
+        self.token = token
+        self.name = name
+        self.scheme = scheme
+        self.basePath = basePath
+    }
+
+    var effectiveScheme: String {
+        let s = (scheme ?? "http").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return s == "https" ? "https" : "http"
+    }
+
+    var wsScheme: String {
+        effectiveScheme == "https" ? "wss" : "ws"
+    }
+
+    var normalizedBasePath: String {
+        var raw = (basePath ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        while raw.hasSuffix("/") { raw.removeLast() }
+        if raw.isEmpty { return "" }
+        return raw.hasPrefix("/") ? raw : "/\(raw)"
+    }
+
+    private var portSuffix: String {
+        if (effectiveScheme == "https" && port == 443) || (effectiveScheme == "http" && port == 80) {
+            return ""
+        }
+        return ":\(port)"
+    }
 
     var baseURLString: String {
-        "http://\(host):\(port)"
+        "\(effectiveScheme)://\(host)\(portSuffix)\(normalizedBasePath)"
+    }
+
+    func wsURLString(token: String) -> String {
+        let encodedToken = token.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? token
+        return "\(wsScheme)://\(host)\(portSuffix)\(normalizedBasePath)/ws?token=\(encodedToken)"
+    }
+
+    var displayAddress: String {
+        "\(host)\(portSuffix)\(normalizedBasePath)"
     }
 }
 

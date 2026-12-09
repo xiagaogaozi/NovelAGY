@@ -7,7 +7,7 @@ struct QRScannerView: View {
 
     @State private var isManualSheetPresented = false
     @State private var manualHost = ""
-    @State private var manualPort = "8765"
+    @State private var manualPort = "18765"
     @State private var manualToken = ""
     @State private var statusMessage: String?
     @State private var isConnecting = false
@@ -72,10 +72,12 @@ struct QRScannerView: View {
         .sheet(isPresented: $isManualSheetPresented) {
             NavigationStack {
                 Form {
-                    Section("电脑局域网信息") {
-                        TextField("IP 地址 (例如 192.168.1.10)", text: $manualHost)
-                            .keyboardType(.decimalPad)
-                        TextField("端口 (默认 8765)", text: $manualPort)
+                    Section("服务器连接信息（支持局域网 IP 或公网 HTTPS 地址）") {
+                        TextField("地址 (如 https://1.2.3.4/novelagy 或 192.168.1.10)", text: $manualHost)
+                            .keyboardType(.URL)
+                            .autocorrectionDisabled()
+                            .textInputAutocapitalization(.never)
+                        TextField("端口 (完整 URL 可留空，默认 18765)", text: $manualPort)
                             .keyboardType(.numberPad)
                         TextField("配对 Token", text: $manualToken)
                             .autocorrectionDisabled()
@@ -89,12 +91,15 @@ struct QRScannerView: View {
                     }
                     ToolbarItem(placement: .confirmationAction) {
                         Button("连接") {
-                            let portInt = Int(manualPort) ?? 8765
-                            let pairing = ServerPairing(host: manualHost.trimmingCharacters(in: .whitespaces), port: portInt, token: manualToken.trimmingCharacters(in: .whitespaces), name: "PC")
+                            let pairing = buildManualPairing(
+                                rawHost: manualHost,
+                                rawPort: manualPort,
+                                rawToken: manualToken
+                            )
                             isManualSheetPresented = false
                             connect(with: pairing)
                         }
-                        .disabled(manualHost.isEmpty || manualToken.isEmpty)
+                        .disabled(manualHost.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || manualToken.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                     }
                 }
             }
@@ -110,9 +115,26 @@ struct QRScannerView: View {
         connect(with: pairing)
     }
 
+    private func buildManualPairing(rawHost: String, rawPort: String, rawToken: String) -> ServerPairing {
+        let trimmedHost = rawHost.trimmingCharacters(in: .whitespacesAndNewlines)
+        let token = rawToken.trimmingCharacters(in: .whitespacesAndNewlines)
+        let fallbackPort = Int(rawPort.trimmingCharacters(in: .whitespacesAndNewlines)) ?? 18765
+
+        if trimmedHost.lowercased().hasPrefix("http://") || trimmedHost.lowercased().hasPrefix("https://"),
+           let comps = URLComponents(string: trimmedHost),
+           let parsedHost = comps.host, !parsedHost.isEmpty {
+            let scheme = (comps.scheme ?? "http").lowercased()
+            let defaultPort = (scheme == "https") ? 443 : 80
+            let port = comps.port ?? defaultPort
+            let path = comps.path.isEmpty || comps.path == "/" ? nil : comps.path
+            return ServerPairing(host: parsedHost, port: port, token: token, name: "Server", scheme: scheme, basePath: path)
+        }
+        return ServerPairing(host: trimmedHost, port: fallbackPort, token: token, name: "Server", scheme: "http", basePath: nil)
+    }
+
     private func connect(with pairing: ServerPairing) {
         isConnecting = true
-        statusMessage = "正在连接 \(pairing.host):\(pairing.port)..."
+        statusMessage = "正在连接 \(pairing.displayAddress)..."
         Task {
             do {
                 try await connection.savePairing(pairing)

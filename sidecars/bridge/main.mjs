@@ -37,6 +37,13 @@ function resolvePythonBin() {
   if (process.env.NOVELAGY_PYTHON) {
     return process.env.NOVELAGY_PYTHON;
   }
+  const serverDir = resolveServerDir();
+  const venvPy = process.platform === 'win32'
+    ? join(serverDir, '.venv', 'Scripts', 'python.exe')
+    : join(serverDir, '.venv', 'bin', 'python');
+  if (existsSync(venvPy)) {
+    return venvPy;
+  }
   return process.platform === 'win32' ? 'python' : 'python3';
 }
 

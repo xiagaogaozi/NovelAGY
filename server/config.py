@@ -38,6 +38,7 @@ class ServerConfig(BaseModel):
     }
     host: str = os.environ.get("NOVELAGY_HOST", "0.0.0.0")
     port: int = int(os.environ.get("NOVELAGY_PORT", "18765"))
+    public_url: str = os.environ.get("NOVELAGY_PUBLIC_URL", "")
     pairing_token: str = os.environ.get("NOVELAGY_TOKEN", "")
     agy_bin: str = os.environ.get("NOVELAGY_AGY_BIN", "agy")
     default_model: str = os.environ.get("NOVELAGY_MODEL", "gemini-4-neon-high")

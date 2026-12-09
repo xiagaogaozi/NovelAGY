@@ -609,8 +609,7 @@ final class ConnectionManager: ObservableObject {
 
     private func connectWebSocket(pairing: ServerPairing) {
         disconnectWebSocket()
-        let encodedToken = pairing.token.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? pairing.token
-        guard let url = URL(string: "ws://\(pairing.host):\(pairing.port)/ws?token=\(encodedToken)") else { return }
+        guard let url = URL(string: pairing.wsURLString(token: pairing.token)) else { return }
 
         let task = session.webSocketTask(with: url)
         self.webSocketTask = task

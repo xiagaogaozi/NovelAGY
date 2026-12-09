@@ -155,18 +155,48 @@ def get_lan_ip() -> str:
     return "127.0.0.1"
 
 
-def build_pairing_qr_svg(config: ServerConfig) -> tuple[str, dict[str, Any]]:
-    """生成局域网配对信息及高清 SVG 二维码。"""
-    import io
-    import qrcode.image.svg
+def build_pairing_info(config: ServerConfig, advertise_ip: str | None = None) -> tuple[dict[str, Any], str]:
+    """构建扫码配对信息 JSON 与可读连接地址，支持公网 HTTPS/路径前缀与局域网模式。"""
+    from urllib.parse import urlparse
 
-    ip = get_lan_ip()
+    pub = (config.public_url or "").strip().rstrip("/")
+    if pub:
+        parsed = urlparse(pub)
+        scheme = (parsed.scheme or "https").lower()
+        host = parsed.hostname or advertise_ip or get_lan_ip()
+        default_port = 443 if scheme == "https" else 80
+        port = parsed.port or default_port
+        base_path = parsed.path.rstrip("/")
+        info: dict[str, Any] = {
+            "scheme": scheme,
+            "host": host,
+            "port": port,
+            "token": config.pairing_token,
+            "name": socket.gethostname(),
+        }
+        if base_path:
+            info["base_path"] = base_path
+        port_part = "" if port == default_port else f":{port}"
+        display_url = f"{scheme}://{host}{port_part}{base_path}"
+        return info, display_url
+
+    ip = advertise_ip or get_lan_ip()
     info = {
+        "scheme": "http",
         "host": ip,
         "port": config.port,
         "token": config.pairing_token,
         "name": socket.gethostname(),
     }
+    return info, f"http://{ip}:{config.port}"
+
+
+def build_pairing_qr_svg(config: ServerConfig) -> tuple[str, dict[str, Any]]:
+    """生成配对信息及高清 SVG 二维码。"""
+    import io
+    import qrcode.image.svg
+
+    info, _ = build_pairing_info(config)
     payload = json.dumps(info, ensure_ascii=False)
     factory = qrcode.image.svg.SvgPathImage
     img = qrcode.make(payload, image_factory=factory, box_size=10, border=2)
@@ -189,30 +219,22 @@ def _ensure_utf8_stdio() -> None:
 
 def print_pairing_qr(config: ServerConfig, advertise_ip: str | None = None) -> None:
     """在终端打印扫码配对二维码。"""
-    ip = advertise_ip or get_lan_ip()
-    payload = json.dumps(
-        {
-            "host": ip,
-            "port": config.port,
-            "token": config.pairing_token,
-            "name": socket.gethostname(),
-        },
-        ensure_ascii=False,
-    )
+    info, display_url = build_pairing_info(config, advertise_ip=advertise_ip)
+    payload = json.dumps(info, ensure_ascii=False)
     qr = qrcode.QRCode(border=1)
     qr.add_data(payload)
     qr.make(fit=True)
     try:
         print("\n" + "=" * 54)
-        print("  NovelAGY 电脑端 Bridge 已就绪 — 请用 iPhone App 扫码连接")
+        print("  NovelAGY Bridge 已就绪 — 请用 iPhone App 扫码连接")
         print("=" * 54)
         qr.print_ascii(invert=True)
-        print(f"局域网地址 : http://{ip}:{config.port}")
+        print(f"连接地址   : {display_url}")
         print(f"配对 Token : {config.pairing_token}")
         print(f"小说根目录 : {config.novels_root}")
         print("=" * 54 + "\n")
     except UnicodeEncodeError:
-        print(f"NovelAGY Bridge ready at http://{ip}:{config.port}")
+        print(f"NovelAGY Bridge ready at {display_url}")
 
 
 def create_app(config: ServerConfig | None = None, backend: Any | None = None) -> FastAPI:
@@ -762,6 +784,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="NovelAGY 电脑端 Bridge 服务")
     parser.add_argument("--root", type=Path, default=None, help="小说根目录")
     parser.add_argument("--port", type=int, default=18765, help="监听端口")
+    parser.add_argument("--public-url", type=str, default=None, help="公网访问地址（例如 https://1.2.3.4/novelagy）")
     parser.add_argument("--reset-token", action="store_true", help="重置配对 Token")
     parser.add_argument("--no-qr", action="store_true", help="跳过终端 ASCII 二维码打印（由插件界面展示）")
     args = parser.parse_args()
@@ -772,6 +795,7 @@ def main() -> None:
     cfg = ServerConfig(
         novels_root=args.root or base_cfg.novels_root,
         port=actual_port,
+        public_url=args.public_url if args.public_url is not None else base_cfg.public_url,
         pairing_token=token,
     )
     cfg.novels_root.mkdir(parents=True, exist_ok=True)

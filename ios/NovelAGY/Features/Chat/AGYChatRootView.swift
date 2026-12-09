@@ -353,7 +353,7 @@ struct ProjectConversationDrawer: View {
                         Text(connection.serverHostName.isEmpty ? "已连接电脑" : connection.serverHostName)
                             .font(.caption.weight(.semibold))
                             .foregroundColor(p.textPrimary)
-                        Text(connection.pairing?.host ?? "")
+                        Text(connection.pairing?.displayAddress ?? "")
                             .font(.caption2)
                             .foregroundColor(p.textSecondary)
                     }

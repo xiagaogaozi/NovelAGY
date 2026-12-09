@@ -48,7 +48,11 @@ function renderState(data) {
     if (info.qr_svg) {
       qrBox.innerHTML = info.qr_svg;
     }
-    metaUrl.textContent = `http://${p.host || '127.0.0.1'}:${p.port || 18765}`;
+    const scheme = p.scheme || 'http';
+    const port = p.port || (scheme === 'https' ? 443 : 18765);
+    const portSuffix = (scheme === 'https' && port === 443) || (scheme === 'http' && port === 80) ? '' : `:${port}`;
+    const basePath = p.base_path || '';
+    metaUrl.textContent = `${scheme}://${p.host || '127.0.0.1'}${portSuffix}${basePath}`;
     metaToken.textContent = p.token || '-';
     metaRoot.textContent = info.novels_root || data.novels_dir || '-';
     metaStats.textContent = `${info.online_clients ?? 0} 台在线 / ${info.active_tasks ?? 0} 任务运行中`;
