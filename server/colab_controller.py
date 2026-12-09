@@ -1240,13 +1240,41 @@ class ColabController:
             return dur
 
     def _transcribe_wav_offline(self, wav_path: Path) -> str:
-        """在沙盒 CPU 上使用 faster-whisper 离线自动转写参考音频台词。"""
+        """在沙盒 CPU 上使用 faster-whisper 离线自动转写参考音频台词（通过 ffmpeg 解码 16k PCM 绕过 PyAV 版本差异）。"""
         try:
+            import numpy as np
             from faster_whisper import WhisperModel
         except Exception as exc:
             raise RuntimeError(
                 "未填写参考台词，且服务端暂未安装离线语音识别引擎（faster-whisper），请手动输入该片段台词"
             ) from exc
+
+        ffmpeg_bin = shutil.which("ffmpeg")
+        if not ffmpeg_bin:
+            raise RuntimeError("服务端未安装 ffmpeg，无法解码音频进行离线识别")
+        proc = subprocess.run(
+            [
+                ffmpeg_bin,
+                "-nostdin",
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-i",
+                str(wav_path),
+                "-ac",
+                "1",
+                "-ar",
+                "16000",
+                "-f",
+                "f32le",
+                "pipe:1",
+            ],
+            capture_output=True,
+            check=True,
+        )
+        audio_np = np.frombuffer(proc.stdout, dtype=np.float32).copy()
+        if audio_np.size < 1600:
+            raise RuntimeError("音频解码后无有效内容，请检查裁剪区间")
 
         if self._whisper_model is None:
             cache_dir = Path("/workspace/.cache/whisper") if Path("/workspace").is_dir() else (self.config_path.parent / ".whisper_cache")
@@ -1258,7 +1286,7 @@ class ColabController:
                 download_root=str(cache_dir),
             )
         segs, _info = self._whisper_model.transcribe(
-            str(wav_path),
+            audio_np,
             beam_size=3,
             vad_filter=True,
             initial_prompt="以下是清晰的人声旁白或对话，请准确输出标点符号。",
