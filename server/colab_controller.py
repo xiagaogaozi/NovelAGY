@@ -399,26 +399,26 @@ class ColabController:
                     for item in adata.get("assignments") or []:
                         acc = str(item.get("accelerator") or "").upper()
                         proxy = item.get("runtimeProxyInfo") or {}
-                        if acc == "L4" and item.get("endpoint") and proxy.get("url") and proxy.get("token"):
+                        if acc in ("L4", "G4", "A100", "H100") and item.get("endpoint") and proxy.get("url") and proxy.get("token"):
                             await self._read_quota_from_context(page=None)
                             return str(item["endpoint"]), str(proxy["url"]).rstrip("/"), str(proxy["token"])
 
-                # 2. 通道 A：先尝试直连 /tun/m/assign（热池 3 秒秒出）
+                # 2. 通道 A：按性价比顺位直连申请 L4 -> G4 -> A100（L4 区域满载时自动切备用高显存卡，免傻等 240s）
                 last_err = ""
-                for attempt in range(1, 3):
-                    nbh = hashlib.sha256(f"novelagy-l4-{uuid.uuid4()}".encode()).hexdigest()[:44]
-                    assign_url = f"https://colab.research.google.com/tun/m/assign?nbh={nbh}&variant=GPU&accelerator=L4&authuser=0"
+                for target_gpu in ("L4", "G4", "A100"):
+                    if target_gpu != "L4":
+                        self._set_power("starting", f"[1/4] L4 机房暂时繁忙，自动切换申请 {target_gpu} GPU...")
+                    nbh = hashlib.sha256(f"novelagy-{target_gpu.lower()}-{uuid.uuid4()}".encode()).hexdigest()[:44]
+                    assign_url = f"https://colab.research.google.com/tun/m/assign?nbh={nbh}&variant=GPU&accelerator={target_gpu}&authuser=0"
                     try:
                         r1 = await ctx.request.get(assign_url, headers=hdrs, timeout=25000)
                     except Exception as exc:
-                        last_err = f"Colab assign 预检网络波动: {exc}"
-                        await asyncio.sleep(2.0)
+                        last_err = f"Colab {target_gpu} 预检网络波动: {exc}"
                         continue
                     if r1.status in (401, 403) or self._is_login_or_challenge_url(r1.url or ""):
                         raise PermissionError("Google 登录已失效，请在沙盒 VNC 桌面重新登录一次")
                     if r1.status != 200:
-                        last_err = f"Colab assign 预检返回 HTTP {r1.status}"
-                        await asyncio.sleep(2.0)
+                        last_err = f"Colab {target_gpu} 预检返回 HTTP {r1.status}"
                         continue
                     d1 = _strip_xssi(await r1.text())
                     if d1.get("endpoint") and (d1.get("runtimeProxyInfo") or {}).get("url"):
@@ -428,8 +428,8 @@ class ColabController:
 
                     xsrf = str(d1.get("token") or "")
                     if not xsrf:
-                        last_err = "Colab assign 未返回 XSRF Token"
-                        break
+                        last_err = f"Colab {target_gpu} 未返回 XSRF Token"
+                        continue
 
                     try:
                         r2 = await ctx.request.post(
@@ -440,11 +440,10 @@ class ColabController:
                                 "Origin": "https://colab.research.google.com",
                                 "Referer": "https://colab.research.google.com/",
                             },
-                            timeout=50000,
+                            timeout=45000,
                         )
                     except Exception as exc:
-                        last_err = f"Colab assign POST 网络波动: {exc}"
-                        await asyncio.sleep(2.0)
+                        last_err = f"Colab {target_gpu} 分配网络波动: {exc}"
                         continue
                     if r2.status == 200:
                         d2 = _strip_xssi(await r2.text())
@@ -455,11 +454,8 @@ class ColabController:
                         if ep and purl and ptok:
                             await self._read_quota_from_context(page=None)
                             return ep, purl, ptok
-                    last_err = f"直连分配 L4 遇到 HTTP {r2.status}"
-                    if r2.status in (502, 503, 504):
-                        # 命中 Google 30s 网关超时，立刻切通道 B（网页端流式分配，不受 30s 503 限制）
-                        break
-                    await asyncio.sleep(2.0)
+                    last_err = f"直连分配 {target_gpu} 遇到 HTTP {r2.status}"
+                    await asyncio.sleep(1.0)
 
                 # 3. 通道 B：通过 Colab 网页前端选择 L4 并连接，轮询 /tun/m/assignments 接管新分配的 L4
                 self._set_power("starting", "[1/4] L4 直连排队超时，自动切换 Colab 网页通道申请 L4...")
