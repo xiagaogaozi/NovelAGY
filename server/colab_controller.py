@@ -471,7 +471,7 @@ class ColabController:
                         pass
                 await asyncio.sleep(2.5)
 
-                # 通过顶部菜单确认切换为 L4 GPU
+                # 通过顶部菜单确认切换为 L4 GPU（保存按钮已实测为 md-dialog 内 :text-is('保存')）
                 try:
                     await page.locator("#runtime-menu-button").click(timeout=5000)
                     await asyncio.sleep(0.8)
@@ -485,18 +485,17 @@ class ColabController:
                     ).first.click(timeout=5000)
                     await asyncio.sleep(0.8)
                     await page.locator(
-                        "md-dialog md-text-button:has-text('保存'), md-dialog md-filled-button:has-text('保存'), "
-                        "mwc-dialog mwc-button:has-text('保存'), md-dialog :text-is('保存'), md-dialog :text-is('Save')"
+                        "md-dialog :text-is('保存'), md-dialog :text-is('Save'), "
+                        "mwc-dialog :text-is('保存'), mwc-dialog :text-is('Save')"
                     ).first.click(timeout=5000)
                     await asyncio.sleep(1.5)
                 except Exception:
-                    # 笔记本若已保存为 L4 或弹窗关闭，直接尝试连接
                     pass
 
                 await page.locator("colab-connect-button").first.click(timeout=8000)
-                self._set_power("starting", "[1/4] 已通过 Colab 网页发起 L4 连接，等待分配就绪...")
+                self._set_power("starting", "[1/4] 已通过 Colab 网页发起 L4 排队分配，等待 Google 机房出卡...")
 
-                for sec in range(1, 41):
+                for sec in range(1, 81):
                     await asyncio.sleep(3.0)
                     try:
                         rl = await ctx.request.get(
@@ -513,11 +512,26 @@ class ColabController:
                                     await self._read_quota_from_context(page=None)
                                     return str(item["endpoint"]), str(proxy["url"]).rstrip("/"), str(proxy["token"])
                     except Exception:
-                        continue
-                    if sec % 5 == 0:
-                        self._set_power("starting", f"[1/4] 正在等待 Colab 网页分配 L4 GPU（已等待 {sec * 3}s）...")
+                        pass
 
-                raise RuntimeError(last_err or "Colab 网页与直连通道均未能分配到 L4 GPU（当前时段 L4 资源池可能暂时满载）")
+                    # 每 15 秒检查页面是否有 Google 弹窗提示（如 L4 缺货、验证码或连接失败）
+                    if sec % 5 == 0:
+                        try:
+                            dlg_text = await page.evaluate(
+                                """() => {
+                                    const d = document.querySelector('md-dialog[open], mwc-dialog[open], [role="dialog"]');
+                                    return d ? (d.innerText || '').trim().slice(0, 160) : '';
+                                }"""
+                            )
+                            if dlg_text and ("无法连接" in dlg_text or "Cannot connect" in dlg_text or "不可用" in dlg_text or "unavailable" in dlg_text.lower() or "使用量限制" in dlg_text):
+                                raise RuntimeError(f"Google Colab 提示：{dlg_text}")
+                        except RuntimeError:
+                            raise
+                        except Exception:
+                            pass
+                        self._set_power("starting", f"[1/4] Google 正在分配 L4 运行时（已等待 {sec * 3}s）...")
+
+                raise RuntimeError("等待 Google 分配 L4 GPU 超时（240s），当前时段 L4 资源池繁忙，请稍后再试")
             finally:
                 # 拿到 runtimeProxyInfo 后立即关闭无头浏览器，释放沙盒内存
                 await self._close_browser()
