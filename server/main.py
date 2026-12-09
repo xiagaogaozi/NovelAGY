@@ -18,9 +18,12 @@ from typing import Any
 import qrcode
 import uvicorn
 from fastapi import Depends, FastAPI, File, Header, HTTPException, Query, Request, UploadFile, WebSocket, WebSocketDisconnect
+from fastapi.responses import FileResponse
 from pydantic import BaseModel
 
 from agent_backend import AgyAcpBackend, build_history_recovery_prompt, build_novel_prompt
+from audiobook_manager import AudiobookManager
+from colab_controller import ColabController
 from config import ServerConfig, load_or_create_token
 from conversation_store import ConversationStore
 from novel_store import NovelStore, NovelStoreError
@@ -50,6 +53,23 @@ class SaveChapterReq(BaseModel):
 class ReplaceAllReq(BaseModel):
     find_text: str
     replace_text: str
+
+
+class ColabConfigUpdateReq(BaseModel):
+    notebook_url: str | None = None
+    tts_base_url: str | None = None
+    tts_api_key: str | None = None
+    default_voice: str | None = None
+    keep_browser_alive: bool | None = None
+
+
+class AudiobookGenerateReq(BaseModel):
+    chapter_ids: list[str] | None = None
+    voice: str | None = None
+    speed: float = 1.0
+    overwrite: bool = False
+    auto_start_colab: bool = True
+    auto_shutdown_colab: bool = True
 
 
 class ConnectionHub:
@@ -242,6 +262,9 @@ def create_app(config: ServerConfig | None = None, backend: Any | None = None) -
     store = NovelStore(cfg.novels_root, cfg.ignored_dirs)
     agent = backend or AgyAcpBackend(cfg.agy_bin, default_cwd=cfg.novels_root)
     hub = ConnectionHub()
+    colab_cfg_path = Path(__file__).resolve().parent / ".colab_config.json"
+    colab = ColabController(colab_cfg_path)
+    audiobooks = AudiobookManager(store=store, colab=colab, broadcast=hub.broadcast)
     active_tasks: dict[str, asyncio.Task[Any]] = {}
     live_snapshots: dict[str, dict[str, Any]] = {}
 
@@ -505,6 +528,107 @@ def create_app(config: ServerConfig | None = None, backend: Any | None = None) -
                 }
             )
         return summary
+
+    # MARK: - Colab 远程开关机 / 额度 / VNC 控制接口
+
+    @app.get("/api/colab/status", dependencies=[Depends(verify_token)])
+    async def colab_status() -> dict[str, Any]:
+        return await colab.get_status()
+
+    @app.post("/api/colab/config", dependencies=[Depends(verify_token)])
+    async def colab_update_config(req: ColabConfigUpdateReq) -> dict[str, Any]:
+        updated = colab.update_config(req.model_dump())
+        return {"config": updated, "status": await colab.get_status()}
+
+    @app.post("/api/colab/start", dependencies=[Depends(verify_token)])
+    async def colab_start() -> dict[str, Any]:
+        return await colab.start_colab(wait_ready=False)
+
+    @app.post("/api/colab/shutdown", dependencies=[Depends(verify_token)])
+    async def colab_shutdown() -> dict[str, Any]:
+        return await colab.shutdown_colab()
+
+    @app.post("/api/colab/quota", dependencies=[Depends(verify_token)])
+    async def colab_refresh_quota() -> dict[str, Any]:
+        return await colab.refresh_quota()
+
+    @app.post("/api/colab/vnc/start", dependencies=[Depends(verify_token)])
+    async def colab_vnc_start() -> dict[str, Any]:
+        return await asyncio.to_thread(colab.start_login_vnc)
+
+    @app.post("/api/colab/vnc/stop", dependencies=[Depends(verify_token)])
+    async def colab_vnc_stop() -> dict[str, Any]:
+        return await asyncio.to_thread(colab.stop_login_vnc)
+
+    # MARK: - 离线有声书工坊（批量合成 / 导入配音包 / 拉取时间轴与音频）
+
+    @app.get("/api/projects/{project_id}/audiobook/status", dependencies=[Depends(verify_token)])
+    async def audiobook_status(project_id: str) -> dict[str, Any]:
+        try:
+            return await asyncio.to_thread(audiobooks.get_project_status, project_id)
+        except NovelStoreError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @app.post("/api/projects/{project_id}/audiobook/generate", dependencies=[Depends(verify_token)])
+    async def audiobook_generate(project_id: str, req: AudiobookGenerateReq) -> dict[str, Any]:
+        try:
+            job = await audiobooks.start_batch_generation(
+                project_id=project_id,
+                chapter_ids=req.chapter_ids,
+                voice=req.voice,
+                speed=req.speed,
+                overwrite=req.overwrite,
+                auto_start_colab=req.auto_start_colab,
+                auto_shutdown_colab=req.auto_shutdown_colab,
+            )
+            return {"job": job}
+        except NovelStoreError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/projects/{project_id}/audiobook/cancel", dependencies=[Depends(verify_token)])
+    async def audiobook_cancel(project_id: str) -> dict[str, Any]:
+        return {"job": await audiobooks.cancel_job(project_id)}
+
+    @app.post("/api/projects/{project_id}/audiobook/import", dependencies=[Depends(verify_token)])
+    async def audiobook_import(
+        project_id: str,
+        file: UploadFile = File(...),
+        chapter_id: str | None = Query(default=None),
+        voice: str = Query(default="imported"),
+    ) -> dict[str, Any]:
+        data = await file.read()
+        if len(data) > 500 * 1024 * 1024:
+            raise HTTPException(status_code=413, detail="离线配音包超过 500MB 上限")
+        try:
+            return await asyncio.to_thread(
+                audiobooks.import_audiobook_upload,
+                project_id,
+                file.filename or "audio.mp3",
+                data,
+                chapter_id,
+                voice,
+            )
+        except NovelStoreError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.get("/api/projects/{project_id}/audiobook/chapter/manifest", dependencies=[Depends(verify_token)])
+    async def audiobook_chapter_manifest(project_id: str, chapter_id: str = Query(...)) -> dict[str, Any]:
+        manifest = await asyncio.to_thread(audiobooks.get_chapter_manifest, project_id, chapter_id)
+        if manifest is None:
+            raise HTTPException(status_code=404, detail="该章节暂无离线配音")
+        return {"manifest": manifest}
+
+    @app.get("/api/projects/{project_id}/audiobook/chapter/audio", dependencies=[Depends(verify_token)])
+    async def audiobook_chapter_audio(project_id: str, chapter_id: str = Query(...)) -> FileResponse:
+        audio_path = await asyncio.to_thread(audiobooks.get_chapter_audio_path, project_id, chapter_id)
+        if audio_path is None:
+            raise HTTPException(status_code=404, detail="该章节暂无离线音频文件")
+        return FileResponse(path=str(audio_path), media_type="audio/mpeg", filename="audio.mp3")
+
+    @app.delete("/api/projects/{project_id}/audiobook/chapter", dependencies=[Depends(verify_token)])
+    async def audiobook_delete_chapter(project_id: str, chapter_id: str = Query(...)) -> dict[str, Any]:
+        deleted = await asyncio.to_thread(audiobooks.delete_chapter_audio, project_id, chapter_id)
+        return {"deleted": deleted}
 
     def _conv_store(project_id: str) -> ConversationStore:
         try:

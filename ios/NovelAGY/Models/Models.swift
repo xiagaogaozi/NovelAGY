@@ -339,3 +339,167 @@ struct TTSConfig: Codable, Equatable {
         return URL(string: base + "/model?self=true&page_size=50")
     }
 }
+
+// MARK: - 离线有声书与家宽沙盒 Colab 控制台模型
+
+struct AudiobookSegment: Codable, Identifiable, Equatable {
+    let id: Int
+    let charStart: Int
+    let charLen: Int
+    let startMs: Int
+    let endMs: Int
+    let text: String?
+
+    enum CodingKeys: String, CodingKey {
+        case id, text
+        case charStart = "char_start"
+        case charLen = "char_len"
+        case startMs = "start_ms"
+        case endMs = "end_ms"
+    }
+
+    var globalRange: NSRange {
+        NSRange(location: max(0, charStart), length: max(0, charLen))
+    }
+}
+
+struct AudiobookManifest: Codable, Equatable {
+    let version: Int
+    let chapterId: String
+    let chapterTitle: String
+    let contentSha256: String?
+    let voice: String
+    let speed: Double
+    let durationMs: Int
+    let createdAt: Double?
+    let segments: [AudiobookSegment]
+
+    enum CodingKeys: String, CodingKey {
+        case version, voice, speed, segments
+        case chapterId = "chapter_id"
+        case chapterTitle = "chapter_title"
+        case contentSha256 = "content_sha256"
+        case durationMs = "duration_ms"
+        case createdAt = "created_at"
+    }
+}
+
+struct AudiobookChapterSummary: Codable, Identifiable, Hashable {
+    var id: String { chapterId }
+    let chapterId: String
+    let chapterTitle: String
+    let voice: String
+    let durationMs: Int
+    let sizeBytes: Int
+    let segmentCount: Int
+
+    enum CodingKeys: String, CodingKey {
+        case voice
+        case chapterId = "chapter_id"
+        case chapterTitle = "chapter_title"
+        case durationMs = "duration_ms"
+        case sizeBytes = "size_bytes"
+        case segmentCount = "segment_count"
+    }
+}
+
+struct AudiobookJobProgress: Codable, Equatable {
+    let jobId: String
+    let projectId: String
+    let voice: String
+    let totalChapters: Int
+    let completedChapters: Int
+    let currentChapterId: String
+    let currentChapterTitle: String
+    let currentSegment: Int
+    let currentTotalSegments: Int
+    let autoShutdownColab: Bool
+    let status: String
+    let message: String
+    let error: String
+
+    enum CodingKeys: String, CodingKey {
+        case voice, status, message, error
+        case jobId = "job_id"
+        case projectId = "project_id"
+        case totalChapters = "total_chapters"
+        case completedChapters = "completed_chapters"
+        case currentChapterId = "current_chapter_id"
+        case currentChapterTitle = "current_chapter_title"
+        case currentSegment = "current_segment"
+        case currentTotalSegments = "current_total_segments"
+        case autoShutdownColab = "auto_shutdown_colab"
+    }
+
+    var isRunning: Bool {
+        status == "queued" || status == "starting_colab" || status == "running"
+    }
+}
+
+struct AudiobookProjectStatus: Codable {
+    let projectId: String
+    let readyChapters: [AudiobookChapterSummary]
+    let readyChapterIds: [String]
+    let job: AudiobookJobProgress?
+
+    enum CodingKeys: String, CodingKey {
+        case job
+        case projectId = "project_id"
+        case readyChapters = "ready_chapters"
+        case readyChapterIds = "ready_chapter_ids"
+    }
+}
+
+struct ColabPublicConfig: Codable, Equatable {
+    let notebookUrl: String
+    let ttsBaseUrl: String
+    let hasApiKey: Bool
+    let apiKeyMasked: String
+    let defaultVoice: String
+    let keepBrowserAlive: Bool
+
+    enum CodingKeys: String, CodingKey {
+        case notebookUrl = "notebook_url"
+        case ttsBaseUrl = "tts_base_url"
+        case hasApiKey = "has_api_key"
+        case apiKeyMasked = "api_key_masked"
+        case defaultVoice = "default_voice"
+        case keepBrowserAlive = "keep_browser_alive"
+    }
+}
+
+struct ColabStatusResponse: Codable, Equatable {
+    let online: Bool
+    let powerState: String
+    let powerMessage: String
+    let gpuName: String
+    let vramUsedMb: Int
+    let vramTotalMb: Int
+    let uptimeSec: Double
+    let estimatedSessionCu: Double
+    let cuBalance: Double?
+    let estimatedRemainingCu: Double?
+    let subscriptionTier: String
+    let quotaCheckedAt: Double
+    let voices: [String]
+    let browserActive: Bool
+    let vncRunning: Bool
+    let config: ColabPublicConfig
+
+    enum CodingKeys: String, CodingKey {
+        case online, voices, config
+        case powerState = "power_state"
+        case powerMessage = "power_message"
+        case gpuName = "gpu_name"
+        case vramUsedMb = "vram_used_mb"
+        case vramTotalMb = "vram_total_mb"
+        case uptimeSec = "uptime_sec"
+        case estimatedSessionCu = "estimated_session_cu"
+        case cuBalance = "cu_balance"
+        case estimatedRemainingCu = "estimated_remaining_cu"
+        case subscriptionTier = "subscription_tier"
+        case quotaCheckedAt = "quota_checked_at"
+        case browserActive = "browser_active"
+        case vncRunning = "vnc_running"
+    }
+}

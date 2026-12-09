@@ -207,6 +207,7 @@ struct ChapterSidebarDrawer: View {
     let projectName: String
     let chapters: [ChapterSummary]
     let currentChapterId: String?
+    let readyAudiobookIds: Set<String>
     let bookmarks: [BookmarkItem]
     let onSelectChapter: (ChapterSummary) -> Void
     let onSelectBookmark: (BookmarkItem) -> Void
@@ -285,6 +286,12 @@ struct ChapterSidebarDrawer: View {
                                             .foregroundColor(p.textSecondary)
                                     }
                                     Spacer()
+                                    if readyAudiobookIds.contains(ch.id) {
+                                        Image(systemName: "headphones")
+                                            .font(.caption2)
+                                            .foregroundColor(p.accent.opacity(0.85))
+                                            .padding(.trailing, 4)
+                                    }
                                     if isCurrent {
                                         Image(systemName: "checkmark")
                                             .font(.caption.weight(.bold))
@@ -591,6 +598,7 @@ struct ReaderFunctionSettingsSheet: View {
 
     let onStartReading: () -> Void
     let onOpenEngineConfig: () -> Void
+    let onOpenAudiobookConsole: () -> Void
 
     var body: some View {
         let p = theme.palette
@@ -738,6 +746,34 @@ struct ReaderFunctionSettingsSheet: View {
                     }
                 }
             }
+
+            Button {
+                dismiss()
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) {
+                    onOpenAudiobookConsole()
+                }
+            } label: {
+                HStack {
+                    Image(systemName: "cpu")
+                        .foregroundColor(p.accent)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("离线配音与 Colab 控制台")
+                            .font(.subheadline.weight(.medium))
+                            .foregroundColor(p.textPrimary)
+                        Text("沙盒远程开关机 · 查额度 · 整本/单章批量离线配音与上传")
+                            .font(.caption2)
+                            .foregroundColor(p.textSecondary)
+                    }
+                    Spacer()
+                    Image(systemName: "chevron.right")
+                        .font(.caption)
+                        .foregroundColor(p.textSecondary)
+                }
+                .padding(12)
+                .background(p.bgElevated)
+                .clipShape(RoundedRectangle(cornerRadius: 10))
+            }
+            .buttonStyle(.plain)
 
             Button {
                 dismiss()

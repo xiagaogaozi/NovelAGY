@@ -55,6 +55,8 @@ final class ConnectionManager: ObservableObject {
         didSet { UserDefaults.standard.set(selectedModel, forKey: "novelagy.selectedModel") }
     }
     @Published var chapters: [ChapterSummary] = []
+    @Published var readyAudiobookChapterIds: Set<String> = []
+    @Published var activeAudiobookJob: AudiobookJobProgress?
 
     /// 当电脑端正文文件更新时发布 `(projectId, chapterId)`
     let chapterUpdatedSubject = PassthroughSubject<(String, String), Never>()
@@ -415,6 +417,236 @@ final class ConnectionManager: ObservableObject {
         return decoded
     }
 
+    // MARK: - Colab 远程开关机 / 额度 / 配置 API
+
+    func fetchColabStatus() async throws -> ColabStatusResponse {
+        let req = try authorizedRequest(path: "/api/colab/status")
+        let (data, resp) = try await session.data(for: req)
+        if let http = resp as? HTTPURLResponse, http.statusCode >= 400 {
+            throw NSError(domain: "NovelAGY", code: http.statusCode, userInfo: [NSLocalizedDescriptionKey: extractError(data)])
+        }
+        return try JSONDecoder().decode(ColabStatusResponse.self, from: data)
+    }
+
+    func updateColabConfig(notebookUrl: String?, ttsBaseUrl: String?, ttsApiKey: String?, defaultVoice: String?, keepBrowserAlive: Bool?) async throws -> ColabStatusResponse {
+        var payload: [String: Any] = [:]
+        if let notebookUrl { payload["notebook_url"] = notebookUrl }
+        if let ttsBaseUrl { payload["tts_base_url"] = ttsBaseUrl }
+        if let ttsApiKey, !ttsApiKey.isEmpty { payload["tts_api_key"] = ttsApiKey }
+        if let defaultVoice { payload["default_voice"] = defaultVoice }
+        if let keepBrowserAlive { payload["keep_browser_alive"] = keepBrowserAlive }
+        let body = try JSONSerialization.data(withJSONObject: payload)
+        let req = try authorizedRequest(path: "/api/colab/config", method: "POST", body: body)
+        let (data, resp) = try await session.data(for: req)
+        if let http = resp as? HTTPURLResponse, http.statusCode >= 400 {
+            throw NSError(domain: "NovelAGY", code: http.statusCode, userInfo: [NSLocalizedDescriptionKey: extractError(data)])
+        }
+        struct Res: Codable { let status: ColabStatusResponse }
+        return try JSONDecoder().decode(Res.self, from: data).status
+    }
+
+    func startColabRemote() async throws -> ColabStatusResponse {
+        let req = try authorizedRequest(path: "/api/colab/start", method: "POST")
+        let (data, resp) = try await session.data(for: req)
+        if let http = resp as? HTTPURLResponse, http.statusCode >= 400 {
+            throw NSError(domain: "NovelAGY", code: http.statusCode, userInfo: [NSLocalizedDescriptionKey: extractError(data)])
+        }
+        struct Res: Codable { let status: ColabStatusResponse }
+        return try JSONDecoder().decode(Res.self, from: data).status
+    }
+
+    func shutdownColabRemote() async throws -> ColabStatusResponse {
+        let req = try authorizedRequest(path: "/api/colab/shutdown", method: "POST")
+        let (data, resp) = try await session.data(for: req)
+        if let http = resp as? HTTPURLResponse, http.statusCode >= 400 {
+            throw NSError(domain: "NovelAGY", code: http.statusCode, userInfo: [NSLocalizedDescriptionKey: extractError(data)])
+        }
+        struct Res: Codable { let status: ColabStatusResponse }
+        return try JSONDecoder().decode(Res.self, from: data).status
+    }
+
+    func refreshColabQuotaRemote() async throws -> (ok: Bool, message: String?, status: ColabStatusResponse?) {
+        var req = try authorizedRequest(path: "/api/colab/quota", method: "POST")
+        req.timeoutInterval = 45
+        let (data, resp) = try await session.data(for: req)
+        if let http = resp as? HTTPURLResponse, http.statusCode >= 400 {
+            throw NSError(domain: "NovelAGY", code: http.statusCode, userInfo: [NSLocalizedDescriptionKey: extractError(data)])
+        }
+        struct Res: Codable {
+            let ok: Bool
+            let message: String?
+            let status: ColabStatusResponse?
+        }
+        let decoded = try JSONDecoder().decode(Res.self, from: data)
+        return (decoded.ok, decoded.message, decoded.status)
+    }
+
+    // MARK: - 离线有声书工坊 API 与手机本地离线缓存
+
+    private var audiobookCacheDir: URL? {
+        guard let base = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first else { return nil }
+        let dir = base.appendingPathComponent("NovelAGYAudiobooks", isDirectory: true)
+        if !FileManager.default.fileExists(atPath: dir.path) {
+            try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        }
+        return dir
+    }
+
+    private func localAudiobookChapterDir(projectId: String, chapterId: String) -> URL? {
+        guard let root = audiobookCacheDir else { return nil }
+        let key = safeCacheFileName("\(projectId)::\(chapterId)").replacingOccurrences(of: ".json", with: "")
+        return root.appendingPathComponent(key, isDirectory: true)
+    }
+
+    func loadLocalOfflineAudiobook(projectId: String, chapterId: String) -> (manifest: AudiobookManifest, audioURL: URL)? {
+        guard let dir = localAudiobookChapterDir(projectId: projectId, chapterId: chapterId) else { return nil }
+        let mURL = dir.appendingPathComponent("manifest.json")
+        let aURL = dir.appendingPathComponent("audio.mp3")
+        guard FileManager.default.fileExists(atPath: mURL.path),
+              FileManager.default.fileExists(atPath: aURL.path),
+              let data = try? Data(contentsOf: mURL),
+              let manifest = try? JSONDecoder().decode(AudiobookManifest.self, from: data) else {
+            return nil
+        }
+        return (manifest, aURL)
+    }
+
+    func fetchAudiobookStatus(projectId: String) async throws -> AudiobookProjectStatus {
+        let encodedPid = projectId.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? projectId
+        let req = try authorizedRequest(path: "/api/projects/\(encodedPid)/audiobook/status")
+        let (data, resp) = try await session.data(for: req)
+        if let http = resp as? HTTPURLResponse, http.statusCode >= 400 {
+            throw NSError(domain: "NovelAGY", code: http.statusCode, userInfo: [NSLocalizedDescriptionKey: extractError(data)])
+        }
+        let decoded = try JSONDecoder().decode(AudiobookProjectStatus.self, from: data)
+        if projectId == selectedProjectId {
+            readyAudiobookChapterIds = Set(decoded.readyChapterIds)
+            if let j = decoded.job {
+                activeAudiobookJob = j
+            }
+        }
+        return decoded
+    }
+
+    func startAudiobookGeneration(
+        projectId: String,
+        chapterIds: [String]?,
+        voice: String,
+        speed: Double = 1.0,
+        overwrite: Bool = false,
+        autoStartColab: Bool = true,
+        autoShutdownColab: Bool = true
+    ) async throws -> AudiobookJobProgress {
+        let encodedPid = projectId.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? projectId
+        var payload: [String: Any] = [
+            "voice": voice,
+            "speed": speed,
+            "overwrite": overwrite,
+            "auto_start_colab": autoStartColab,
+            "auto_shutdown_colab": autoShutdownColab,
+        ]
+        if let chapterIds { payload["chapter_ids"] = chapterIds }
+        let body = try JSONSerialization.data(withJSONObject: payload)
+        let req = try authorizedRequest(path: "/api/projects/\(encodedPid)/audiobook/generate", method: "POST", body: body)
+        let (data, resp) = try await session.data(for: req)
+        if let http = resp as? HTTPURLResponse, http.statusCode >= 400 {
+            throw NSError(domain: "NovelAGY", code: http.statusCode, userInfo: [NSLocalizedDescriptionKey: extractError(data)])
+        }
+        struct Res: Codable { let job: AudiobookJobProgress }
+        let job = try JSONDecoder().decode(Res.self, from: data).job
+        activeAudiobookJob = job
+        return job
+    }
+
+    func cancelAudiobookGeneration(projectId: String) async throws {
+        let encodedPid = projectId.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? projectId
+        let req = try authorizedRequest(path: "/api/projects/\(encodedPid)/audiobook/cancel", method: "POST")
+        let (data, resp) = try await session.data(for: req)
+        if let http = resp as? HTTPURLResponse, http.statusCode >= 400 {
+            throw NSError(domain: "NovelAGY", code: http.statusCode, userInfo: [NSLocalizedDescriptionKey: extractError(data)])
+        }
+        struct Res: Codable { let job: AudiobookJobProgress? }
+        if let j = try? JSONDecoder().decode(Res.self, from: data).job {
+            activeAudiobookJob = j
+        }
+    }
+
+    func importAudiobookFile(projectId: String, chapterId: String?, fileName: String, data: Data, voice: String = "imported") async throws -> Int {
+        let encodedPid = projectId.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? projectId
+        var path = "/api/projects/\(encodedPid)/audiobook/import?voice=\(voice.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? voice)"
+        if let chapterId, !chapterId.isEmpty {
+            let encodedCid = chapterId.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? chapterId
+            path += "&chapter_id=\(encodedCid)"
+        }
+        let boundary = "Boundary-\(UUID().uuidString)"
+        var req = try authorizedRequest(path: path, method: "POST")
+        req.setValue("multipart/form-data; boundary=\(boundary)", forHTTPHeaderField: "Content-Type")
+        req.timeoutInterval = 300
+
+        let mime = fileName.lowercased().hasSuffix(".zip") ? "application/zip" : "audio/mpeg"
+        var body = Data()
+        body.append("--\(boundary)\r\n".data(using: .utf8)!)
+        body.append("Content-Disposition: form-data; name=\"file\"; filename=\"\(fileName)\"\r\n".data(using: .utf8)!)
+        body.append("Content-Type: \(mime)\r\n\r\n".data(using: .utf8)!)
+        body.append(data)
+        body.append("\r\n--\(boundary)--\r\n".data(using: .utf8)!)
+        req.httpBody = body
+
+        let (respData, resp) = try await session.data(for: req)
+        if let http = resp as? HTTPURLResponse, http.statusCode >= 400 {
+            throw NSError(domain: "NovelAGY", code: http.statusCode, userInfo: [NSLocalizedDescriptionKey: extractError(respData)])
+        }
+        struct Res: Codable {
+            let importedCount: Int
+            let chapterIds: [String]
+            enum CodingKeys: String, CodingKey {
+                case importedCount = "imported_count"
+                case chapterIds = "chapter_ids"
+            }
+        }
+        let decoded = try JSONDecoder().decode(Res.self, from: respData)
+        if projectId == selectedProjectId {
+            for cid in decoded.chapterIds {
+                readyAudiobookChapterIds.insert(cid)
+            }
+        }
+        return decoded.importedCount
+    }
+
+    func fetchOrDownloadOfflineAudiobook(projectId: String, chapterId: String) async -> (manifest: AudiobookManifest, audioURL: URL)? {
+        if let local = loadLocalOfflineAudiobook(projectId: projectId, chapterId: chapterId) {
+            return local
+        }
+        guard let dir = localAudiobookChapterDir(projectId: projectId, chapterId: chapterId) else { return nil }
+        let encodedPid = projectId.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? projectId
+        let encodedCid = chapterId.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? chapterId
+        do {
+            let mReq = try authorizedRequest(path: "/api/projects/\(encodedPid)/audiobook/chapter/manifest?chapter_id=\(encodedCid)")
+            let (mData, mResp) = try await session.data(for: mReq)
+            guard let mHttp = mResp as? HTTPURLResponse, mHttp.statusCode == 200 else { return nil }
+            struct MRes: Codable { let manifest: AudiobookManifest }
+            let manifest = try JSONDecoder().decode(MRes.self, from: mData).manifest
+
+            var aReq = try authorizedRequest(path: "/api/projects/\(encodedPid)/audiobook/chapter/audio?chapter_id=\(encodedCid)")
+            aReq.timeoutInterval = 120
+            let (aData, aResp) = try await session.data(for: aReq)
+            guard let aHttp = aResp as? HTTPURLResponse, aHttp.statusCode == 200, aData.count > 128 else { return nil }
+
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            let mURL = dir.appendingPathComponent("manifest.json")
+            let aURL = dir.appendingPathComponent("audio.mp3")
+            let encodedManifest = try JSONEncoder().encode(manifest)
+            try encodedManifest.write(to: mURL, options: .atomic)
+            try aData.write(to: aURL, options: .atomic)
+            if projectId == selectedProjectId {
+                readyAudiobookChapterIds.insert(chapterId)
+            }
+            return (manifest, aURL)
+        } catch {
+            return nil
+        }
+    }
+
     // MARK: - Bookmarks Persistence
 
     func loadBookmarks(projectId: String) -> [BookmarkItem] {
@@ -769,6 +1001,16 @@ final class ConnectionManager: ObservableObject {
         guard let data = raw.data(using: .utf8),
               let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let mtype = json["type"] as? String else { return }
+
+        if mtype == "audiobook.progress" {
+            if let job = try? JSONDecoder().decode(AudiobookJobProgress.self, from: data) {
+                activeAudiobookJob = job
+                if job.status == "completed" || job.completedChapters > 0, job.projectId == selectedProjectId {
+                    Task { _ = try? await fetchAudiobookStatus(projectId: job.projectId) }
+                }
+            }
+            return
+        }
 
         if mtype == "chapter.updated" {
             if let pid = json["project_id"] as? String,

@@ -74,9 +74,11 @@ final class SpeechTTSManager: NSObject, ObservableObject {
     @Published var currentSegmentRange: NSRange?
     @Published var sleepTimerOption: TTSSleepTimerOption = .off
     @Published var sleepRemainingSeconds: Int?
+    @Published var isPlayingOfflineAudio: Bool = false
+    @Published var offlineVoiceName: String = ""
 
-    /// 章节播完时由阅读器提供下一章正文，实现锁屏/后台自动切章续播
-    var onRequestNextChapter: (() async -> ChapterDetail?)?
+    /// 章节播完时由阅读器提供下一章正文（带可选离线配音），实现锁屏/后台自动切章续播
+    var onRequestNextChapter: (() async -> (chapter: ChapterDetail, offline: (AudiobookManifest, URL)?)?)?
 
     private let configKey = "novelagy.ttsConfig.v1"
     private let officialKeychainKey = "tts.fishOfficialApiKey"
@@ -84,6 +86,8 @@ final class SpeechTTSManager: NSObject, ObservableObject {
 
     private let session: URLSession
     private var segments: [TTSSegment] = []
+    private var offlineSegments: [AudiobookSegment] = []
+    private var offlineTrackTask: Task<Void, Never>?
     private var audioPlayer: AVAudioPlayer?
     private var _speechSynthesizer: AVSpeechSynthesizer?
     private var speechGenerationId: Int = 0
@@ -203,6 +207,8 @@ final class SpeechTTSManager: NSObject, ObservableObject {
     ) {
         stopInternal(deactivateSession: false)
         lastError = nil
+        isPlayingOfflineAudio = false
+        offlineVoiceName = ""
 
         let built = Self.buildSegments(from: chapter.content)
         guard !built.isEmpty else {
@@ -225,11 +231,119 @@ final class SpeechTTSManager: NSObject, ObservableObject {
         playSegment(at: startIdx)
     }
 
+    /// 启动整章离线有声书播放（基于 manifest.json 毫秒时间轴，实现逐句蓝底高亮、自动翻页与 0ms 点击段落秒跳）
+    func startOfflineAudiobook(
+        projectId: String,
+        chapter: ChapterDetail,
+        manifest: AudiobookManifest,
+        audioURL: URL,
+        startCharOffset: Int = 0
+    ) {
+        stopInternal(deactivateSession: false)
+        lastError = nil
+
+        guard !manifest.segments.isEmpty else {
+            lastError = "离线配音时间轴为空"
+            return
+        }
+
+        do {
+            let player = try AVAudioPlayer(contentsOf: audioURL)
+            player.delegate = self
+            player.enableRate = true
+            player.rate = Float(max(0.5, min(2.0, config.speed)))
+            player.prepareToPlay()
+
+            currentProjectId = projectId
+            currentChapterId = chapter.id
+            currentChapterTitle = chapter.title
+            offlineSegments = manifest.segments
+            segments = manifest.segments.map {
+                TTSSegment(id: $0.id, text: $0.text ?? "", globalRange: $0.globalRange)
+            }
+            totalSegments = segments.count
+            isPlayingOfflineAudio = true
+            offlineVoiceName = manifest.voice
+            audioPlayer = player
+
+            let startIdx = segmentIndex(forCharOffset: startCharOffset)
+            let targetSeg = manifest.segments[startIdx]
+            currentSegmentIndex = startIdx
+            currentSegmentRange = targetSeg.globalRange
+            isActive = true
+            isSynthesizing = false
+
+            configureAudioSessionForBackgroundPlayback()
+            player.currentTime = Double(max(0, targetSeg.startMs)) / 1000.0
+            player.play()
+            isPlaying = true
+            startOfflineTimelineTracking()
+            updateNowPlayingInfo()
+        } catch {
+            isPlayingOfflineAudio = false
+            lastError = "离线音频加载失败：\(error.localizedDescription)"
+        }
+    }
+
     /// 点击正文段落时直接定位并切换朗读到对应句/段
     func jumpToOffset(_ charOffset: Int) {
         guard isActive, !segments.isEmpty else { return }
         let idx = segmentIndex(forCharOffset: charOffset)
-        playSegment(at: idx)
+        if isPlayingOfflineAudio {
+            seekOfflineSegment(at: idx)
+        } else {
+            playSegment(at: idx)
+        }
+    }
+
+    private func seekOfflineSegment(at index: Int) {
+        guard isPlayingOfflineAudio, index >= 0, index < offlineSegments.count, let player = audioPlayer else { return }
+        let seg = offlineSegments[index]
+        currentSegmentIndex = index
+        currentSegmentRange = seg.globalRange
+        player.currentTime = Double(max(0, seg.startMs)) / 1000.0
+        if !player.isPlaying {
+            configureAudioSessionForBackgroundPlayback()
+            player.play()
+            isPlaying = true
+        }
+        updateNowPlayingInfo()
+    }
+
+    private func startOfflineTimelineTracking() {
+        offlineTrackTask?.cancel()
+        offlineTrackTask = Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 120_000_000)
+                guard !Task.isCancelled, let self else { break }
+                guard self.isActive, self.isPlayingOfflineAudio, let player = self.audioPlayer else { break }
+                guard player.isPlaying else { continue }
+                let nowMs = Int(player.currentTime * 1000.0)
+                if let hitIdx = self.offlineSegmentIndex(forMs: nowMs), hitIdx != self.currentSegmentIndex {
+                    self.currentSegmentIndex = hitIdx
+                    self.currentSegmentRange = self.offlineSegments[hitIdx].globalRange
+                    self.updateNowPlayingInfo()
+                }
+            }
+        }
+    }
+
+    private func offlineSegmentIndex(forMs ms: Int) -> Int? {
+        guard !offlineSegments.isEmpty else { return nil }
+        // 二分查找当前毫秒命中的段落
+        var lo = 0
+        var hi = offlineSegments.count - 1
+        var ans = 0
+        while lo <= hi {
+            let mid = (lo + hi) / 2
+            if offlineSegments[mid].startMs <= ms {
+                ans = mid
+                lo = mid + 1
+            } else {
+                hi = mid - 1
+            }
+        }
+        return ans
     }
 
     private func segmentIndex(forCharOffset offset: Int) -> Int {
@@ -248,6 +362,19 @@ final class SpeechTTSManager: NSObject, ObservableObject {
 
     func togglePlayPause() {
         guard isActive else { return }
+        if isPlayingOfflineAudio {
+            if isPlaying {
+                audioPlayer?.pause()
+                isPlaying = false
+                updateNowPlayingInfo()
+            } else if let player = audioPlayer {
+                configureAudioSessionForBackgroundPlayback()
+                player.play()
+                isPlaying = true
+                updateNowPlayingInfo()
+            }
+            return
+        }
         if config.mode == .systemOffline {
             if isPlaying {
                 speechSynthesizer.pauseSpeaking(at: .immediate)
@@ -281,7 +408,11 @@ final class SpeechTTSManager: NSObject, ObservableObject {
     func nextSegment() {
         guard isActive else { return }
         if currentSegmentIndex + 1 < segments.count {
-            playSegment(at: currentSegmentIndex + 1)
+            if isPlayingOfflineAudio {
+                seekOfflineSegment(at: currentSegmentIndex + 1)
+            } else {
+                playSegment(at: currentSegmentIndex + 1)
+            }
         } else {
             advanceToNextChapterIfPossible()
         }
@@ -290,12 +421,21 @@ final class SpeechTTSManager: NSObject, ObservableObject {
     func previousSegment() {
         guard isActive else { return }
         let target = max(0, currentSegmentIndex - 1)
-        playSegment(at: target)
+        if isPlayingOfflineAudio {
+            seekOfflineSegment(at: target)
+        } else {
+            playSegment(at: target)
+        }
     }
 
     func updateSpeed(_ newSpeed: Double) {
         let clamped = max(0.5, min(2.0, newSpeed))
         config.speed = clamped
+        if isPlayingOfflineAudio, let player = audioPlayer {
+            player.enableRate = true
+            player.rate = Float(clamped)
+            return
+        }
         cancelAllPrefetch()
         if isActive && isPlaying {
             if config.mode == .systemOffline {
@@ -339,6 +479,8 @@ final class SpeechTTSManager: NSObject, ObservableObject {
     private func stopInternal(deactivateSession: Bool) {
         playbackTask?.cancel()
         playbackTask = nil
+        offlineTrackTask?.cancel()
+        offlineTrackTask = nil
         cancelAllPrefetch()
 
         speechGenerationId &+= 1
@@ -349,6 +491,9 @@ final class SpeechTTSManager: NSObject, ObservableObject {
 
         audioPlayer?.stop()
         audioPlayer = nil
+        offlineSegments = []
+        isPlayingOfflineAudio = false
+        offlineVoiceName = ""
         isPlaying = false
         isSynthesizing = false
         isActive = false
@@ -543,13 +688,23 @@ final class SpeechTTSManager: NSObject, ObservableObject {
         isSynthesizing = true
         playbackTask = Task { [weak self] in
             guard let self else { return }
-            if let nextChapter = await nextProvider() {
+            if let nextPack = await nextProvider() {
                 guard !Task.isCancelled else { return }
-                self.startReading(
-                    projectId: self.currentProjectId,
-                    chapter: nextChapter,
-                    startCharOffset: 0
-                )
+                if let (manifest, audioURL) = nextPack.offline {
+                    self.startOfflineAudiobook(
+                        projectId: self.currentProjectId,
+                        chapter: nextPack.chapter,
+                        manifest: manifest,
+                        audioURL: audioURL,
+                        startCharOffset: 0
+                    )
+                } else {
+                    self.startReading(
+                        projectId: self.currentProjectId,
+                        chapter: nextPack.chapter,
+                        startCharOffset: 0
+                    )
+                }
             } else {
                 self.stop()
             }
@@ -851,10 +1006,11 @@ final class SpeechTTSManager: NSObject, ObservableObject {
             MPNowPlayingInfoCenter.default().nowPlayingInfo = nil
             return
         }
+        let engineLabel = isPlayingOfflineAudio ? "离线配音(\(offlineVoiceName))" : config.mode.displayName
         var info: [String: Any] = [
             MPMediaItemPropertyTitle: currentChapterTitle.isEmpty ? currentProjectId : currentChapterTitle,
             MPMediaItemPropertyArtist: currentProjectId,
-            MPMediaItemPropertyAlbumTitle: "第 \(currentSegmentIndex + 1) / \(max(1, totalSegments)) 段 · \(config.mode.displayName)",
+            MPMediaItemPropertyAlbumTitle: "第 \(currentSegmentIndex + 1) / \(max(1, totalSegments)) 段 · \(engineLabel)",
             MPNowPlayingInfoPropertyPlaybackRate: isPlaying ? 1.0 : 0.0,
         ]
         if let player = audioPlayer {
@@ -868,7 +1024,12 @@ final class SpeechTTSManager: NSObject, ObservableObject {
 extension SpeechTTSManager: AVAudioPlayerDelegate {
     nonisolated func audioPlayerDidFinishPlaying(_ player: AVAudioPlayer, successfully flag: Bool) {
         Task { @MainActor in
-            guard self.isActive, self.config.mode != .systemOffline else { return }
+            guard self.isActive else { return }
+            if self.isPlayingOfflineAudio {
+                self.advanceToNextChapterIfPossible()
+                return
+            }
+            guard self.config.mode != .systemOffline else { return }
             if self.currentSegmentIndex + 1 < self.segments.count {
                 self.playSegment(at: self.currentSegmentIndex + 1)
             } else {

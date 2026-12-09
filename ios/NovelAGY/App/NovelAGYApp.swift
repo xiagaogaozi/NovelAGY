@@ -38,6 +38,7 @@ private struct RootContainerView: View {
     @State private var isTypographySettingsOpen = false
     @State private var isReaderFunctionSettingsOpen = false
     @State private var isTTSEngineSettingsOpen = false
+    @State private var isAudiobookConsoleOpen = false
     @State private var isBookshelfOpen = false
     @State private var isSearchOpen = false
 
@@ -99,6 +100,19 @@ private struct RootContainerView: View {
                         },
                         onOpenEngineConfig: {
                             isTTSEngineSettingsOpen = true
+                        },
+                        onOpenAudiobookConsole: {
+                            isAudiobookConsoleOpen = true
+                        }
+                    )
+                }
+                .sheet(isPresented: $isAudiobookConsoleOpen) {
+                    AudiobookColabConsoleView(
+                        currentChapterId: readerBridge.currentChapterId,
+                        currentChapterIndex: readerBridge.currentChapterIndex,
+                        onPlayOfflineCurrentChapter: {
+                            showReaderOverlay = false
+                            startTTSRequestToken &+= 1
                         }
                     )
                 }
@@ -480,6 +494,7 @@ private struct RootContainerView: View {
             projectName: connection.selectedProjectId ?? "小说",
             chapters: connection.chapters,
             currentChapterId: readerBridge.currentChapterId,
+            readyAudiobookIds: connection.readyAudiobookChapterIds,
             bookmarks: bookmarks,
             onSelectChapter: { ch in
                 if let idx = connection.chapters.firstIndex(where: { $0.id == ch.id }) {

@@ -468,3 +468,88 @@ def test_import_txt_and_epub_book(tmp_path: Path) -> None:
         headers=headers,
     )
     assert resp_bad.status_code == 400
+
+
+def test_audiobook_import_manifest_and_colab_status(tmp_path: Path) -> None:
+    """验证离线配音单章/整本 ZIP 导入、UTF-16 时间轴清单生成、音频下载与 Colab 状态接口。"""
+    import io
+    import zipfile
+
+    cfg = ServerConfig(novels_root=tmp_path, pairing_token="tok-ab")
+    app = create_app(cfg, backend=_MockAgentBackend())
+    client = TestClient(app)
+    headers = {"Authorization": "Bearer tok-ab"}
+
+    assert client.post("/api/projects", json={"name": "听书测试"}, headers=headers).status_code == 200
+    (tmp_path / "听书测试" / "正文" / "0001_第一章 启程.txt").write_text(
+        "第一章 启程\n\n少年背起行囊，走出山村。\n远处钟声悠扬。",
+        encoding="utf-8",
+    )
+    (tmp_path / "听书测试" / "正文" / "0002_第二章 风雨.txt").write_text(
+        "第二章 风雨\n\n夜雨倾盆，石阶湿滑。",
+        encoding="utf-8",
+    )
+
+    chs = client.get("/api/projects/听书测试/chapters", headers=headers).json()["chapters"]
+    assert len(chs) == 2
+
+    # 1. 上传单章裸 MP3 自动生成比例时间轴
+    fake_mp3 = b"ID3\x03\x00\x00\x00\x00\x00\x00" + (b"\xff\xfb\x90\x00" * 400)
+    up1 = client.post(
+        "/api/projects/听书测试/audiobook/import",
+        params={"chapter_id": chs[0]["id"], "voice": "mucheng"},
+        files={"file": ("ch1.mp3", fake_mp3, "audio/mpeg")},
+        headers=headers,
+    )
+    assert up1.status_code == 200
+    assert up1.json()["imported_count"] == 1
+
+    # 2. 上传带 manifest.json + audio.mp3 的 ZIP 离线配音包（覆盖第二章）
+    custom_manifest = {
+        "version": 1,
+        "chapter_id": chs[1]["id"],
+        "chapter_title": chs[1]["title"],
+        "voice": "mucheng",
+        "speed": 1.0,
+        "duration_ms": 5000,
+        "segments": [
+            {"id": 0, "char_start": 0, "char_len": 6, "start_ms": 0, "end_ms": 1500, "text": "第二章 风雨"},
+            {"id": 1, "char_start": 8, "char_len": 10, "start_ms": 1500, "end_ms": 5000, "text": "夜雨倾盆，石阶湿滑。"},
+        ],
+    }
+    zbuf = io.BytesIO()
+    with zipfile.ZipFile(zbuf, "w") as zf:
+        zf.writestr("ch2/manifest.json", json.dumps(custom_manifest, ensure_ascii=False))
+        zf.writestr("ch2/audio.mp3", fake_mp3)
+
+    up2 = client.post(
+        "/api/projects/听书测试/audiobook/import",
+        files={"file": ("book_audio.zip", zbuf.getvalue(), "application/zip")},
+        headers=headers,
+    )
+    assert up2.status_code == 200
+    assert up2.json()["imported_count"] == 1
+
+    st = client.get("/api/projects/听书测试/audiobook/status", headers=headers).json()
+    assert len(st["ready_chapter_ids"]) == 2
+
+    m1 = client.get(
+        "/api/projects/听书测试/audiobook/chapter/manifest",
+        params={"chapter_id": chs[0]["id"]},
+        headers=headers,
+    ).json()["manifest"]
+    assert m1["voice"] == "mucheng"
+    assert len(m1["segments"]) == 3
+    assert m1["segments"][0]["char_start"] == 0
+
+    aud = client.get(
+        "/api/projects/听书测试/audiobook/chapter/audio",
+        params={"chapter_id": chs[1]["id"]},
+        headers=headers,
+    )
+    assert aud.status_code == 200 and len(aud.content) == len(fake_mp3)
+
+    # 3. Colab 状态接口可达
+    colab_st = client.get("/api/colab/status", headers=headers)
+    assert colab_st.status_code == 200
+    assert "online" in colab_st.json() and "power_state" in colab_st.json()

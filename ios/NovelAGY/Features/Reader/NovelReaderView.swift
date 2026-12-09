@@ -521,7 +521,7 @@ struct NovelReaderView: View {
                                 .font(.caption2)
                                 .foregroundColor(p.accent)
                         }
-                        Text("\(tts.config.mode.displayName) · \(tts.currentSegmentIndex + 1)/\(max(1, tts.totalSegments))")
+                        Text("\(tts.isPlayingOfflineAudio ? "离线 · \(tts.offlineVoiceName)" : tts.config.mode.displayName) · \(tts.currentSegmentIndex + 1)/\(max(1, tts.totalSegments))")
                             .font(.caption.weight(.semibold))
                             .foregroundColor(p.textPrimary)
                     }
@@ -599,6 +599,38 @@ struct NovelReaderView: View {
             return
         }
         attachTTSNextChapterHook()
+
+        // 1. 优先秒开本地已缓存的离线配音（0ms，不需联网也不开 Colab）
+        if let local = connection.loadLocalOfflineAudiobook(projectId: pid, chapterId: detail.id) {
+            tts.startOfflineAudiobook(
+                projectId: pid,
+                chapter: detail,
+                manifest: local.manifest,
+                audioURL: local.audioURL,
+                startCharOffset: offset
+            )
+            return
+        }
+
+        // 2. 若服务端已有本章离线配音，拉取并缓存后离线播放；否则无缝回退在线 TTS / 系统语音
+        if connection.readyAudiobookChapterIds.contains(detail.id) {
+            showToast("正在加载本章离线配音...")
+            Task {
+                if let downloaded = await connection.fetchOrDownloadOfflineAudiobook(projectId: pid, chapterId: detail.id) {
+                    tts.startOfflineAudiobook(
+                        projectId: pid,
+                        chapter: detail,
+                        manifest: downloaded.manifest,
+                        audioURL: downloaded.audioURL,
+                        startCharOffset: offset
+                    )
+                } else {
+                    tts.startReading(projectId: pid, chapter: detail, startCharOffset: offset)
+                }
+            }
+            return
+        }
+
         tts.startReading(projectId: pid, chapter: detail, startCharOffset: offset)
     }
 
@@ -615,13 +647,20 @@ struct NovelReaderView: View {
                 detail = try? await connection.fetchChapterDetail(projectId: pid, chapterId: target.id)
             }
             guard let detail else { return nil }
+
+            // 若下一章也有离线配音，自动拉取并无缝离线续播
+            var offlinePack: (AudiobookManifest, URL)? = connection.loadLocalOfflineAudiobook(projectId: pid, chapterId: detail.id)
+            if offlinePack == nil && connection.readyAudiobookChapterIds.contains(detail.id) {
+                offlinePack = await connection.fetchOrDownloadOfflineAudiobook(projectId: pid, chapterId: detail.id)
+            }
+
             await MainActor.run {
                 self.currentChapterIndex = nextIdx
                 self.chapterDetail = detail
                 self.repaginate(keepProgress: false)
             }
-            await self.preloadAdjacentChapters()
-            return detail
+            self.schedulePreloadAdjacentChapters()
+            return (chapter: detail, offline: offlinePack)
         }
     }
 
@@ -987,6 +1026,7 @@ struct NovelReaderView: View {
             return
         }
         bookmarks = connection.loadBookmarks(projectId: pid)
+        Task { _ = try? await connection.fetchAudiobookStatus(projectId: pid) }
 
         var hydratedFromCache = false
         if let cachedList = connection.loadCachedChapters(projectId: pid), !cachedList.isEmpty {
