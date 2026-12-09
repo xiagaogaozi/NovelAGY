@@ -1,5 +1,118 @@
+import AVFoundation
 import SwiftUI
 import UniformTypeIdentifiers
+
+@MainActor
+private final class VoiceSampleAudioPlayer: NSObject, ObservableObject, AVAudioPlayerDelegate {
+    @Published var activeTag: String?
+    @Published var isPlaying: Bool = false
+    @Published var currentTime: Double = 0
+    @Published var duration: Double = 0
+
+    private var player: AVAudioPlayer?
+    private var stopAtTime: Double?
+    private var timerTask: Task<Void, Never>?
+
+    func loadLocalFile(url: URL, tag: String) {
+        stop()
+        do {
+            try AVAudioSession.sharedInstance().setCategory(.playback, mode: .default, options: [.mixWithOthers])
+            try AVAudioSession.sharedInstance().setActive(true)
+            let p = try AVAudioPlayer(contentsOf: url)
+            p.delegate = self
+            p.prepareToPlay()
+            self.player = p
+            self.activeTag = tag
+            self.duration = max(0, p.duration)
+            self.currentTime = 0
+            self.isPlaying = false
+            self.stopAtTime = nil
+        } catch {
+            stop()
+        }
+    }
+
+    func play(url: URL, tag: String, startAt: Double? = nil, stopAt: Double? = nil) {
+        if activeTag != tag || player == nil {
+            loadLocalFile(url: url, tag: tag)
+        }
+        guard let p = player else { return }
+        if let startAt {
+            p.currentTime = max(0, min(startAt, max(0, p.duration - 0.1)))
+            currentTime = p.currentTime
+        }
+        self.stopAtTime = stopAt
+        p.play()
+        isPlaying = true
+        startTimer()
+    }
+
+    func togglePlayPause(url: URL, tag: String) {
+        if activeTag == tag, let p = player {
+            if p.isPlaying {
+                p.pause()
+                isPlaying = false
+                timerTask?.cancel()
+            } else {
+                stopAtTime = nil
+                p.play()
+                isPlaying = true
+                startTimer()
+            }
+        } else {
+            play(url: url, tag: tag)
+        }
+    }
+
+    func seek(to time: Double) {
+        guard let p = player else { return }
+        let clamped = max(0, min(time, max(0, p.duration - 0.05)))
+        p.currentTime = clamped
+        currentTime = clamped
+    }
+
+    func stop() {
+        timerTask?.cancel()
+        timerTask = nil
+        player?.stop()
+        player = nil
+        isPlaying = false
+        currentTime = 0
+        duration = 0
+        activeTag = nil
+        stopAtTime = nil
+    }
+
+    private func startTimer() {
+        timerTask?.cancel()
+        timerTask = Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 100_000_000)
+                guard !Task.isCancelled, let self, let p = self.player else { break }
+                self.currentTime = p.currentTime
+                if let limit = self.stopAtTime, p.currentTime >= limit {
+                    p.pause()
+                    self.isPlaying = false
+                    self.stopAtTime = nil
+                    break
+                }
+                if !p.isPlaying {
+                    self.isPlaying = false
+                    break
+                }
+            }
+        }
+    }
+
+    nonisolated func audioPlayerDidFinishPlaying(_ player: AVAudioPlayer, successfully flag: Bool) {
+        Task { @MainActor [weak self] in
+            self?.isPlaying = false
+            self?.stopAtTime = nil
+            self?.currentTime = 0
+            self?.timerTask?.cancel()
+        }
+    }
+}
 
 struct AudiobookColabConsoleView: View {
     @EnvironmentObject var connection: ConnectionManager
@@ -42,6 +155,23 @@ struct AudiobookColabConsoleView: View {
     @State private var isImporterPresented = false
     @State private var isUploadingAudio = false
 
+    // 音色工坊（上传 MP3 自动炼音色 + 起止秒数裁剪 + 本地/云端试听）
+    @StateObject private var samplePlayer = VoiceSampleAudioPlayer()
+    @State private var customVoices: [CustomVoiceItem] = []
+    @State private var isVoicePickerPresented = false
+    @State private var pickedVoiceURL: URL?
+    @State private var pickedVoiceFileName: String = ""
+    @State private var pickedVoiceDuration: Double = 0
+    @State private var cloneVoiceId: String = ""
+    @State private var cloneStartSecText: String = ""
+    @State private var cloneEndSecText: String = ""
+    @State private var cloneTranscriptText: String = ""
+    @State private var isCloningVoice = false
+    @State private var voiceStudioFeedback: String?
+    @State private var isVoiceStudioError = false
+    @State private var loadingSampleVoiceId: String?
+    @State private var cachedRemoteVoiceURLs: [String: URL] = [:]
+
     private var activeJob: AudiobookJobProgress? {
         guard let j = connection.activeAudiobookJob,
               j.projectId == connection.selectedProjectId else { return nil }
@@ -55,6 +185,7 @@ struct AudiobookColabConsoleView: View {
                 VStack(alignment: .leading, spacing: 16) {
                     colabControlCard(p: p)
                     batchGenerationCard(p: p)
+                    voiceCloningStudioCard(p: p)
                     offlineLibraryAndUploadCard(p: p)
                 }
                 .padding(16)
@@ -91,6 +222,14 @@ struct AudiobookColabConsoleView: View {
                 BookDocumentPicker { pickedURL in
                     handleUploadAudioFile(pickedURL)
                 }
+            }
+            .sheet(isPresented: $isVoicePickerPresented) {
+                BookDocumentPicker { pickedURL in
+                    handlePickVoiceAudioFile(pickedURL)
+                }
+            }
+            .onDisappear {
+                samplePlayer.stop()
             }
         }
         .preferredColorScheme(theme.preferredColorScheme)
@@ -289,7 +428,7 @@ struct AudiobookColabConsoleView: View {
                     .foregroundColor(p.textPrimary)
                     .clipShape(RoundedRectangle(cornerRadius: 8))
 
-                let quickVoices = (colabStatus?.voices.isEmpty == false) ? colabStatus!.voices : ["mucheng", "mucheng_drama"]
+                let quickVoices = mergedQuickVoices()
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 6) {
                         ForEach(quickVoices.prefix(12), id: \.self) { v in
@@ -385,7 +524,7 @@ struct AudiobookColabConsoleView: View {
                     Button {
                         startBatchJob()
                     } label: {
-                        Label("开始后台离线配音", systemImage: "sparkles.tv")
+                        Label("开始离线配音（\(selectedScope.rawValue)）", systemImage: "sparkles.tv")
                             .font(.subheadline.weight(.semibold))
                             .foregroundColor(.white)
                             .frame(maxWidth: .infinity)
@@ -402,7 +541,268 @@ struct AudiobookColabConsoleView: View {
         .clipShape(RoundedRectangle(cornerRadius: 14))
     }
 
-    // MARK: - 3. 手动上传离线配音包 & 已就绪章节卡片
+    // MARK: - 3. 音色工坊（上传 MP3 自动炼音色 + 起止秒数 + 音频试听）
+
+    @ViewBuilder
+    private func voiceCloningStudioCard(p: AntigravityPalette) -> some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                Label("音色工坊（上传 MP3 自动炼音色）", systemImage: "waveform.and.mic")
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundColor(p.textPrimary)
+                Spacer()
+                Text("已存 \(customVoices.count) 个")
+                    .font(.caption)
+                    .foregroundColor(p.accent)
+            }
+
+            // 1. 选择本地音频 & 试听打点
+            Button {
+                isVoicePickerPresented = true
+            } label: {
+                HStack(spacing: 8) {
+                    Image(systemName: pickedVoiceURL == nil ? "doc.badge.plus" : "music.note")
+                    Text(pickedVoiceURL == nil ? "选择参考音频（MP3 / WAV / M4A）" : pickedVoiceFileName)
+                        .font(.caption.weight(.semibold))
+                        .lineLimit(1)
+                    Spacer()
+                    if pickedVoiceDuration > 0 {
+                        Text(formatSeconds(pickedVoiceDuration))
+                            .font(.caption2.monospacedDigit())
+                            .foregroundColor(p.textSecondary)
+                    }
+                }
+                .foregroundColor(p.textPrimary)
+                .padding(.horizontal, 12)
+                .frame(height: 40)
+                .background(p.bgElevated)
+                .clipShape(RoundedRectangle(cornerRadius: 10))
+            }
+            .buttonStyle(.plain)
+
+            // 本地待上传音频试听器 + 一键设起止秒数
+            if let localURL = pickedVoiceURL {
+                let isLocalActive = (samplePlayer.activeTag == "__picked_local__")
+                let totalDur = max(0.1, isLocalActive && samplePlayer.duration > 0 ? samplePlayer.duration : pickedVoiceDuration)
+                let curPos = isLocalActive ? samplePlayer.currentTime : 0
+
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack(spacing: 10) {
+                        Button {
+                            samplePlayer.togglePlayPause(url: localURL, tag: "__picked_local__")
+                        } label: {
+                            Image(systemName: (isLocalActive && samplePlayer.isPlaying) ? "pause.circle.fill" : "play.circle.fill")
+                                .font(.title2)
+                                .foregroundColor(p.accent)
+                        }
+                        .buttonStyle(.plain)
+
+                        Slider(
+                            value: Binding(
+                                get: { curPos },
+                                set: { newVal in
+                                    if !isLocalActive {
+                                        samplePlayer.loadLocalFile(url: localURL, tag: "__picked_local__")
+                                    }
+                                    samplePlayer.seek(to: newVal)
+                                }
+                            ),
+                            in: 0...totalDur
+                        )
+                        .tint(p.accent)
+
+                        Text("\(formatSeconds(curPos)) / \(formatSeconds(totalDur))")
+                            .font(.caption2.monospacedDigit())
+                            .foregroundColor(p.textSecondary)
+                    }
+
+                    HStack(spacing: 8) {
+                        Button {
+                            cloneStartSecText = String(format: "%.1f", curPos)
+                        } label: {
+                            Text("当前设为起点")
+                                .font(.caption2.weight(.medium))
+                                .foregroundColor(p.textPrimary)
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 5)
+                                .background(p.bgSurface)
+                                .clipShape(Capsule())
+                        }
+                        .buttonStyle(.plain)
+
+                        Button {
+                            cloneEndSecText = String(format: "%.1f", curPos)
+                        } label: {
+                            Text("当前设为终点")
+                                .font(.caption2.weight(.medium))
+                                .foregroundColor(p.textPrimary)
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 5)
+                                .background(p.bgSurface)
+                                .clipShape(Capsule())
+                        }
+                        .buttonStyle(.plain)
+
+                        Spacer()
+
+                        if let sVal = parsedDouble(cloneStartSecText) {
+                            let eVal = parsedDouble(cloneEndSecText) ?? min(totalDur, sVal + 18.0)
+                            Button {
+                                samplePlayer.play(url: localURL, tag: "__picked_local__", startAt: sVal, stopAt: eVal)
+                            } label: {
+                                Label("试听区间", systemImage: "ear")
+                                    .font(.caption2.weight(.semibold))
+                                    .foregroundColor(p.accent)
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                }
+                .padding(10)
+                .background(p.bgElevated)
+                .clipShape(RoundedRectangle(cornerRadius: 10))
+            }
+
+            // 2. 自定义音色 ID + 可选起止秒数
+            VStack(alignment: .leading, spacing: 8) {
+                configField(title: "自定义音色 ID（英文/数字/下划线，例如 fangyuan）", text: $cloneVoiceId, placeholder: "输入音色 ID", p: p)
+
+                HStack(spacing: 10) {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("开始秒（可选）").font(.caption2).foregroundColor(p.textSecondary)
+                        TextField("留空自动去静音", text: $cloneStartSecText)
+                            .keyboardType(.decimalPad)
+                            .font(.caption)
+                            .padding(9)
+                            .background(p.bgElevated)
+                            .foregroundColor(p.textPrimary)
+                            .clipShape(RoundedRectangle(cornerRadius: 8))
+                    }
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("结束秒（可选，最长 22 秒）").font(.caption2).foregroundColor(p.textSecondary)
+                        TextField("默认截 18 秒", text: $cloneEndSecText)
+                            .keyboardType(.decimalPad)
+                            .font(.caption)
+                            .padding(9)
+                            .background(p.bgElevated)
+                            .foregroundColor(p.textPrimary)
+                            .clipShape(RoundedRectangle(cornerRadius: 8))
+                    }
+                }
+
+                configField(title: "参考台词（可选，留空由 VPS 离线自动识别）", text: $cloneTranscriptText, placeholder: "留空自动转写，也可手动输入该片段原话", p: p)
+            }
+
+            if let voiceStudioFeedback {
+                Text(voiceStudioFeedback)
+                    .font(.caption)
+                    .foregroundColor(isVoiceStudioError ? p.danger : .green)
+            }
+
+            Button {
+                triggerCloneVoice()
+            } label: {
+                HStack(spacing: 6) {
+                    if isCloningVoice {
+                        ProgressView().scaleEffect(0.75).tint(.white)
+                    } else {
+                        Image(systemName: "wand.and.stars")
+                    }
+                    Text(isCloningVoice ? "正在提纯音频并自动转写炼制中..." : "上传并自动炼制音色")
+                        .font(.subheadline.weight(.semibold))
+                }
+                .foregroundColor(.white)
+                .frame(maxWidth: .infinity)
+                .frame(height: 40)
+                .background((pickedVoiceURL == nil || cloneVoiceId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || isCloningVoice) ? p.accent.opacity(0.45) : p.accent)
+                .clipShape(RoundedRectangle(cornerRadius: 10))
+            }
+            .buttonStyle(.plain)
+            .disabled(pickedVoiceURL == nil || cloneVoiceId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || isCloningVoice)
+
+            // 3. 已永久保存的自定义音色列表（支持试听 / 选用 / 删除）
+            if !customVoices.isEmpty {
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("沙盒已保存音色（开机自动同步 · 点击可试听原声）")
+                        .font(.caption2)
+                        .foregroundColor(p.textSecondary)
+
+                    ForEach(customVoices) { v in
+                        let sampleTag = "remote:\(v.voiceId)"
+                        let isThisPlaying = (samplePlayer.activeTag == sampleTag && samplePlayer.isPlaying)
+                        HStack(spacing: 10) {
+                            Button {
+                                togglePlayRemoteVoice(v.voiceId)
+                            } label: {
+                                if loadingSampleVoiceId == v.voiceId {
+                                    ProgressView().scaleEffect(0.7).frame(width: 28, height: 28)
+                                } else {
+                                    Image(systemName: isThisPlaying ? "pause.circle.fill" : "play.circle.fill")
+                                        .font(.title3)
+                                        .foregroundColor(p.accent)
+                                        .frame(width: 28, height: 28)
+                                }
+                            }
+                            .buttonStyle(.plain)
+
+                            VStack(alignment: .leading, spacing: 2) {
+                                HStack(spacing: 6) {
+                                    Text(v.voiceId)
+                                        .font(.caption.weight(.semibold))
+                                        .foregroundColor(p.textPrimary)
+                                    Text(String(format: "%.1fs", v.durationSec))
+                                        .font(.caption2.monospacedDigit())
+                                        .foregroundColor(p.textSecondary)
+                                }
+                                if !v.transcript.isEmpty {
+                                    Text(v.transcript)
+                                        .font(.caption2)
+                                        .foregroundColor(p.textSecondary)
+                                        .lineLimit(1)
+                                }
+                            }
+
+                            Spacer()
+
+                            Button {
+                                selectedVoice = v.voiceId
+                                voiceStudioFeedback = "已选择音色「\(v.voiceId)」用于配音"
+                                isVoiceStudioError = false
+                            } label: {
+                                Text(selectedVoice == v.voiceId ? "已选" : "选用")
+                                    .font(.caption2.weight(.semibold))
+                                    .foregroundColor(selectedVoice == v.voiceId ? .white : p.accent)
+                                    .padding(.horizontal, 9)
+                                    .padding(.vertical, 5)
+                                    .background(selectedVoice == v.voiceId ? p.accent : p.accent.opacity(0.14))
+                                    .clipShape(Capsule())
+                            }
+                            .buttonStyle(.plain)
+
+                            Button {
+                                deleteCustomVoiceItem(v.voiceId)
+                            } label: {
+                                Image(systemName: "trash")
+                                    .font(.caption)
+                                    .foregroundColor(p.danger.opacity(0.85))
+                                    .padding(6)
+                            }
+                            .buttonStyle(.plain)
+                        }
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 8)
+                        .background(p.bgElevated)
+                        .clipShape(RoundedRectangle(cornerRadius: 9))
+                    }
+                }
+            }
+        }
+        .padding(14)
+        .background(p.bgSurface)
+        .clipShape(RoundedRectangle(cornerRadius: 14))
+    }
+
+    // MARK: - 4. 手动上传离线配音包 & 已就绪章节卡片
 
     @ViewBuilder
     private func offlineLibraryAndUploadCard(p: AntigravityPalette) -> some View {
@@ -568,10 +968,36 @@ struct AudiobookColabConsoleView: View {
         return String(format: "%d:%02d", total / 60, total % 60)
     }
 
+    private func formatSeconds(_ sec: Double) -> String {
+        let total = max(0, Int(sec.rounded(.down)))
+        return String(format: "%d:%02d", total / 60, total % 60)
+    }
+
+    private func parsedDouble(_ text: String) -> Double? {
+        let s = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !s.isEmpty else { return nil }
+        return Double(s)
+    }
+
+    private func mergedQuickVoices() -> [String] {
+        var result: [String] = []
+        var seen = Set<String>()
+        for v in (colabStatus?.voices ?? []) + customVoices.map(\.voiceId) + ["mucheng", "mucheng_drama"] {
+            if !v.isEmpty && !seen.contains(v) {
+                seen.insert(v)
+                result.append(v)
+            }
+        }
+        return result
+    }
+
     private func reloadAll() async {
         isLoadingStatus = true
         defer { isLoadingStatus = false }
         await refreshColabOnly()
+        if let list = try? await connection.fetchCustomVoices() {
+            customVoices = list
+        }
         if let pid = connection.selectedProjectId {
             if let ab = try? await connection.fetchAudiobookStatus(projectId: pid) {
                 readyChapters = ab.readyChapters
@@ -739,6 +1165,131 @@ struct AudiobookColabConsoleView: View {
             } catch {
                 actionFeedback = "上传导入失败：\(error.localizedDescription)"
                 isActionError = true
+            }
+        }
+    }
+
+    // MARK: - 音色工坊交互方法
+
+    private func handlePickVoiceAudioFile(_ url: URL) {
+        let ext = url.pathExtension.lowercased()
+        guard ["mp3", "wav", "m4a", "aac", "flac", "ogg", "mp4"].contains(ext) else {
+            voiceStudioFeedback = "请选择 MP3 / WAV / M4A / FLAC 等常见音频文件"
+            isVoiceStudioError = true
+            return
+        }
+        let accessed = url.startAccessingSecurityScopedResource()
+        defer { if accessed { url.stopAccessingSecurityScopedResource() } }
+        do {
+            let dir = FileManager.default.temporaryDirectory.appendingPathComponent("novelagy_picked_voice", isDirectory: true)
+            try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            let dest = dir.appendingPathComponent("\(UUID().uuidString).\(ext)")
+            let data = try Data(contentsOf: url)
+            try data.write(to: dest, options: .atomic)
+            try? FileManager.default.removeItem(at: url)
+
+            pickedVoiceURL = dest
+            pickedVoiceFileName = url.lastPathComponent
+            samplePlayer.loadLocalFile(url: dest, tag: "__picked_local__")
+            pickedVoiceDuration = samplePlayer.duration
+            cloneStartSecText = ""
+            cloneEndSecText = ""
+            voiceStudioFeedback = nil
+
+            // 若音色 ID 为空，尝试按文件名生成一个干净建议 ID
+            if cloneVoiceId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                let rawStem = url.deletingPathExtension().lastPathComponent
+                let cleaned = rawStem.replacingOccurrences(of: "[^A-Za-z0-9_-]", with: "_", options: .regularExpression)
+                    .trimmingCharacters(in: CharacterSet(charactersIn: "_-"))
+                if cleaned.count >= 2 {
+                    cloneVoiceId = String(cleaned.prefix(32))
+                }
+            }
+        } catch {
+            voiceStudioFeedback = "读取本地音频失败：\(error.localizedDescription)"
+            isVoiceStudioError = true
+        }
+    }
+
+    private func triggerCloneVoice() {
+        guard let localURL = pickedVoiceURL else { return }
+        let vid = cloneVoiceId.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !vid.isEmpty else {
+            voiceStudioFeedback = "请先输入自定义音色 ID"
+            isVoiceStudioError = true
+            return
+        }
+        let sVal = parsedDouble(cloneStartSecText)
+        let eVal = parsedDouble(cloneEndSecText)
+        if let sVal, let eVal, eVal <= sVal {
+            voiceStudioFeedback = "结束秒数必须大于开始秒数"
+            isVoiceStudioError = true
+            return
+        }
+
+        samplePlayer.stop()
+        isCloningVoice = true
+        voiceStudioFeedback = nil
+        Task {
+            defer { isCloningVoice = false }
+            do {
+                let data = try Data(contentsOf: localURL)
+                let res = try await connection.cloneCustomVoice(
+                    voiceId: vid,
+                    fileName: pickedVoiceFileName.isEmpty ? "voice.mp3" : pickedVoiceFileName,
+                    data: data,
+                    transcript: cloneTranscriptText,
+                    startSec: sVal,
+                    endSec: eVal
+                )
+                customVoices = res.voices
+                selectedVoice = res.voice.voiceId
+                cachedRemoteVoiceURLs.removeValue(forKey: res.voice.voiceId)
+                cloneTranscriptText = res.voice.transcript
+                voiceStudioFeedback = res.message
+                isVoiceStudioError = false
+                await refreshColabOnly()
+            } catch {
+                voiceStudioFeedback = "炼制音色失败：\(error.localizedDescription)"
+                isVoiceStudioError = true
+            }
+        }
+    }
+
+    private func togglePlayRemoteVoice(_ voiceId: String) {
+        let tag = "remote:\(voiceId)"
+        if let cached = cachedRemoteVoiceURLs[voiceId], FileManager.default.fileExists(atPath: cached.path) {
+            samplePlayer.togglePlayPause(url: cached, tag: tag)
+            return
+        }
+        loadingSampleVoiceId = voiceId
+        Task {
+            defer { loadingSampleVoiceId = nil }
+            do {
+                let fileURL = try await connection.downloadCustomVoiceAudio(voiceId: voiceId)
+                cachedRemoteVoiceURLs[voiceId] = fileURL
+                samplePlayer.play(url: fileURL, tag: tag)
+            } catch {
+                voiceStudioFeedback = "加载音色试听失败：\(error.localizedDescription)"
+                isVoiceStudioError = true
+            }
+        }
+    }
+
+    private func deleteCustomVoiceItem(_ voiceId: String) {
+        if samplePlayer.activeTag == "remote:\(voiceId)" {
+            samplePlayer.stop()
+        }
+        Task {
+            do {
+                customVoices = try await connection.deleteCustomVoice(voiceId: voiceId)
+                cachedRemoteVoiceURLs.removeValue(forKey: voiceId)
+                voiceStudioFeedback = "已删除音色「\(voiceId)」"
+                isVoiceStudioError = false
+                await refreshColabOnly()
+            } catch {
+                voiceStudioFeedback = "删除音色失败：\(error.localizedDescription)"
+                isVoiceStudioError = true
             }
         }
     }

@@ -553,3 +553,17 @@ def test_audiobook_import_manifest_and_colab_status(tmp_path: Path) -> None:
     colab_st = client.get("/api/colab/status", headers=headers)
     assert colab_st.status_code == 200
     assert "online" in colab_st.json() and "power_state" in colab_st.json()
+
+    # 4. 音色工坊接口：非法 ID 拦截 + 正常列表与 404 校验
+    bad_clone = client.post(
+        "/api/colab/voices/clone",
+        params={"voice_id": "../bad!"},
+        files={"file": ("a.wav", b"RIFF" + b"\x00" * 512, "audio/wav")},
+        headers=headers,
+    )
+    assert bad_clone.status_code == 400
+    v_list = client.get("/api/colab/voices", headers=headers)
+    assert v_list.status_code == 200
+    assert isinstance(v_list.json().get("voices"), list)
+    v_missing = client.get("/api/colab/voices/nonexistent_voice/audio", headers=headers)
+    assert v_missing.status_code == 404

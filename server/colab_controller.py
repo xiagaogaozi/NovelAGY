@@ -8,9 +8,12 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import subprocess
+import tempfile
 import time
 import uuid
+import wave
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -81,6 +84,7 @@ class ColabController:
         self._pw_context: Any = None
         self._pw_page: Any = None
         self._vnc_procs: list[subprocess.Popen[Any]] = []
+        self._whisper_model: Any = None
 
     def _load_config(self) -> dict[str, Any]:
         cfg = dict(DEFAULT_COLAB_CONFIG)
@@ -1060,3 +1064,361 @@ class ColabController:
                     pass
         self._vnc_procs = []
         return {"ok": True}
+
+    # MARK: - 音色工坊：上传任意音频（MP3/WAV/M4A）自动裁剪提纯、离线 ASR 转写、永久保存与在线热重载
+
+    _VOICE_ID_RE = re.compile(r"^[A-Za-z0-9_-]{2,40}$")
+
+    def _validate_voice_id(self, voice_id: str) -> str:
+        vid = (voice_id or "").strip()
+        if not self._VOICE_ID_RE.match(vid):
+            raise ValueError("音色 ID 仅支持 2~40 位英文字母、数字、下划线或短横线（例如 fangyuan）")
+        return vid
+
+    @staticmethod
+    def _probe_wav_duration_sec(path: Path) -> float:
+        try:
+            if path.suffix.lower() == ".wav":
+                with wave.open(str(path), "rb") as wf:
+                    fr = wf.getframerate() or 44100
+                    return round(wf.getnframes() / float(fr), 2)
+        except Exception:
+            pass
+        if shutil.which("ffprobe"):
+            try:
+                out = subprocess.check_output(
+                    [
+                        "ffprobe",
+                        "-v",
+                        "error",
+                        "-show_entries",
+                        "format=duration",
+                        "-of",
+                        "default=noprint_wrappers=1:nokey=1",
+                        str(path),
+                    ],
+                    text=True,
+                    timeout=10,
+                ).strip()
+                if out:
+                    return round(float(out), 2)
+            except Exception:
+                pass
+        return 0.0
+
+    def list_custom_voices(self) -> list[dict[str, Any]]:
+        """列出沙盒 .drama3_assets 中永久保存的所有自定义克隆音色。"""
+        assets_dir = self._assets_dir()
+        if not assets_dir.is_dir():
+            return []
+        voices: list[dict[str, Any]] = []
+        seen: set[str] = set()
+        for ext in ("*.wav", "*.mp3"):
+            for fp in sorted(assets_dir.glob(ext)):
+                stem = fp.stem
+                if stem in seen:
+                    continue
+                seen.add(stem)
+                tp = assets_dir / f"{stem}_transcript.txt"
+                if not tp.is_file():
+                    tp = assets_dir / f"{stem}.txt"
+                transcript = ""
+                if tp.is_file():
+                    try:
+                        transcript = tp.read_text(encoding="utf-8").strip()
+                    except Exception:
+                        pass
+                st = fp.stat()
+                voices.append(
+                    {
+                        "voice_id": stem,
+                        "filename": fp.name,
+                        "transcript": transcript,
+                        "duration_sec": self._probe_wav_duration_sec(fp),
+                        "size_bytes": st.st_size,
+                        "updated_at": st.st_mtime,
+                    }
+                )
+        voices.sort(key=lambda x: (-float(x["updated_at"]), x["voice_id"]))
+        return voices
+
+    def get_custom_voice_audio_path(self, voice_id: str) -> Path | None:
+        vid = self._validate_voice_id(voice_id)
+        assets_dir = self._assets_dir()
+        for ext in (".wav", ".mp3"):
+            cand = assets_dir / f"{vid}{ext}"
+            if cand.is_file():
+                return cand
+        return None
+
+    def _prepare_reference_wav(
+        self,
+        raw_bytes: bytes,
+        filename: str,
+        out_wav: Path,
+        start_sec: float | None = None,
+        end_sec: float | None = None,
+    ) -> float:
+        """用 ffmpeg 将上传的任意音频按可选起止秒数裁剪、去静音并提纯为 44.1kHz 单声道 WAV。"""
+        if not raw_bytes or len(raw_bytes) < 256:
+            raise ValueError("上传的音频文件为空或已损坏")
+        ffmpeg_bin = shutil.which("ffmpeg")
+        if not ffmpeg_bin:
+            raise RuntimeError("服务端未安装 ffmpeg，无法自动处理音频")
+
+        s_sec: float | None = None
+        e_sec: float | None = None
+        if start_sec is not None:
+            s_sec = max(0.0, float(start_sec))
+        if end_sec is not None:
+            e_sec = max(0.0, float(end_sec))
+        if s_sec is not None and e_sec is not None and e_sec <= s_sec:
+            raise ValueError("结束秒数必须大于开始秒数")
+
+        # Drama 3 黄金参考时长为 12~20 秒，单段严格限制不超过 22 秒避免超出 prompt 上限
+        max_clip_sec = 22.0
+        default_clip_sec = 18.0
+        if s_sec is not None or e_sec is not None:
+            clip_start = s_sec if s_sec is not None else 0.0
+            clip_dur = min(max_clip_sec, (e_sec - clip_start) if e_sec is not None else default_clip_sec)
+            if clip_dur < 1.5:
+                raise ValueError("截取片段过短，请至少截取 2 秒以上的清晰人声")
+            use_manual_trim = True
+        else:
+            clip_start = 0.0
+            clip_dur = default_clip_sec
+            use_manual_trim = False
+
+        suffix = Path(filename or "voice.mp3").suffix.lower()
+        if not suffix or len(suffix) > 8:
+            suffix = ".bin"
+
+        with tempfile.TemporaryDirectory(prefix="novelagy_voice_") as tmp:
+            in_path = Path(tmp) / f"input{suffix}"
+            in_path.write_bytes(raw_bytes)
+            tmp_out = Path(tmp) / "out.wav"
+
+            def _run_ffmpeg(af_filter: str | None) -> bool:
+                cmd = [ffmpeg_bin, "-nostdin", "-hide_banner", "-loglevel", "error", "-y"]
+                if use_manual_trim and clip_start > 0:
+                    cmd += ["-ss", f"{clip_start:.3f}"]
+                cmd += ["-i", str(in_path)]
+                if af_filter:
+                    cmd += ["-af", af_filter]
+                cmd += [
+                    "-t",
+                    f"{clip_dur:.3f}",
+                    "-ac",
+                    "1",
+                    "-ar",
+                    "44100",
+                    "-c:a",
+                    "pcm_s16le",
+                    str(tmp_out),
+                ]
+                proc = subprocess.run(cmd, capture_output=True)
+                return proc.returncode == 0 and tmp_out.is_file() and tmp_out.stat().st_size > 4096
+
+            ok = False
+            if not use_manual_trim:
+                # 未手动指定区间时，优先去开头静音 + 响度归一化
+                ok = _run_ffmpeg("silenceremove=start_periods=1:start_silence=0.1:start_threshold=-42dB,loudnorm=I=-16:TP=-1.5:LRA=11")
+                if ok and self._probe_wav_duration_sec(tmp_out) < 2.0:
+                    ok = False
+            if not ok:
+                ok = _run_ffmpeg("loudnorm=I=-16:TP=-1.5:LRA=11")
+            if not ok:
+                ok = _run_ffmpeg(None)
+            if not ok:
+                raise RuntimeError("音频解码失败，请确认上传的是有效的 MP3 / WAV / M4A 文件")
+
+            dur = self._probe_wav_duration_sec(tmp_out)
+            if dur < 1.5:
+                raise ValueError(f"裁切后的有效音频仅 {dur:.1f} 秒，请调整起止秒数或换一段更长的人声")
+            out_wav.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(tmp_out, out_wav)
+            return dur
+
+    def _transcribe_wav_offline(self, wav_path: Path) -> str:
+        """在沙盒 CPU 上使用 faster-whisper 离线自动转写参考音频台词。"""
+        try:
+            from faster_whisper import WhisperModel
+        except Exception as exc:
+            raise RuntimeError(
+                "未填写参考台词，且服务端暂未安装离线语音识别引擎（faster-whisper），请手动输入该片段台词"
+            ) from exc
+
+        if self._whisper_model is None:
+            cache_dir = Path("/workspace/.cache/whisper") if Path("/workspace").is_dir() else (self.config_path.parent / ".whisper_cache")
+            cache_dir.mkdir(parents=True, exist_ok=True)
+            self._whisper_model = WhisperModel(
+                "small",
+                device="cpu",
+                compute_type="int8",
+                download_root=str(cache_dir),
+            )
+        segs, _info = self._whisper_model.transcribe(
+            str(wav_path),
+            beam_size=3,
+            vad_filter=True,
+            initial_prompt="以下是清晰的人声旁白或对话，请准确输出标点符号。",
+        )
+        text = "".join(s.text for s in segs).strip()
+        if not text:
+            raise RuntimeError("自动识别未检测到有效人声台词，请检查裁剪区间或手动填写参考台词")
+        return text
+
+    async def _find_active_proxy(self) -> tuple[str, str] | None:
+        """获取当前在线 Colab 运行时的 Jupyter proxy URL 与 token（优先内存缓存，兜底查 assignments）。"""
+        if self._proxy_url and self._proxy_token:
+            return self._proxy_url, self._proxy_token
+        hdrs = {"X-Colab-Tunnel": "Google", "Accept": "application/json"}
+        async with self._op_lock:
+            try:
+                await self._ensure_browser_page()
+                ctx = self._pw_context
+                rl = await ctx.request.get(
+                    "https://colab.research.google.com/tun/m/assignments?authuser=0",
+                    headers=hdrs,
+                    timeout=15000,
+                )
+                if rl.status == 200:
+                    adata = _strip_xssi(await rl.text())
+                    for item in adata.get("assignments") or []:
+                        proxy = item.get("runtimeProxyInfo") or {}
+                        if proxy.get("url") and proxy.get("token"):
+                            self._active_endpoint = str(item.get("endpoint") or "")
+                            self._proxy_url = str(proxy["url"]).rstrip("/")
+                            self._proxy_token = str(proxy["token"])
+                            return self._proxy_url, self._proxy_token
+            except Exception:
+                return None
+            finally:
+                await self._close_browser()
+        return None
+
+    async def _hot_sync_voice_to_colab(self, voice_id: str, wav_path: Path | None, txt_path: Path | None, delete: bool = False) -> bool:
+        """若 Colab Drama 3 正在线，将新音色即时同步（或删除）至 /content/drama3_voices/ 并触发免重启热重载。"""
+        health = await self.probe_tts_health(timeout=3.0)
+        if health is None:
+            return False
+        proxy = await self._find_active_proxy()
+        if proxy is None:
+            return False
+        purl, ptok = proxy
+        phdrs = {"X-Colab-Runtime-Proxy-Token": ptok, "X-Colab-Client-Agent": "vscode"}
+        try:
+            async with httpx.AsyncClient(timeout=45.0) as client:
+                prefix = ""
+                r_root = await client.get(f"{purl}/api/contents", headers=phdrs)
+                if r_root.status_code == 200:
+                    names = {item.get("name") for item in (r_root.json().get("content") or []) if isinstance(item, dict)}
+                    if "content" in names:
+                        prefix = "content/"
+                if delete:
+                    for name in (f"{voice_id}.wav", f"{voice_id}.mp3", f"{voice_id}_transcript.txt", f"{voice_id}.txt"):
+                        await client.delete(f"{purl}/api/contents/{prefix}drama3_voices/{name}", headers=phdrs)
+                else:
+                    await client.put(f"{purl}/api/contents/{prefix}drama3_voices", headers=phdrs, json={"type": "directory"})
+                    for fp in (wav_path, txt_path):
+                        if fp and fp.is_file():
+                            b64 = base64.b64encode(fp.read_bytes()).decode("ascii")
+                            r_up = await client.put(
+                                f"{purl}/api/contents/{prefix}drama3_voices/{fp.name}",
+                                headers=phdrs,
+                                json={"type": "file", "format": "base64", "content": b64},
+                            )
+                            if r_up.status_code not in (200, 201):
+                                return False
+
+                # 触发 Drama 3 免重启热重载音色缓存
+                base = self.tts_base_url
+                if base:
+                    thdrs = {"Authorization": f"Bearer {self.tts_api_key}"} if self.tts_api_key else {}
+                    rr = await client.post(f"{base}/v1/voices/reload", headers=thdrs, timeout=90.0)
+                    return rr.status_code == 200
+        except Exception:
+            return False
+        return False
+
+    async def clone_voice(
+        self,
+        voice_id: str,
+        filename: str,
+        raw_bytes: bytes,
+        transcript: str = "",
+        start_sec: float | None = None,
+        end_sec: float | None = None,
+    ) -> dict[str, Any]:
+        """上传 MP3/WAV/M4A 一键炼制专属音色：裁剪提纯 -> 自动/手动台词 -> 永久落盘 -> 在线热重载。"""
+        vid = self._validate_voice_id(voice_id)
+        assets_dir = self._assets_dir()
+        assets_dir.mkdir(parents=True, exist_ok=True)
+        wav_path = assets_dir / f"{vid}.wav"
+        txt_path = assets_dir / f"{vid}_transcript.txt"
+
+        # 1. 音频裁剪与提纯（线程池执行避免阻塞主事件循环）
+        duration_sec = await asyncio.to_thread(
+            self._prepare_reference_wav,
+            raw_bytes,
+            filename,
+            wav_path,
+            start_sec,
+            end_sec,
+        )
+
+        # 2. 参考台词：优先用户手填，留空则走离线 faster-whisper 自动识别
+        final_transcript = (transcript or "").strip()
+        auto_transcribed = False
+        if not final_transcript:
+            try:
+                final_transcript = await asyncio.to_thread(self._transcribe_wav_offline, wav_path)
+                auto_transcribed = True
+            except Exception:
+                # 转写失败时清理未完成的 wav，避免产生无字幕的残缺音色
+                wav_path.unlink(missing_ok=True)
+                raise
+
+        txt_path.write_text(final_transcript + "\n", encoding="utf-8")
+
+        # 3. 若 Colab L4 当前在线，自动热推送并热重载
+        hot_reloaded = await self._hot_sync_voice_to_colab(vid, wav_path, txt_path, delete=False)
+
+        voice_info = {
+            "voice_id": vid,
+            "filename": wav_path.name,
+            "transcript": final_transcript,
+            "duration_sec": duration_sec,
+            "size_bytes": wav_path.stat().st_size,
+            "updated_at": wav_path.stat().st_mtime,
+        }
+        msg = (
+            f"音色「{vid}」炼制成功（{duration_sec:.1f}s）并已热加载到在线 Colab，立即可用！"
+            if hot_reloaded
+            else f"音色「{vid}」已永久保存（{duration_sec:.1f}s），下次 Colab 开机自动加载！"
+        )
+        return {
+            "ok": True,
+            "voice": voice_info,
+            "auto_transcribed": auto_transcribed,
+            "hot_reloaded": hot_reloaded,
+            "message": msg,
+            "voices": self.list_custom_voices(),
+        }
+
+    async def delete_custom_voice(self, voice_id: str) -> dict[str, Any]:
+        vid = self._validate_voice_id(voice_id)
+        assets_dir = self._assets_dir()
+        deleted = False
+        for name in (f"{vid}.wav", f"{vid}.mp3", f"{vid}_transcript.txt", f"{vid}.txt"):
+            fp = assets_dir / name
+            if fp.is_file():
+                fp.unlink()
+                deleted = True
+        hot_reloaded = await self._hot_sync_voice_to_colab(vid, None, None, delete=True) if deleted else False
+        return {
+            "ok": True,
+            "deleted": deleted,
+            "hot_reloaded": hot_reloaded,
+            "voices": self.list_custom_voices(),
+        }

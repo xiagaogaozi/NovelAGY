@@ -560,6 +560,56 @@ def create_app(config: ServerConfig | None = None, backend: Any | None = None) -
     async def colab_vnc_stop() -> dict[str, Any]:
         return await asyncio.to_thread(colab.stop_login_vnc)
 
+    # MARK: - 音色工坊（上传 MP3/WAV 自动裁剪提纯、离线 ASR 转写、永久保存与试听）
+
+    @app.get("/api/colab/voices", dependencies=[Depends(verify_token)])
+    async def colab_list_voices() -> dict[str, Any]:
+        voices = await asyncio.to_thread(colab.list_custom_voices)
+        return {"voices": voices}
+
+    @app.post("/api/colab/voices/clone", dependencies=[Depends(verify_token)])
+    async def colab_clone_voice(
+        file: UploadFile = File(...),
+        voice_id: str = Query(...),
+        transcript: str = Query(default=""),
+        start_sec: float | None = Query(default=None),
+        end_sec: float | None = Query(default=None),
+    ) -> dict[str, Any]:
+        data = await file.read()
+        if len(data) > 50 * 1024 * 1024:
+            raise HTTPException(status_code=413, detail="参考音频超过 50MB 上限")
+        try:
+            return await colab.clone_voice(
+                voice_id=voice_id,
+                filename=file.filename or "voice.mp3",
+                raw_bytes=data,
+                transcript=transcript,
+                start_sec=start_sec,
+                end_sec=end_sec,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except RuntimeError as exc:
+            raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+    @app.get("/api/colab/voices/{voice_id}/audio", dependencies=[Depends(verify_token)])
+    async def colab_voice_audio(voice_id: str) -> FileResponse:
+        try:
+            audio_path = await asyncio.to_thread(colab.get_custom_voice_audio_path, voice_id)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        if audio_path is None:
+            raise HTTPException(status_code=404, detail=f"未找到音色音频：{voice_id}")
+        media = "audio/wav" if audio_path.suffix.lower() == ".wav" else "audio/mpeg"
+        return FileResponse(path=str(audio_path), media_type=media, filename=audio_path.name)
+
+    @app.delete("/api/colab/voices/{voice_id}", dependencies=[Depends(verify_token)])
+    async def colab_delete_voice(voice_id: str) -> dict[str, Any]:
+        try:
+            return await colab.delete_custom_voice(voice_id)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
     # MARK: - 离线有声书工坊（批量合成 / 导入配音包 / 拉取时间轴与音频）
 
     @app.get("/api/projects/{project_id}/audiobook/status", dependencies=[Depends(verify_token)])

@@ -503,3 +503,36 @@ struct ColabStatusResponse: Codable, Equatable {
         case vncRunning = "vnc_running"
     }
 }
+
+struct CustomVoiceItem: Codable, Identifiable, Equatable, Hashable {
+    var id: String { voiceId }
+    let voiceId: String
+    let filename: String
+    let transcript: String
+    let durationSec: Double
+    let sizeBytes: Int
+    let updatedAt: Double
+
+    enum CodingKeys: String, CodingKey {
+        case filename, transcript
+        case voiceId = "voice_id"
+        case durationSec = "duration_sec"
+        case sizeBytes = "size_bytes"
+        case updatedAt = "updated_at"
+    }
+}
+
+struct CloneVoiceResponse: Codable {
+    let ok: Bool
+    let voice: CustomVoiceItem
+    let autoTranscribed: Bool
+    let hotReloaded: Bool
+    let message: String
+    let voices: [CustomVoiceItem]
+
+    enum CodingKeys: String, CodingKey {
+        case ok, voice, message, voices
+        case autoTranscribed = "auto_transcribed"
+        case hotReloaded = "hot_reloaded"
+    }
+}

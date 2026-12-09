@@ -647,6 +647,90 @@ final class ConnectionManager: ObservableObject {
         }
     }
 
+    // MARK: - Custom Voice Cloning Studio API
+
+    func fetchCustomVoices() async throws -> [CustomVoiceItem] {
+        let req = try authorizedRequest(path: "/api/colab/voices")
+        let (data, resp) = try await session.data(for: req)
+        if let http = resp as? HTTPURLResponse, http.statusCode >= 400 {
+            throw NSError(domain: "NovelAGY", code: http.statusCode, userInfo: [NSLocalizedDescriptionKey: extractError(data)])
+        }
+        struct Res: Codable { let voices: [CustomVoiceItem] }
+        return try JSONDecoder().decode(Res.self, from: data).voices
+    }
+
+    func cloneCustomVoice(
+        voiceId: String,
+        fileName: String,
+        data: Data,
+        transcript: String,
+        startSec: Double?,
+        endSec: Double?
+    ) async throws -> CloneVoiceResponse {
+        var queryItems: [String] = [
+            "voice_id=\(voiceId.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? voiceId)"
+        ]
+        let cleanTranscript = transcript.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !cleanTranscript.isEmpty,
+           let enc = cleanTranscript.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) {
+            queryItems.append("transcript=\(enc)")
+        }
+        if let s = startSec {
+            queryItems.append(String(format: "start_sec=%.2f", s))
+        }
+        if let e = endSec {
+            queryItems.append(String(format: "end_sec=%.2f", e))
+        }
+        let path = "/api/colab/voices/clone?\(queryItems.joined(separator: "&"))"
+
+        let boundary = "Boundary-\(UUID().uuidString)"
+        var body = Data()
+        body.append("--\(boundary)\r\n".data(using: .utf8)!)
+        body.append("Content-Disposition: form-data; name=\"file\"; filename=\"\(fileName)\"\r\n".data(using: .utf8)!)
+        body.append("Content-Type: application/octet-stream\r\n\r\n".data(using: .utf8)!)
+        body.append(data)
+        body.append("\r\n--\(boundary)--\r\n".data(using: .utf8)!)
+
+        var req = try authorizedRequest(
+            path: path,
+            method: "POST",
+            body: body,
+            contentType: "multipart/form-data; boundary=\(boundary)"
+        )
+        req.timeoutInterval = 180
+        let (respData, resp) = try await session.data(for: req)
+        if let http = resp as? HTTPURLResponse, http.statusCode >= 400 {
+            throw NSError(domain: "NovelAGY", code: http.statusCode, userInfo: [NSLocalizedDescriptionKey: extractError(respData)])
+        }
+        return try JSONDecoder().decode(CloneVoiceResponse.self, from: respData)
+    }
+
+    func downloadCustomVoiceAudio(voiceId: String) async throws -> URL {
+        let enc = voiceId.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? voiceId
+        let req = try authorizedRequest(path: "/api/colab/voices/\(enc)/audio")
+        let (data, resp) = try await session.data(for: req)
+        if let http = resp as? HTTPURLResponse, http.statusCode >= 400 {
+            throw NSError(domain: "NovelAGY", code: http.statusCode, userInfo: [NSLocalizedDescriptionKey: extractError(data)])
+        }
+        let ext = ((resp as? HTTPURLResponse)?.mimeType?.contains("mpeg") == true) ? "mp3" : "wav"
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("novelagy_voice_samples", isDirectory: true)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let localURL = dir.appendingPathComponent("\(voiceId)_\(Int(Date().timeIntervalSince1970)).\(ext)")
+        try data.write(to: localURL, options: .atomic)
+        return localURL
+    }
+
+    func deleteCustomVoice(voiceId: String) async throws -> [CustomVoiceItem] {
+        let enc = voiceId.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? voiceId
+        let req = try authorizedRequest(path: "/api/colab/voices/\(enc)", method: "DELETE")
+        let (data, resp) = try await session.data(for: req)
+        if let http = resp as? HTTPURLResponse, http.statusCode >= 400 {
+            throw NSError(domain: "NovelAGY", code: http.statusCode, userInfo: [NSLocalizedDescriptionKey: extractError(data)])
+        }
+        struct Res: Codable { let voices: [CustomVoiceItem] }
+        return try JSONDecoder().decode(Res.self, from: data).voices
+    }
+
     // MARK: - Bookmarks Persistence
 
     func loadBookmarks(projectId: String) -> [BookmarkItem] {
