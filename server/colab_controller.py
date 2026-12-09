@@ -593,9 +593,20 @@ class ColabController:
         return unassigned
 
     async def _upload_drama3_assets(self, client: httpx.AsyncClient, purl: str, phdrs: dict[str, str], assets_dir: Path) -> None:
-        """通过 Jupyter Contents API 将私有配置、SSH 隧道密钥与自定义音色上传至 Colab 本地盘。"""
+        """通过 Jupyter Contents API 将私有配置、SSH 隧道密钥与自定义音色上传至 Colab /content/ 目录。"""
+        # 探测 Jupyter Contents API 根目录是否为 "/"（若是则目标前缀为 "content/"）
+        prefix = ""
+        try:
+            r_root = await client.get(f"{purl}/api/contents", headers=phdrs)
+            if r_root.status_code == 200:
+                names = {item.get("name") for item in (r_root.json().get("content") or []) if isinstance(item, dict)}
+                if "content" in names:
+                    prefix = "content/"
+        except Exception:
+            pass
+
         # 创建 /content/drama3_voices 目录
-        await client.put(f"{purl}/api/contents/drama3_voices", headers=phdrs, json={"type": "directory"})
+        await client.put(f"{purl}/api/contents/{prefix}drama3_voices", headers=phdrs, json={"type": "directory"})
 
         # 上传除 .ipynb / drama3_config.json 外的所有资产（SSH 私钥、mucheng.wav 等）
         for fp in sorted(assets_dir.iterdir()):
@@ -605,7 +616,7 @@ class ColabController:
                 continue
             b64 = base64.b64encode(fp.read_bytes()).decode("ascii")
             resp = await client.put(
-                f"{purl}/api/contents/drama3_voices/{fp.name}",
+                f"{purl}/api/contents/{prefix}drama3_voices/{fp.name}",
                 headers=phdrs,
                 json={"type": "file", "format": "base64", "content": b64},
             )
@@ -625,7 +636,7 @@ class ColabController:
             runtime_cfg["resolved_tunnel"] = runtime_cfg.get("tunnel_mode")
         cfg_b64 = base64.b64encode(json.dumps(runtime_cfg, ensure_ascii=False, indent=2).encode("utf-8")).decode("ascii")
         r_cfg = await client.put(
-            f"{purl}/api/contents/drama3_runtime_cfg.json",
+            f"{purl}/api/contents/{prefix}drama3_runtime_cfg.json",
             headers=phdrs,
             json={"type": "file", "format": "base64", "content": cfg_b64},
         )
@@ -645,9 +656,9 @@ class ColabController:
         import websockets
 
         ws_base = purl.replace("https://", "wss://").replace("http://", "ws://")
-        ws_url = f"{ws_base}/api/kernels/{kernel_id}/channels"
-        msg_id = uuid.uuid4().hex
         session_id = uuid.uuid4().hex
+        ws_url = f"{ws_base}/api/kernels/{kernel_id}/channels?session_id={session_id}"
+        msg_id = uuid.uuid4().hex
         exec_msg = {
             "header": {
                 "msg_id": msg_id,
@@ -675,7 +686,15 @@ class ColabController:
         output_tail: list[str] = []
         deadline = time.time() + timeout_sec
 
-        async with websockets.connect(ws_url, additional_headers=headers, max_size=8 * 1024 * 1024, ping_interval=25) as ws:
+        async with websockets.connect(
+            ws_url,
+            additional_headers=headers,
+            origin="https://colab.research.google.com",
+            open_timeout=35,
+            close_timeout=10,
+            max_size=8 * 1024 * 1024,
+            ping_interval=25,
+        ) as ws:
             await ws.send(json.dumps(exec_msg))
             while True:
                 if self.power.state == "stopping":
@@ -769,7 +788,13 @@ class ColabController:
                 raise RuntimeError("Drama3 笔记本代码单元数量不足")
 
             prep_code = (
-                "import os, subprocess\n"
+                "import os, shutil, subprocess\n"
+                "for cand in ('/drama3_voices', os.path.join(os.getcwd(), 'drama3_voices')):\n"
+                "    if cand != '/content/drama3_voices' and os.path.isdir(cand) and not os.path.exists('/content/drama3_voices/id_ed25519'):\n"
+                "        shutil.copytree(cand, '/content/drama3_voices', dirs_exist_ok=True)\n"
+                "for cand in ('/drama3_runtime_cfg.json', os.path.join(os.getcwd(), 'drama3_runtime_cfg.json')):\n"
+                "    if cand != '/content/drama3_runtime_cfg.json' and os.path.isfile(cand) and not os.path.isfile('/content/drama3_runtime_cfg.json'):\n"
+                "        shutil.copy2(cand, '/content/drama3_runtime_cfg.json')\n"
                 "os.chmod('/content/drama3_voices/id_ed25519', 0o600)\n"
                 "print('GPU:', subprocess.check_output(['nvidia-smi','--query-gpu=name,memory.total','--format=csv,noheader'], text=True).strip())\n"
             )
