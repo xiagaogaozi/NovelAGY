@@ -33,6 +33,7 @@ private struct RootContainerView: View {
     @State private var chatHorizontalDrag: CGFloat = 0
     @State private var isChatHorizontalDragging = false
     @State private var readerReturnDrag: CGFloat = 0
+    @State private var isReaderReturnDragging = false
     @State private var isChapterDrawerOpen = false
     @State private var isTypographySettingsOpen = false
     @State private var isReaderFunctionSettingsOpen = false
@@ -354,6 +355,7 @@ private struct RootContainerView: View {
     }
 
     private func returnToChatWithDrawerAnimation() {
+        isReaderReturnDragging = false
         withAnimation(drawerSpring) {
             showReaderOverlay = false
             isProjectDrawerOpen = false
@@ -573,22 +575,26 @@ private struct RootContainerView: View {
                     }
             )
 
-            // 中间空白区：轻点收起顶底栏，向右拖拽跟手抽屉式滑回 AGY 页
+            // 中间空白区：轻点收起顶底栏，向右拖拽跟手抽屉式滑回 AGY 页（必须使用 .global 坐标系避免 offset 反馈抖动）
             Color.clear
                 .contentShape(Rectangle())
                 .onTapGesture {
                     withAnimation(.easeOut(duration: 0.2)) { showReaderOverlay = false }
                 }
                 .gesture(
-                    DragGesture(minimumDistance: 16)
+                    DragGesture(minimumDistance: 14, coordinateSpace: .global)
                         .onChanged { val in
                             let dx = val.translation.width
                             let dy = val.translation.height
-                            if dx > 0 && abs(dx) > abs(dy) * 1.2 {
-                                readerReturnDrag = dx
+                            if !isReaderReturnDragging {
+                                guard dx > 0 && abs(dx) > abs(dy) * 1.2 else { return }
+                                isReaderReturnDragging = true
                             }
+                            readerReturnDrag = max(0, dx)
                         }
                         .onEnded { val in
+                            guard isReaderReturnDragging else { return }
+                            isReaderReturnDragging = false
                             let dx = val.translation.width
                             let predictedDx = val.predictedEndTranslation.width
                             if dx > screenWidth * 0.22 || predictedDx > screenWidth * 0.42 {
