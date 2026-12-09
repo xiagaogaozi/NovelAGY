@@ -216,10 +216,19 @@ class ColabController:
 
         profile_dir = str(self._config.get("profile_dir") or "/workspace/.chrome-data")
         Path(profile_dir).mkdir(parents=True, exist_ok=True)
+        # 若没有存活的浏览器进程占用该目录，清理可能残留的锁文件
+        for lock_name in ("SingletonLock", "SingletonSocket", "SingletonCookie"):
+            lock_path = Path(profile_dir) / lock_name
+            if lock_path.exists() or lock_path.is_symlink():
+                try:
+                    lock_path.unlink()
+                except Exception:
+                    pass
 
         pw = await async_playwright().start()
         ctx = await pw.chromium.launch_persistent_context(
             user_data_dir=profile_dir,
+            channel="chromium",
             headless=True,
             viewport={"width": 1440, "height": 900},
             locale="en-US",
@@ -237,38 +246,47 @@ class ColabController:
         self._pw_page = page
         return page
 
-    async def _read_quota_from_page(self, page: Any) -> dict[str, Any]:
-        """在已登录的 Colab 同源页面上下文中读取真实计算单元余额与订阅档位。"""
+    async def _read_quota_from_context(self, page: Any | None = None) -> dict[str, Any]:
+        """直接通过已登录的浏览器会话上下文请求 Colab /tun/m/ccu-info?authuser=0 读取真实计算单元余额。"""
         result: dict[str, Any] = {}
-        try:
-            raw = await page.evaluate(
-                """async () => {
-                    try {
-                        const r = await fetch('/tun/m/ccu-info', { credentials: 'include' });
-                        if (!r.ok) return { ok: false, status: r.status };
-                        let text = await r.text();
-                        if (text.startsWith(")]}'")) text = text.slice(text.indexOf('\\n') + 1);
-                        return { ok: true, data: JSON.parse(text) };
-                    } catch (e) {
-                        return { ok: false, err: String(e) };
-                    }
-                }"""
-            )
-            if isinstance(raw, dict) and raw.get("ok") and isinstance(raw.get("data"), dict):
-                data = raw["data"]
-                for k in ("currentBalance", "computeUnitsBalance", "balance"):
-                    val = data.get(k)
-                    if isinstance(val, (int, float)):
-                        result["cu_balance"] = round(float(val), 2)
-                        break
-                tier = data.get("subscriptionTier") or data.get("tier") or ""
-                if tier:
-                    result["tier"] = str(tier)
-        except Exception:
-            pass
+        ctx = self._pw_context
+        if ctx is not None:
+            try:
+                resp = await ctx.request.get(
+                    "https://colab.research.google.com/tun/m/ccu-info?authuser=0",
+                    headers={"X-Colab-Tunnel": "Google", "Accept": "application/json"},
+                    timeout=20000,
+                )
+                final_url = resp.url or ""
+                if self._is_login_or_challenge_url(final_url) or resp.status in (401, 403):
+                    return {"needs_login": True}
+                if resp.status == 200:
+                    text = await resp.text()
+                    if text.startswith(")]}'"):
+                        text = text[text.find("\n") + 1 :] if "\n" in text else text[4:]
+                    data = json.loads(text.strip())
+                    if isinstance(data, dict):
+                        for k in ("currentBalance", "computeUnitsBalance", "balance"):
+                            val = data.get(k)
+                            if isinstance(val, (int, float)):
+                                result["cu_balance"] = round(float(val), 2)
+                                break
+                        rate = data.get("consumptionRateHourly")
+                        if isinstance(rate, (int, float)):
+                            result["consumption_rate_hourly"] = round(float(rate), 2)
+                        tier = data.get("subscriptionTier") or data.get("tier") or ""
+                        gpus = data.get("eligibleGpus")
+                        if not tier and isinstance(gpus, list) and gpus:
+                            tier = "可用 GPU: " + "/".join(str(g) for g in gpus[:5])
+                        if tier:
+                            result["tier"] = str(tier)
+                    elif isinstance(data, list) and data and isinstance(data[0], (int, float)):
+                        result["cu_balance"] = round(float(data[0]), 2)
+            except Exception:
+                pass
 
-        # 兜底：从页面可见文本抓取类似 "92.45 compute units" / "92.45 个计算单元"
-        if "cu_balance" not in result:
+        # 兜底：若页面已加载，从页面可见文本抓取类似 "92.45 compute units" / "92.45 个计算单元"
+        if "cu_balance" not in result and page is not None:
             try:
                 body_text = await page.inner_text("body")
                 m = re.search(r"(\d+(?:\.\d+)?)\s*(?:compute units|计算单元)", body_text, flags=re.I)
@@ -289,23 +307,29 @@ class ColabController:
         low = (url or "").lower()
         return any(k in low for k in ("accounts.google.com", "servicelogin", "challenge", "sorry/index"))
 
-    # MARK: - 仅刷新额度（不启动 GPU，零消耗）
+    # MARK: - 仅刷新额度（不启动 GPU，零消耗，直接调 ccu-info 2 秒返回）
 
     async def refresh_quota(self) -> dict[str, Any]:
         async with self._op_lock:
             was_open = self._pw_context is not None
             try:
                 page = await self._ensure_browser_page()
-                nb_url = str(self._config.get("notebook_url") or "https://colab.research.google.com/")
-                if "colab.research.google.com" not in (page.url or ""):
-                    await page.goto(nb_url, wait_until="domcontentloaded", timeout=35000)
-                    await asyncio.sleep(3.0)
-                if self._is_login_or_challenge_url(page.url):
+                quota = await self._read_quota_from_context(page=None)
+                if quota.get("needs_login"):
                     self._set_power("needs_login", "需要人工在沙盒 VNC 桌面登录一次 Google 账号")
                     if not was_open:
                         await self._close_browser()
                     return {"ok": False, "needs_login": True, "message": self.power.message}
-                quota = await self._read_quota_from_page(page)
+                if "cu_balance" not in quota:
+                    nb_url = str(self._config.get("notebook_url") or "https://colab.research.google.com/")
+                    await page.goto(nb_url, wait_until="commit", timeout=35000)
+                    await asyncio.sleep(5.0)
+                    if self._is_login_or_challenge_url(page.url):
+                        self._set_power("needs_login", "需要人工在沙盒 VNC 桌面登录一次 Google 账号")
+                        if not was_open:
+                            await self._close_browser()
+                        return {"ok": False, "needs_login": True, "message": self.power.message}
+                    quota = await self._read_quota_from_context(page=page)
                 if not was_open:
                     await self._close_browser()
                 return {"ok": True, "quota": quota, "status": await self.get_status()}
@@ -342,8 +366,20 @@ class ColabController:
                     return
 
                 self._set_power("starting", "正在家宽沙盒中加载 Drama 3 Colab 笔记本...")
-                await page.goto(nb_url, wait_until="domcontentloaded", timeout=45000)
-                await asyncio.sleep(4.0)
+                await page.goto(nb_url, wait_until="commit", timeout=45000)
+                # 等待笔记本单元格渲染出来（家宽环境下约 10~25s）
+                for _ in range(25):
+                    await asyncio.sleep(2.0)
+                    if self._is_login_or_challenge_url(page.url):
+                        self._set_power("needs_login", "Google 登录已失效或触发验证，请在沙盒 VNC 桌面手动登录后重试")
+                        await self._close_browser()
+                        return
+                    try:
+                        if await page.locator(".cell, colab-cell").count() > 0:
+                            break
+                    except Exception:
+                        pass
+                await asyncio.sleep(3.0)
 
                 if self._is_login_or_challenge_url(page.url):
                     self._set_power("needs_login", "Google 登录已失效或触发验证，请在沙盒 VNC 桌面手动登录后重试")
@@ -358,7 +394,7 @@ class ColabController:
                     return
 
                 # 顺手读取真实计算单元余额
-                await self._read_quota_from_page(page)
+                await self._read_quota_from_context(page=page)
 
                 self._set_power("starting", "已进入笔记本，正在触发全部运行（Ctrl+F9）...")
                 # 点击页面主体获得焦点后发 Ctrl+F9
@@ -435,7 +471,7 @@ class ColabController:
                 if not api_shutdown_ok:
                     try:
                         # 尝试刷新一次最新额度再断开
-                        await self._read_quota_from_page(self._pw_page)
+                        await self._read_quota_from_context(page=self._pw_page)
                     except Exception:
                         pass
                 await self._close_browser()
@@ -501,6 +537,8 @@ class ColabController:
                     "--window-position=0,0",
                     "--window-size=1280,800",
                     "--no-first-run",
+                    "--password-store=basic",
+                    "--use-mock-keychain",
                     "--disable-blink-features=AutomationControlled",
                     nb_url,
                 ],
