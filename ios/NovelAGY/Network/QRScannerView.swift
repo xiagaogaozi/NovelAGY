@@ -26,7 +26,7 @@ struct QRScannerView: View {
                         Text("连接电脑端 Antigravity")
                             .font(.title3.bold())
                             .foregroundColor(.white)
-                        Text("运行 server/start.bat 并扫描终端二维码")
+                        Text("打开 Antigravity 中的 NovelAGY 插件并扫描二维码")
                             .font(.footnote)
                             .foregroundColor(.white.opacity(0.8))
                     }

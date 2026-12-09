@@ -955,7 +955,7 @@ final class ConnectionManager: ObservableObject {
                 try await ws.send(.string(str))
             } catch {
                 if let lastIdx = messages.indices.last, messages[lastIdx].role == "assistant" {
-                    messages[lastIdx].text = "⚠️ 发送失败：\(error.localizedDescription)\n请确认电脑端 start.bat 正在运行后点「同步刷新」。"
+                    messages[lastIdx].text = "⚠️ 发送失败：\(error.localizedDescription)\n请确认电脑端 Antigravity 的 NovelAGY 插件开关已开启后点「同步刷新」。"
                     messages[lastIdx].isStreaming = false
                 }
                 streamingConversationIds.remove(convId)

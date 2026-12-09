@@ -774,6 +774,7 @@ def main() -> None:
         port=actual_port,
         pairing_token=token,
     )
+    cfg.novels_root.mkdir(parents=True, exist_ok=True)
     if not args.no_qr:
         print_pairing_qr(cfg)
     app = create_app(cfg)
