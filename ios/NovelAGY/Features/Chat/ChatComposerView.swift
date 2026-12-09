@@ -12,6 +12,7 @@ struct ChatComposerView: View {
     var isInputFocused: FocusState<Bool>.Binding
 
     @State private var inputText = ""
+    @State private var isRestoringDraft = false
     @State private var pendingAttachments: [UploadedAttachment] = []
     @State private var selectedPhotoItems: [PhotosPickerItem] = []
     @State private var showAttachTray = false
@@ -287,6 +288,31 @@ struct ChatComposerView: View {
                     matching: .images
                 )
         )
+        .onAppear {
+            restoreDraftForCurrentContext()
+        }
+        .onChange(of: connection.selectedProjectId) { _ in
+            restoreDraftForCurrentContext()
+        }
+        .onChange(of: connection.activeConversationId) { _ in
+            restoreDraftForCurrentContext()
+        }
+        .onChange(of: inputText) { newValue in
+            guard !isRestoringDraft else { return }
+            connection.saveDraftText(
+                newValue,
+                projectId: connection.selectedProjectId,
+                conversationId: connection.activeConversationId
+            )
+        }
+        .onChange(of: pendingAttachments) { newItems in
+            guard !isRestoringDraft else { return }
+            connection.saveDraftAttachments(
+                newItems,
+                projectId: connection.selectedProjectId,
+                conversationId: connection.activeConversationId
+            )
+        }
         .onChange(of: selectedPhotoItems) { items in
             Task { await handlePickedPhotos(items) }
         }
@@ -321,16 +347,37 @@ struct ChatComposerView: View {
         return !inputText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || pendingRewrite != nil || !pendingAttachments.isEmpty
     }
 
+    private func restoreDraftForCurrentContext() {
+        isRestoringDraft = true
+        inputText = connection.loadDraftText(
+            projectId: connection.selectedProjectId,
+            conversationId: connection.activeConversationId
+        )
+        pendingAttachments = connection.loadDraftAttachments(
+            projectId: connection.selectedProjectId,
+            conversationId: connection.activeConversationId
+        )
+        DispatchQueue.main.async {
+            isRestoringDraft = false
+        }
+    }
+
     private func sendCurrent() {
         guard let pid = connection.selectedProjectId else { return }
         let trimmed = inputText.trimmingCharacters(in: .whitespacesAndNewlines)
         let draft = pendingRewrite
         let atts = pendingAttachments
 
+        isRestoringDraft = true
         inputText = ""
         pendingRewrite = nil
         pendingAttachments = []
+        connection.saveDraftText("", projectId: pid, conversationId: connection.activeConversationId)
+        connection.saveDraftAttachments([], projectId: pid, conversationId: connection.activeConversationId)
         isInputFocused.wrappedValue = false
+        DispatchQueue.main.async {
+            isRestoringDraft = false
+        }
 
         let finalText = trimmed.isEmpty ? (draft?.excerpt.instruction ?? "请参考附件") : trimmed
 

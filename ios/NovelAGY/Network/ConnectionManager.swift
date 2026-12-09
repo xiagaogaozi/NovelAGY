@@ -41,6 +41,7 @@ final class ConnectionManager: ObservableObject {
     }
 
     private var liveMessagesByConv: [String: [ChatMessageItem]] = [:]
+    private var draftAttachmentsByKey: [String: [UploadedAttachment]] = [:]
     @Published var availableModels: [AGYModelOption] = [
         AGYModelOption(id: "gemini-4-neon-high", name: "Gemini 4 Neon (High)"),
         AGYModelOption(id: "gemini-4-neon-medium", name: "Gemini 4 Neon (Medium)"),
@@ -70,6 +71,9 @@ final class ConnectionManager: ObservableObject {
            let saved = try? JSONDecoder().decode(ServerPairing.self, from: data) {
             self.pairing = saved
             self.selectedProjectId = UserDefaults.standard.string(forKey: "novelagy.selectedProjectId")
+            if let pid = self.selectedProjectId {
+                self.activeConversationId = UserDefaults.standard.string(forKey: "novelagy.lastConv.\(pid)")
+            }
             Task { await connectAndBootstrap() }
         }
     }
@@ -317,6 +321,67 @@ final class ConnectionManager: ObservableObject {
     func saveBookmarks(_ items: [BookmarkItem], projectId: String) {
         if let data = try? JSONEncoder().encode(items) {
             UserDefaults.standard.set(data, forKey: "novelagy.bookmarks.\(projectId)")
+        }
+    }
+
+    // MARK: - Composer Draft Persistence
+
+    private func draftStorageKey(projectId: String?, conversationId: String?) -> String {
+        let p = projectId ?? "__global__"
+        let c = conversationId ?? "__default__"
+        return "novelagy.draft.\(p).\(c)"
+    }
+
+    func loadDraftText(projectId: String?, conversationId: String?) -> String {
+        let key = draftStorageKey(projectId: projectId, conversationId: conversationId)
+        if let saved = UserDefaults.standard.string(forKey: key), !saved.isEmpty {
+            return saved
+        }
+        // 兼容刚创建会话或尚未加载 convId 前写在项目默认槽位里的草稿
+        if conversationId != nil {
+            let fallbackKey = draftStorageKey(projectId: projectId, conversationId: nil)
+            if let fallback = UserDefaults.standard.string(forKey: fallbackKey), !fallback.isEmpty {
+                return fallback
+            }
+        }
+        return ""
+    }
+
+    func saveDraftText(_ text: String, projectId: String?, conversationId: String?) {
+        let key = draftStorageKey(projectId: projectId, conversationId: conversationId)
+        if text.isEmpty {
+            UserDefaults.standard.removeObject(forKey: key)
+            if conversationId != nil {
+                UserDefaults.standard.removeObject(forKey: draftStorageKey(projectId: projectId, conversationId: nil))
+            }
+        } else {
+            UserDefaults.standard.set(text, forKey: key)
+        }
+    }
+
+    func loadDraftAttachments(projectId: String?, conversationId: String?) -> [UploadedAttachment] {
+        let key = draftStorageKey(projectId: projectId, conversationId: conversationId)
+        if let cached = draftAttachmentsByKey[key] {
+            return cached
+        }
+        if let data = UserDefaults.standard.data(forKey: "\(key).atts"),
+           let decoded = try? JSONDecoder().decode([UploadedAttachment].self, from: data) {
+            draftAttachmentsByKey[key] = decoded
+            return decoded
+        }
+        return []
+    }
+
+    func saveDraftAttachments(_ items: [UploadedAttachment], projectId: String?, conversationId: String?) {
+        let key = draftStorageKey(projectId: projectId, conversationId: conversationId)
+        if items.isEmpty {
+            draftAttachmentsByKey.removeValue(forKey: key)
+            UserDefaults.standard.removeObject(forKey: "\(key).atts")
+        } else {
+            draftAttachmentsByKey[key] = items
+            if let data = try? JSONEncoder().encode(items) {
+                UserDefaults.standard.set(data, forKey: "\(key).atts")
+            }
         }
     }
 
