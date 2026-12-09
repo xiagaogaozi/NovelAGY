@@ -397,45 +397,58 @@ class ColabController:
                             await self._read_quota_from_context(page=None)
                             return str(item["endpoint"]), str(proxy["url"]).rstrip("/"), str(proxy["token"])
 
-                # 2. 发起新 L4 GPU 分配请求
-                nbh = hashlib.sha256(f"novelagy-l4-{uuid.uuid4()}".encode()).hexdigest()[:44]
-                assign_url = f"https://colab.research.google.com/tun/m/assign?nbh={nbh}&variant=GPU&accelerator=L4&authuser=0"
-                r1 = await ctx.request.get(assign_url, headers=hdrs, timeout=25000)
-                if r1.status in (401, 403) or self._is_login_or_challenge_url(r1.url or ""):
-                    raise PermissionError("Google 登录已失效，请在沙盒 VNC 桌面重新登录一次")
-                if r1.status != 200:
-                    raise RuntimeError(f"Colab assign 预检失败 (HTTP {r1.status})")
-                d1 = _strip_xssi(await r1.text())
-                if d1.get("endpoint") and (d1.get("runtimeProxyInfo") or {}).get("url"):
-                    proxy = d1["runtimeProxyInfo"]
+                # 2. 发起新 L4 GPU 分配请求（Google 机房偶发 502/503/504 时自动重试最多 3 次）
+                last_err = ""
+                for attempt in range(1, 4):
+                    nbh = hashlib.sha256(f"novelagy-l4-{uuid.uuid4()}".encode()).hexdigest()[:44]
+                    assign_url = f"https://colab.research.google.com/tun/m/assign?nbh={nbh}&variant=GPU&accelerator=L4&authuser=0"
+                    r1 = await ctx.request.get(assign_url, headers=hdrs, timeout=25000)
+                    if r1.status in (401, 403) or self._is_login_or_challenge_url(r1.url or ""):
+                        raise PermissionError("Google 登录已失效，请在沙盒 VNC 桌面重新登录一次")
+                    if r1.status in (502, 503, 504):
+                        last_err = f"Colab assign 预检临时不可用 (HTTP {r1.status})"
+                        self._set_power("starting", f"[1/4] Google L4 机房繁忙 (HTTP {r1.status})，正在第 {attempt + 1} 次重试...")
+                        await asyncio.sleep(3.0)
+                        continue
+                    if r1.status != 200:
+                        raise RuntimeError(f"Colab assign 预检失败 (HTTP {r1.status})")
+                    d1 = _strip_xssi(await r1.text())
+                    if d1.get("endpoint") and (d1.get("runtimeProxyInfo") or {}).get("url"):
+                        proxy = d1["runtimeProxyInfo"]
+                        await self._read_quota_from_context(page=None)
+                        return str(d1["endpoint"]), str(proxy["url"]).rstrip("/"), str(proxy["token"])
+
+                    xsrf = str(d1.get("token") or "")
+                    if not xsrf:
+                        raise RuntimeError(f"Colab assign 未返回 XSRF Token: {list(d1.keys())}")
+
+                    r2 = await ctx.request.post(
+                        assign_url,
+                        headers={
+                            **hdrs,
+                            "X-Goog-Colab-Token": xsrf,
+                            "Origin": "https://colab.research.google.com",
+                            "Referer": "https://colab.research.google.com/",
+                        },
+                        timeout=90000,
+                    )
+                    if r2.status in (502, 503, 504):
+                        last_err = f"Colab 分配 L4 临时繁忙 (HTTP {r2.status})"
+                        self._set_power("starting", f"[1/4] Google L4 机房繁忙 (HTTP {r2.status})，正在第 {attempt + 1} 次重试...")
+                        await asyncio.sleep(4.0)
+                        continue
+                    if r2.status != 200:
+                        raise RuntimeError(f"Colab 分配 L4 GPU 失败 (HTTP {r2.status})")
+                    d2 = _strip_xssi(await r2.text())
+                    ep = str(d2.get("endpoint") or "")
+                    proxy = d2.get("runtimeProxyInfo") or {}
+                    purl = str(proxy.get("url") or "").rstrip("/")
+                    ptok = str(proxy.get("token") or "")
+                    if not ep or not purl or not ptok:
+                        raise RuntimeError(f"Colab 返回的 L4 运行时信息不完整: {d2}")
                     await self._read_quota_from_context(page=None)
-                    return str(d1["endpoint"]), str(proxy["url"]).rstrip("/"), str(proxy["token"])
-
-                xsrf = str(d1.get("token") or "")
-                if not xsrf:
-                    raise RuntimeError(f"Colab assign 未返回 XSRF Token: {list(d1.keys())}")
-
-                r2 = await ctx.request.post(
-                    assign_url,
-                    headers={
-                        **hdrs,
-                        "X-Goog-Colab-Token": xsrf,
-                        "Origin": "https://colab.research.google.com",
-                        "Referer": "https://colab.research.google.com/",
-                    },
-                    timeout=90000,
-                )
-                if r2.status != 200:
-                    raise RuntimeError(f"Colab 分配 L4 GPU 失败 (HTTP {r2.status}): {(await r2.text())[:200]}")
-                d2 = _strip_xssi(await r2.text())
-                ep = str(d2.get("endpoint") or "")
-                proxy = d2.get("runtimeProxyInfo") or {}
-                purl = str(proxy.get("url") or "").rstrip("/")
-                ptok = str(proxy.get("token") or "")
-                if not ep or not purl or not ptok:
-                    raise RuntimeError(f"Colab 返回的 L4 运行时信息不完整: {d2}")
-                await self._read_quota_from_context(page=None)
-                return ep, purl, ptok
+                    return ep, purl, ptok
+                raise RuntimeError(last_err or "Colab 分配 L4 GPU 重试后仍失败")
             finally:
                 # 拿到 runtimeProxyInfo 后立即关闭无头浏览器，释放沙盒内存
                 await self._close_browser()
