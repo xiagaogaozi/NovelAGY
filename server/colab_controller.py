@@ -73,6 +73,7 @@ class ColabController:
         self._start_task: asyncio.Task[Any] | None = None
         self._keepalive_task: asyncio.Task[Any] | None = None
         self._active_endpoint: str = ""
+        self._active_kernel_id: str = ""
         self._proxy_url: str = ""
         self._proxy_token: str = ""
         # 保持运行期的持久化 Playwright 句柄，避免 Pro+ 关闭浏览器后断连
@@ -736,16 +737,25 @@ class ColabController:
                     break
         return "\n".join(output_tail[-12:])
 
-    async def _keepalive_loop(self, purl: str, ptok: str) -> None:
-        """每 45 秒向 Colab Jupyter 发一次轻量心跳，防止长时间空闲断开。"""
+    async def _keepalive_loop(self, purl: str, ptok: str, kernel_id: str) -> None:
+        """每 45 秒发一次 /api/status，且每 3 分钟在 Kernel 执行极轻量心跳防止 Colab 20 分钟空闲回收。"""
         phdrs = {"X-Colab-Runtime-Proxy-Token": ptok, "X-Colab-Client-Agent": "vscode"}
+        ticks = 0
         while self._proxy_url == purl and self.power.state not in ("stopping", "idle"):
             await asyncio.sleep(45.0)
+            ticks += 1
             try:
                 async with httpx.AsyncClient(timeout=12.0) as client:
                     await client.get(f"{purl}/api/status", headers=phdrs)
             except Exception:
                 pass
+            if kernel_id and ticks % 4 == 0:
+                try:
+                    await self._run_jupyter_cell(
+                        purl, ptok, kernel_id, "_novelagy_ka = 1", "保活心跳", timeout_sec=20.0
+                    )
+                except Exception:
+                    pass
 
     async def _run_direct_l4_start_flow(self, assets_dir: Path) -> None:
         """Colab 官方 L4 直连 + Jupyter Kernel 全自动开机（零弹窗、100% L4 显卡）。"""
@@ -761,7 +771,7 @@ class ColabController:
             if health is not None:
                 gpu = health.get("gpu_name") or "NVIDIA L4"
                 self._set_power("running", f"开机成功！{gpu} 已就绪，加载 {len(health.get('voices') or [])} 个音色")
-                self._start_keepalive(purl, ptok)
+                self._start_keepalive(purl, ptok, self._active_kernel_id)
                 return
 
             phdrs = {"X-Colab-Runtime-Proxy-Token": ptok, "X-Colab-Client-Agent": "vscode"}
@@ -773,6 +783,7 @@ class ColabController:
                 if rk.status_code not in (200, 201):
                     raise RuntimeError(f"创建 Colab Python Kernel 失败 (HTTP {rk.status_code})")
                 kernel_id = str(rk.json()["id"])
+                self._active_kernel_id = kernel_id
 
             # 等待 Kernel 就绪
             await asyncio.sleep(1.5)
@@ -821,7 +832,7 @@ class ColabController:
                     gpu = health.get("gpu_name") or "NVIDIA L4"
                     voices_cnt = len(health.get("voices") or [])
                     self._set_power("running", f"开机成功！{gpu} 已就绪，加载 {voices_cnt} 个音色")
-                    self._start_keepalive(purl, ptok)
+                    self._start_keepalive(purl, ptok, kernel_id)
                     return
                 await asyncio.sleep(3.0)
 
@@ -834,10 +845,10 @@ class ColabController:
             first_line = (str(exc) or "").splitlines()[0][:180]
             self._set_power("error", f"自动开机异常：{first_line}")
 
-    def _start_keepalive(self, purl: str, ptok: str) -> None:
+    def _start_keepalive(self, purl: str, ptok: str, kernel_id: str = "") -> None:
         if self._keepalive_task and not self._keepalive_task.done():
             self._keepalive_task.cancel()
-        self._keepalive_task = asyncio.create_task(self._keepalive_loop(purl, ptok))
+        self._keepalive_task = asyncio.create_task(self._keepalive_loop(purl, ptok, kernel_id))
 
     async def _run_start_flow(self) -> None:
         assets_dir = self._assets_dir()

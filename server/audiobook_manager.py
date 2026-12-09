@@ -431,7 +431,8 @@ class AudiobookManager:
                 last_err = exc
                 if attempt < 2:
                     await asyncio.sleep(2.0 * (attempt + 1))
-        raise RuntimeError(f"段落合成失败：{last_err}")
+        err_desc = f"{type(last_err).__name__}: {last_err}" if last_err else "未知错误"
+        raise RuntimeError(f"段落合成失败（{err_desc}）")
 
     async def _run_batch_job(self, job: AudiobookJobState, overwrite: bool, auto_start_colab: bool) -> None:
         try:
@@ -486,18 +487,35 @@ class AudiobookManager:
                     job.message = f"正在配音 [{ch_idx + 1}/{len(job.chapter_ids)}] {info.title}"
                     await self._emit_progress(job)
 
-                    seg_files: list[Path] = []
-                    timeline_segments: list[dict[str, Any]] = []
-                    cursor_ms = 0
+                    # 4 路并发充分利用 Drama 3 L4 动态合批能力（速度提升约 3~4 倍），并保持严格段序与段级断点续传
+                    sem = asyncio.Semaphore(4)
+                    seg_files: list[Path | None] = [None] * len(segments)
+                    seg_durs: list[int] = [0] * len(segments)
+                    completed_segs = 0
 
-                    for s_idx, seg in enumerate(segments):
+                    async def _process_one(s_idx: int, seg: dict[str, Any]) -> None:
+                        nonlocal completed_segs
                         seg_sha = hashlib.sha1(f"{job.voice}|{job.speed}|{seg['text']}".encode("utf-8")).hexdigest()[:12]
                         seg_file = tmp_dir / f"{s_idx:04d}_{seg_sha}.mp3"
                         if not seg_file.is_file() or seg_file.stat().st_size < 128:
-                            mp3_bytes = await self._synthesize_segment_mp3(client, seg["text"], job.voice, job.speed)
+                            async with sem:
+                                mp3_bytes = await self._synthesize_segment_mp3(client, seg["text"], job.voice, job.speed)
                             seg_file.write_bytes(mp3_bytes)
                         dur_ms = await asyncio.to_thread(probe_audio_duration_ms, seg_file)
-                        seg_files.append(seg_file)
+                        seg_files[s_idx] = seg_file
+                        seg_durs[s_idx] = dur_ms
+                        completed_segs += 1
+                        job.current_segment = completed_segs
+                        if completed_segs % 3 == 0 or completed_segs == len(segments):
+                            await self._emit_progress(job)
+
+                    await asyncio.gather(*[_process_one(i, s) for i, s in enumerate(segments)])
+
+                    ordered_files = [p for p in seg_files if p is not None]
+                    timeline_segments: list[dict[str, Any]] = []
+                    cursor_ms = 0
+                    for s_idx, seg in enumerate(segments):
+                        dur_ms = seg_durs[s_idx]
                         timeline_segments.append(
                             {
                                 "id": seg["id"],
@@ -509,11 +527,8 @@ class AudiobookManager:
                             }
                         )
                         cursor_ms += dur_ms
-                        job.current_segment = s_idx + 1
-                        if (s_idx + 1) % 3 == 0 or (s_idx + 1) == len(segments):
-                            await self._emit_progress(job)
 
-                    await asyncio.to_thread(concat_mp3_files, seg_files, audio_path)
+                    await asyncio.to_thread(concat_mp3_files, ordered_files, audio_path)
                     total_dur_ms = await asyncio.to_thread(probe_audio_duration_ms, audio_path)
                     manifest = {
                         "version": 1,
