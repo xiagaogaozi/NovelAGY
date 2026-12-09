@@ -199,14 +199,16 @@ struct NovelReaderView: View {
             Task { await syncChaptersSilently() }
         }
         .task(id: connection.isStreaming) {
-            if connection.isStreaming {
-                while !Task.isCancelled && connection.isStreaming {
-                    try? await Task.sleep(nanoseconds: 3_000_000_000)
-                    guard !Task.isCancelled else { break }
-                    await syncChaptersSilently()
-                }
-            } else if chapterDetail != nil || chapters.isEmpty {
+            guard connection.isStreaming else { return }
+            while !Task.isCancelled && connection.isStreaming {
+                try? await Task.sleep(nanoseconds: 3_000_000_000)
+                guard !Task.isCancelled else { break }
                 await syncChaptersSilently()
+            }
+        }
+        .onChange(of: connection.isStreaming) { streaming in
+            if !streaming {
+                Task { await syncChaptersSilently() }
             }
         }
         .sheet(item: Binding(
@@ -451,6 +453,7 @@ struct NovelReaderView: View {
             }
             var targetIdx = preserveCurrent ? min(currentChapterIndex, list.count - 1) : 0
             var initialSavedPage: Int? = nil
+            var initialSavedOffset: Int? = nil
             if let hint = targetChapterHint {
                 targetChapterHint = nil
                 if let matched = list.firstIndex(where: { $0.id == hint || hint.contains($0.id) || hint.contains($0.title) }) {
@@ -460,18 +463,34 @@ struct NovelReaderView: View {
                       let savedChId = UserDefaults.standard.string(forKey: progressChapterKey(pid)),
                       let matched = list.firstIndex(where: { $0.id == savedChId }) {
                 targetIdx = matched
-                initialSavedPage = UserDefaults.standard.integer(forKey: progressPageKey(pid))
+                let savedPage = UserDefaults.standard.integer(forKey: progressPageKey(pid))
+                initialSavedPage = max(0, savedPage)
+                if UserDefaults.standard.object(forKey: progressOffsetKey(pid)) != nil {
+                    initialSavedOffset = UserDefaults.standard.integer(forKey: progressOffsetKey(pid))
+                }
             }
-            await loadChapter(at: targetIdx, keepPage: preserveCurrent, restoredPage: initialSavedPage)
+            await loadChapter(
+                at: targetIdx,
+                keepPage: preserveCurrent,
+                restoredPage: initialSavedPage,
+                targetCharOffset: initialSavedOffset
+            )
         } catch {
             chapters = []
             syncBridge()
         }
     }
 
-    /// 静默后台同步章节列表与当前章内容：不闪烁 loading、不打断翻页，仅在正文真实变化时重新分页
+    /// 静默后台同步章节列表与当前章内容：不闪烁 loading、不打断翻页，绝不覆写初始恢复进度
     private func syncChaptersSilently() async {
-        guard let pid = connection.selectedProjectId else { return }
+        guard let pid = connection.selectedProjectId, !isLoading else { return }
+        if chapterDetail == nil {
+            // 空书刚写出第一章时统一走带进度恢复的加载流程，绝不硬编码跳回第 0 章第 0 页
+            if chapters.isEmpty {
+                await loadCurrentProjectChapters(preserveCurrent: false)
+            }
+            return
+        }
         do {
             let list = try await connection.fetchChapters(projectId: pid)
             let listChanged = (list != chapters)
@@ -496,8 +515,6 @@ struct NovelReaderView: View {
                     nextChapterPreload = nil
                     await preloadAdjacentChapters()
                 }
-            } else if chapterDetail == nil {
-                await loadChapter(at: 0, keepPage: false)
             } else {
                 let safeIdx = min(currentChapterIndex, list.count - 1)
                 await loadChapter(at: safeIdx, keepPage: true)
@@ -680,13 +697,15 @@ struct NovelReaderView: View {
 
     private func progressChapterKey(_ pid: String) -> String { "novelagy.reader.chapter.\(pid)" }
     private func progressPageKey(_ pid: String) -> String { "novelagy.reader.page.\(pid)" }
+    private func progressOffsetKey(_ pid: String) -> String { "novelagy.reader.offset.\(pid)" }
 
     private func syncBridge() {
-        if let pid = connection.selectedProjectId, let cid = chapterDetail?.id {
+        let curOffset = (currentPage >= 0 && currentPage < slices.count) ? slices[currentPage].range.location : 0
+        if let pid = connection.selectedProjectId, let cid = chapterDetail?.id, !slices.isEmpty {
             UserDefaults.standard.set(cid, forKey: progressChapterKey(pid))
             UserDefaults.standard.set(currentPage, forKey: progressPageKey(pid))
+            UserDefaults.standard.set(curOffset, forKey: progressOffsetKey(pid))
         }
-        let curOffset = (currentPage >= 0 && currentPage < slices.count) ? slices[currentPage].range.location : 0
         readerBridge = ReaderControlBridge(
             currentChapterIndex: currentChapterIndex,
             totalChapters: chapters.count,
