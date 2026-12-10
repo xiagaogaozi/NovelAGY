@@ -49,7 +49,9 @@ struct NovelReaderView: View {
     @State private var programmaticTurnDirection = 1
     @State private var isAutoTurnPaused = false
     @State private var autoTurnResetTick = 0
-    @State private var preloadTask, chapterLoadTask, chapterUpdateDebounceTask: Task<Void, Never>?
+    @State private var preloadTask: Task<Void, Never>?
+    @State private var chapterLoadTask: Task<Void, Never>?
+    @State private var chapterUpdateDebounceTask: Task<Void, Never>?
     @State private var isTTSBarCollapsed = false
     @State private var hasUserNavigatedCurrentBook = false
 

@@ -700,7 +700,7 @@ final class SpeechTTSManager: NSObject, ObservableObject {
         ]
         if let player = audioPlayer {
             info[MPMediaItemPropertyPlaybackDuration] = player.duration
-            info[MPMediaItemPropertyElapsedPlaybackTime] = player.currentTime
+            info[MPNowPlayingInfoPropertyElapsedPlaybackTime] = player.currentTime
         }
         MPNowPlayingInfoCenter.default().nowPlayingInfo = info
     }
