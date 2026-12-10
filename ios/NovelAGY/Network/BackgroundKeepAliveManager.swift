@@ -7,28 +7,23 @@ final class BackgroundKeepAliveManager: NSObject, ObservableObject, CLLocationMa
     static let shared = BackgroundKeepAliveManager()
 
     @Published var isKeepAliveEnabled: Bool {
-        didSet {
-            UserDefaults.standard.set(isKeepAliveEnabled, forKey: "novelagy.keepAliveEnabled")
-            applyKeepAliveState()
-        }
+        didSet { UserDefaults.standard.set(isKeepAliveEnabled, forKey: "novelagy.keepAliveEnabled"); applyKeepAliveState() }
     }
     @Published var authorizationStatus: CLAuthorizationStatus = .notDetermined
 
     private let locationManager = CLLocationManager()
     private let liveNotificationId = "novelagy.live.task"
-    private var lastNotificationPushAt: Date = .distantPast
+    private var lastPushAt: Date = .distantPast
 
     override init() {
-        self.isKeepAliveEnabled = UserDefaults.standard.bool(forKey: "novelagy.keepAliveEnabled")
+        isKeepAliveEnabled = UserDefaults.standard.bool(forKey: "novelagy.keepAliveEnabled")
         super.init()
         locationManager.delegate = self
         locationManager.desiredAccuracy = kCLLocationAccuracyThreeKilometers
         locationManager.distanceFilter = 500
         locationManager.pausesLocationUpdatesAutomatically = false
         authorizationStatus = locationManager.authorizationStatus
-        if isKeepAliveEnabled {
-            applyKeepAliveState()
-        }
+        if isKeepAliveEnabled { applyKeepAliveState() }
     }
 
     func requestNotificationPermission() {
@@ -36,68 +31,44 @@ final class BackgroundKeepAliveManager: NSObject, ObservableObject, CLLocationMa
     }
 
     func toggleKeepAlive(_ enabled: Bool) {
-        if enabled {
-            requestNotificationPermission()
-        }
+        if enabled { requestNotificationPermission() }
         isKeepAliveEnabled = enabled
     }
 
     private func applyKeepAliveState() {
         if isKeepAliveEnabled {
-            let status = locationManager.authorizationStatus
-            if status == .notDetermined || status == .authorizedWhenInUse {
-                locationManager.requestAlwaysAuthorization()
-            }
-            if status == .authorizedAlways || status == .authorizedWhenInUse {
-                locationManager.allowsBackgroundLocationUpdates = true
-                locationManager.startUpdatingLocation()
+            let st = locationManager.authorizationStatus
+            if st == .notDetermined || st == .authorizedWhenInUse { locationManager.requestAlwaysAuthorization() }
+            if st == .authorizedAlways || st == .authorizedWhenInUse {
+                locationManager.allowsBackgroundLocationUpdates = true; locationManager.startUpdatingLocation()
             }
         } else {
-            locationManager.stopUpdatingLocation()
-            locationManager.allowsBackgroundLocationUpdates = false
+            locationManager.stopUpdatingLocation(); locationManager.allowsBackgroundLocationUpdates = false
         }
     }
 
     nonisolated func locationManagerDidChangeAuthorization(_ manager: CLLocationManager) {
-        let status = manager.authorizationStatus
-        Task { @MainActor [weak self] in
-            self?.authorizationStatus = status
-            self?.applyKeepAliveState()
-        }
+        let st = manager.authorizationStatus
+        Task { @MainActor [weak self] in self?.authorizationStatus = st; self?.applyKeepAliveState() }
     }
 
-    nonisolated func locationManager(_ manager: CLLocationManager, didUpdateLocations locations: [CLLocation]) {
-        // 仅用于维持 iOS 后台网络保活周期，不上传或持久化任何位置坐标
-    }
+    nonisolated func locationManager(_ manager: CLLocationManager, didUpdateLocations locations: [CLLocation]) {}
 
     func notifyProgress(title: String, body: String, throttle: Bool = true) {
         let now = Date()
-        if throttle && now.timeIntervalSince(lastNotificationPushAt) < 4.0 {
-            return
-        }
-        lastNotificationPushAt = now
-
-        let content = UNMutableNotificationContent()
-        content.title = title
-        content.body = body
-        content.sound = nil
-        if #available(iOS 15.0, *) {
-            content.interruptionLevel = .passive
-        }
-
-        let req = UNNotificationRequest(identifier: liveNotificationId, content: content, trigger: nil)
-        UNUserNotificationCenter.current().add(req)
+        if throttle && now.timeIntervalSince(lastPushAt) < 4.0 { return }
+        lastPushAt = now
+        pushNotification(title: title, body: body, finished: false)
     }
 
     func notifyFinished(title: String, body: String) {
-        let content = UNMutableNotificationContent()
-        content.title = title
-        content.body = body
-        content.sound = .default
-        if #available(iOS 15.0, *) {
-            content.interruptionLevel = .active
-        }
-        let req = UNNotificationRequest(identifier: liveNotificationId, content: content, trigger: nil)
-        UNUserNotificationCenter.current().add(req)
+        pushNotification(title: title, body: body, finished: true)
+    }
+
+    private func pushNotification(title: String, body: String, finished: Bool) {
+        let c = UNMutableNotificationContent()
+        c.title = title; c.body = body; c.sound = finished ? .default : nil
+        if #available(iOS 15.0, *) { c.interruptionLevel = finished ? .active : .passive }
+        UNUserNotificationCenter.current().add(UNNotificationRequest(identifier: liveNotificationId, content: c, trigger: nil))
     }
 }

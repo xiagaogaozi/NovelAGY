@@ -9,575 +9,300 @@ struct PreloadedChapter {
 struct PageCurlContainerView: UIViewControllerRepresentable {
     let chapterId: String
     let slices: [PageSlice]
-    let fullChapterText: String
-    let chapterTitle: String
+    let fullChapterText, chapterTitle: String
     @Binding var currentPage: Int
     let transitionMode: PageTransitionMode
-    let horizontalPadding: CGFloat
-    let topSafeInset: CGFloat
-    let bottomSafeInset: CGFloat
+    let horizontalPadding, topSafeInset, bottomSafeInset: CGFloat
     let palette: AntigravityPalette
     let styleSignature: String
-    let isDark: Bool
-    let hasPreviousChapter: Bool
-    let hasNextChapter: Bool
-    let prevPreload: PreloadedChapter?
-    let nextPreload: PreloadedChapter?
+    let isDark, hasPreviousChapter, hasNextChapter: Bool
+    let prevPreload, nextPreload: PreloadedChapter?
     let isCurrentPageBookmarked: (Int) -> Bool
-    let highlightGlobalRange: NSRange?
-    let ttsHighlightGlobalRange: NSRange?
+    let highlightGlobalRange, ttsHighlightGlobalRange: NSRange?
     let isTTSActive: Bool
     let crossPageSelectionGlobalRange: NSRange?
-    let programmaticTurnToken: Int
-    let programmaticTurnDirection: Int // +1 下一页，-1 上一页
+    let programmaticTurnToken, programmaticTurnDirection: Int
 
-    let onNeedPreviousChapter: () -> Void
-    let onNeedNextChapter: () -> Void
-    let onToggleOverlay: () -> Void
-    let onSwipeDownBookmark: () -> Void
-    let onManualEdit: (TextSelectionPayload) -> Void
-    let onDeleteSelection: (TextSelectionPayload) -> Void
-    let onSendToAGY: (TextSelectionPayload) -> Void
-    let onStartTTSFromOffset: (Int) -> Void
-    let onTapParagraphOffset: (Int) -> Void
+    let onNeedPreviousChapter, onNeedNextChapter, onToggleOverlay, onSwipeDownBookmark: () -> Void
+    let onManualEdit, onDeleteSelection, onSendToAGY: (TextSelectionPayload) -> Void
+    let onStartTTSFromOffset, onTapParagraphOffset: (Int) -> Void
     let onCrossPageSelectionUpdate: (NSRange?) -> Void
     let onRequestCrossPageTurn: (Int, NSRange) -> Void
 
-    func makeCoordinator() -> Coordinator {
-        Coordinator(self)
-    }
+    func makeCoordinator() -> Coordinator { Coordinator(self) }
 
     func makeUIViewController(context: Context) -> UIPageViewController {
-        let isCurl = (transitionMode == .curl)
-        let pvc = UIPageViewController(
-            transitionStyle: isCurl ? .pageCurl : .scroll,
-            navigationOrientation: .horizontal
-        )
-        pvc.isDoubleSided = isCurl
-        pvc.dataSource = context.coordinator
-        pvc.delegate = context.coordinator
+        let isCurl = transitionMode == .curl
+        let pvc = UIPageViewController(transitionStyle: isCurl ? .pageCurl : .scroll, navigationOrientation: .horizontal)
+        pvc.isDoubleSided = isCurl; pvc.dataSource = context.coordinator; pvc.delegate = context.coordinator
         pvc.view.backgroundColor = palette.uiBgCanvas
-        for g in pvc.gestureRecognizers where g is UITapGestureRecognizer {
-            g.isEnabled = false
-        }
+        pvc.gestureRecognizers.filter { $0 is UITapGestureRecognizer }.forEach { $0.isEnabled = false }
         context.coordinator.pageViewController = pvc
         context.coordinator.lastProgrammaticTurnToken = programmaticTurnToken
         let safePage = max(0, min(currentPage, max(0, slices.count - 1)))
-        if let firstVC = context.coordinator.makeVC(for: safePage) {
-            pvc.setViewControllers([firstVC], direction: .forward, animated: false)
-        }
+        if let vc = context.coordinator.makeVC(for: safePage) { pvc.setViewControllers([vc], direction: .forward, animated: false) }
         context.coordinator.recordSnapshot(for: self, page: safePage)
         return pvc
     }
 
     func updateUIViewController(_ pvc: UIPageViewController, context: Context) {
-        context.coordinator.parent = self
-        context.coordinator.pageViewController = pvc
+        context.coordinator.parent = self; context.coordinator.pageViewController = pvc
         pvc.view.backgroundColor = palette.uiBgCanvas
-
-        // 响应程序化动画翻页（自动翻页 / 跨页选区页尾长按翻页）
         if context.coordinator.lastProgrammaticTurnToken != programmaticTurnToken {
             context.coordinator.lastProgrammaticTurnToken = programmaticTurnToken
-            if let activeVC = pvc.viewControllers?.first as? NovelPageViewController {
-                let dir: UIPageViewController.NavigationDirection = (programmaticTurnDirection >= 0) ? .forward : .reverse
-                context.coordinator.performAnimatedTapTurn(direction: dir, from: activeVC)
+            if let active = pvc.viewControllers?.first as? NovelPageViewController {
+                context.coordinator.performAnimatedTapTurn(direction: programmaticTurnDirection >= 0 ? .forward : .reverse, from: active)
                 return
             }
         }
-
         let safePage = max(0, min(currentPage, max(0, slices.count - 1)))
-        let needsReload = context.coordinator.needsReload(pvc: pvc, parent: self, safePage: safePage)
-        guard needsReload else { return }
-
-        if context.coordinator.isUserTransitioning {
-            context.coordinator.pendingReloadAfterTransition = true
-            return
-        }
-
+        guard context.coordinator.needsReload(pvc: pvc, parent: self, safePage: safePage) else { return }
+        if context.coordinator.isUserTransitioning { context.coordinator.pendingReloadAfterTransition = true; return }
         context.coordinator.applyReload(pvc: pvc, safePage: safePage)
     }
 
     final class Coordinator: NSObject, UIPageViewControllerDataSource, UIPageViewControllerDelegate {
         var parent: PageCurlContainerView
         weak var pageViewController: UIPageViewController?
-        var isUserTransitioning: Bool = false
-        var pendingReloadAfterTransition: Bool = false
+        var isUserTransitioning = false, pendingReloadAfterTransition = false
         var queuedTapTurns: [UIPageViewController.NavigationDirection] = []
-        var lastProgrammaticTurnToken: Int = 0
+        var lastProgrammaticTurnToken = 0
+        private var snap = ""
+        private var lastCrossSig = ""
 
-        var lastChapterId: String = ""
-        var lastContentLength: Int = 0
-        var lastContentHash: Int = 0
-        var lastSliceCount: Int = 0
-        var lastStyleSignature: String = ""
-        var lastBookmarkFlag: Bool = false
-        var lastHighlightSig: String = ""
-        var lastTTSHighlightSig: String = ""
-        var lastIsTTSActive: Bool = false
-        var lastCrossPageSig: String = ""
+        init(_ parent: PageCurlContainerView) { self.parent = parent }
+        private func rSig(_ r: NSRange?) -> String { r.map { "\($0.location)-\($0.length)" } ?? "" }
 
-        init(_ parent: PageCurlContainerView) {
-            self.parent = parent
-        }
-
-        private func rangeSig(_ r: NSRange?) -> String {
-            r.map { "\($0.location)-\($0.length)" } ?? ""
+        private func buildSig(_ p: PageCurlContainerView, page: Int) -> String {
+            "\(p.chapterId)|\(p.fullChapterText.count)|\(p.fullChapterText.hashValue)|\(p.slices.count)|\(p.styleSignature)|\(p.isCurrentPageBookmarked(page))|\(rSig(p.highlightGlobalRange))|\(rSig(p.ttsHighlightGlobalRange))|\(p.isTTSActive)"
         }
 
         func recordSnapshot(for p: PageCurlContainerView, page: Int) {
-            lastChapterId = p.chapterId
-            lastContentLength = p.fullChapterText.count
-            lastContentHash = p.fullChapterText.hashValue
-            lastSliceCount = p.slices.count
-            lastStyleSignature = p.styleSignature
-            lastBookmarkFlag = p.isCurrentPageBookmarked(page)
-            lastHighlightSig = rangeSig(p.highlightGlobalRange)
-            lastTTSHighlightSig = rangeSig(p.ttsHighlightGlobalRange)
-            lastIsTTSActive = p.isTTSActive
-            lastCrossPageSig = rangeSig(p.crossPageSelectionGlobalRange)
+            snap = buildSig(p, page: page); lastCrossSig = rSig(p.crossPageSelectionGlobalRange)
         }
 
-        func recordPreloadedSnapshot(preload: PreloadedChapter, styleSignature: String) {
-            lastChapterId = preload.detail.id
-            lastContentLength = preload.detail.content.count
-            lastContentHash = preload.detail.content.hashValue
-            lastSliceCount = preload.slices.count
-            lastStyleSignature = styleSignature
-            lastBookmarkFlag = false
-            lastHighlightSig = ""
-            lastTTSHighlightSig = ""
-            lastIsTTSActive = parent.isTTSActive
-            lastCrossPageSig = ""
+        func recordPreloaded(_ pre: PreloadedChapter) {
+            snap = "\(pre.detail.id)|\(pre.detail.content.count)|\(pre.detail.content.hashValue)|\(pre.slices.count)|\(parent.styleSignature)|false|||\(parent.isTTSActive)"
+            lastCrossSig = ""
         }
 
         func needsReload(pvc: UIPageViewController, parent p: PageCurlContainerView, safePage: Int) -> Bool {
-            let bmFlag = p.isCurrentPageBookmarked(safePage)
-            let hiSig = rangeSig(p.highlightGlobalRange)
-            let ttsSig = rangeSig(p.ttsHighlightGlobalRange)
-            let crossSig = rangeSig(p.crossPageSelectionGlobalRange)
-            guard let currentVC = pvc.viewControllers?.first as? NovelPageViewController else {
-                return true
-            }
-            // 跨页选区微调若仍停留在同一页，用户正拖动手柄时不要重载打断原生蓝框
-            let crossChanged = (lastCrossPageSig != crossSig) && (crossSig.isEmpty || lastCrossPageSig.isEmpty || currentVC.pageIndex != safePage)
-
-            return currentVC.chapterId != p.chapterId
-                || currentVC.pageIndex != safePage
-                || lastChapterId != p.chapterId
-                || lastContentLength != p.fullChapterText.count
-                || lastContentHash != p.fullChapterText.hashValue
-                || lastSliceCount != p.slices.count
-                || lastStyleSignature != p.styleSignature
-                || lastBookmarkFlag != bmFlag
-                || lastHighlightSig != hiSig
-                || lastTTSHighlightSig != ttsSig
-                || lastIsTTSActive != p.isTTSActive
-                || crossChanged
+            guard let cur = pvc.viewControllers?.first as? NovelPageViewController else { return true }
+            let cross = rSig(p.crossPageSelectionGlobalRange)
+            let crossChanged = (lastCrossSig != cross) && (cross.isEmpty || lastCrossSig.isEmpty || cur.pageIndex != safePage)
+            return cur.chapterId != p.chapterId || cur.pageIndex != safePage || snap != buildSig(p, page: safePage) || crossChanged
         }
 
         func applyReload(pvc: UIPageViewController, safePage: Int) {
-            guard !isUserTransitioning else {
-                pendingReloadAfterTransition = true
-                return
-            }
-            if let targetVC = makeVC(for: safePage) {
-                let currentIdx = (pvc.viewControllers?.first as? NovelPageViewController)?.pageIndex ?? safePage
-                let dir: UIPageViewController.NavigationDirection = (safePage >= currentIdx) ? .forward : .reverse
-                pvc.setViewControllers([targetVC], direction: dir, animated: false)
+            guard !isUserTransitioning else { pendingReloadAfterTransition = true; return }
+            if let vc = makeVC(for: safePage) {
+                let curIdx = (pvc.viewControllers?.first as? NovelPageViewController)?.pageIndex ?? safePage
+                pvc.setViewControllers([vc], direction: safePage >= curIdx ? .forward : .reverse, animated: false)
             }
             recordSnapshot(for: parent, page: safePage)
         }
 
-        func makeVC(for index: Int) -> NovelPageViewController? {
-            guard index >= 0, index < parent.slices.count else { return nil }
+        func makeVC(for idx: Int) -> NovelPageViewController? {
+            guard idx >= 0, idx < parent.slices.count else { return nil }
             let vc = NovelPageViewController(
-                chapterId: parent.chapterId,
-                pageIndex: index,
-                slice: parent.slices[index],
-                fullChapterText: parent.fullChapterText,
-                chapterTitle: parent.chapterTitle,
-                totalPages: parent.slices.count,
-                horizontalPadding: parent.horizontalPadding,
-                topSafeInset: parent.topSafeInset,
-                bottomSafeInset: parent.bottomSafeInset,
-                palette: parent.palette,
-                isBookmarked: parent.isCurrentPageBookmarked(index),
-                highlightGlobalRange: parent.highlightGlobalRange,
-                ttsHighlightGlobalRange: parent.ttsHighlightGlobalRange,
-                isTTSActive: parent.isTTSActive,
+                chapterId: parent.chapterId, pageIndex: idx, slice: parent.slices[idx], fullChapterText: parent.fullChapterText,
+                chapterTitle: parent.chapterTitle, totalPages: parent.slices.count, horizontalPadding: parent.horizontalPadding,
+                topSafeInset: parent.topSafeInset, bottomSafeInset: parent.bottomSafeInset, palette: parent.palette,
+                isBookmarked: parent.isCurrentPageBookmarked(idx), highlightGlobalRange: parent.highlightGlobalRange,
+                ttsHighlightGlobalRange: parent.ttsHighlightGlobalRange, isTTSActive: parent.isTTSActive,
                 crossPageSelectionGlobalRange: parent.crossPageSelectionGlobalRange
             )
-            attachCallbacks(to: vc)
-            return vc
+            attach(to: vc); return vc
         }
 
-        func makeAdjacentVC(preload: PreloadedChapter, pageIndex: Int) -> NovelPageViewController? {
-            guard pageIndex >= 0, pageIndex < preload.slices.count else { return nil }
+        func makeAdjacentVC(_ pre: PreloadedChapter, pageIndex idx: Int) -> NovelPageViewController? {
+            guard idx >= 0, idx < pre.slices.count else { return nil }
             let vc = NovelPageViewController(
-                chapterId: preload.detail.id,
-                pageIndex: pageIndex,
-                slice: preload.slices[pageIndex],
-                fullChapterText: preload.detail.content,
-                chapterTitle: preload.detail.title,
-                totalPages: preload.slices.count,
-                horizontalPadding: parent.horizontalPadding,
-                topSafeInset: parent.topSafeInset,
-                bottomSafeInset: parent.bottomSafeInset,
-                palette: parent.palette,
-                isBookmarked: false,
-                highlightGlobalRange: nil,
-                ttsHighlightGlobalRange: nil,
-                isTTSActive: parent.isTTSActive,
-                crossPageSelectionGlobalRange: nil
+                chapterId: pre.detail.id, pageIndex: idx, slice: pre.slices[idx], fullChapterText: pre.detail.content,
+                chapterTitle: pre.detail.title, totalPages: pre.slices.count, horizontalPadding: parent.horizontalPadding,
+                topSafeInset: parent.topSafeInset, bottomSafeInset: parent.bottomSafeInset, palette: parent.palette,
+                isTTSActive: parent.isTTSActive
             )
-            attachCallbacks(to: vc)
-            return vc
+            attach(to: vc); return vc
         }
 
-        private func attachCallbacks(to vc: NovelPageViewController) {
-            vc.onManualEdit = parent.onManualEdit
-            vc.onDeleteSelection = parent.onDeleteSelection
-            vc.onSendToAGY = parent.onSendToAGY
-            vc.onStartTTSFromOffset = parent.onStartTTSFromOffset
-            vc.onTapParagraphOffset = parent.onTapParagraphOffset
-            vc.onSwipeDownBookmark = parent.onSwipeDownBookmark
-            vc.onCrossPageSelectionUpdate = parent.onCrossPageSelectionUpdate
-            vc.onRequestCrossPageTurn = parent.onRequestCrossPageTurn
+        private func attach(to vc: NovelPageViewController) {
+            vc.onManualEdit = parent.onManualEdit; vc.onDeleteSelection = parent.onDeleteSelection
+            vc.onSendToAGY = parent.onSendToAGY; vc.onStartTTSFromOffset = parent.onStartTTSFromOffset
+            vc.onTapParagraphOffset = parent.onTapParagraphOffset; vc.onSwipeDownBookmark = parent.onSwipeDownBookmark
+            vc.onCrossPageSelectionUpdate = parent.onCrossPageSelectionUpdate; vc.onRequestCrossPageTurn = parent.onRequestCrossPageTurn
             vc.onTapZone = { [weak self, weak vc] zone in
                 guard let self, let vc else { return }
                 switch zone {
-                case .center:
-                    self.parent.onToggleOverlay()
-                case .left:
-                    self.performAnimatedTapTurn(direction: .reverse, from: vc)
-                case .right:
-                    self.performAnimatedTapTurn(direction: .forward, from: vc)
+                case .center: self.parent.onToggleOverlay()
+                case .left: self.performAnimatedTapTurn(direction: .reverse, from: vc)
+                case .right: self.performAnimatedTapTurn(direction: .forward, from: vc)
                 }
             }
         }
 
-        func performAnimatedTapTurn(direction: UIPageViewController.NavigationDirection, from currentVC: NovelPageViewController) {
+        func performAnimatedTapTurn(direction: UIPageViewController.NavigationDirection, from cur: NovelPageViewController) {
             guard let pvc = pageViewController else { return }
-            if isUserTransitioning {
-                if queuedTapTurns.count < 6 {
-                    queuedTapTurns.append(direction)
-                }
-                return
-            }
+            if isUserTransitioning { if queuedTapTurns.count < 6 { queuedTapTurns.append(direction) }; return }
 
-            let targetVC: NovelPageViewController?
-            var crossedToNext: PreloadedChapter? = nil
-            var crossedToPrev: PreloadedChapter? = nil
-            var targetSameChapterPage: Int? = nil
-
+            var targetVC: NovelPageViewController?; var crossedNext, crossedPrev: PreloadedChapter?; var samePage: Int?
             if direction == .forward {
-                if currentVC.chapterId == parent.chapterId && currentVC.pageIndex + 1 < parent.slices.count {
-                    let nextIdx = currentVC.pageIndex + 1
-                    targetVC = makeVC(for: nextIdx)
-                    targetSameChapterPage = nextIdx
+                if cur.chapterId == parent.chapterId && cur.pageIndex + 1 < parent.slices.count {
+                    samePage = cur.pageIndex + 1; targetVC = makeVC(for: samePage!)
                 } else if parent.hasNextChapter {
-                    if let next = parent.nextPreload, !next.slices.isEmpty {
-                        targetVC = makeAdjacentVC(preload: next, pageIndex: 0)
-                        crossedToNext = next
-                    } else {
-                        queuedTapTurns.removeAll()
-                        parent.onNeedNextChapter()
-                        return
-                    }
-                } else {
-                    queuedTapTurns.removeAll()
-                    return
-                }
+                    if let next = parent.nextPreload, !next.slices.isEmpty { targetVC = makeAdjacentVC(next, pageIndex: 0); crossedNext = next }
+                    else { queuedTapTurns.removeAll(); parent.onNeedNextChapter(); return }
+                } else { queuedTapTurns.removeAll(); return }
             } else {
-                if currentVC.chapterId == parent.chapterId && currentVC.pageIndex > 0 {
-                    let prevIdx = currentVC.pageIndex - 1
-                    targetVC = makeVC(for: prevIdx)
-                    targetSameChapterPage = prevIdx
+                if cur.chapterId == parent.chapterId && cur.pageIndex > 0 {
+                    samePage = cur.pageIndex - 1; targetVC = makeVC(for: samePage!)
                 } else if parent.hasPreviousChapter {
-                    if let prev = parent.prevPreload, !prev.slices.isEmpty {
-                        targetVC = makeAdjacentVC(preload: prev, pageIndex: prev.slices.count - 1)
-                        crossedToPrev = prev
-                    } else {
-                        queuedTapTurns.removeAll()
-                        parent.onNeedPreviousChapter()
-                        return
-                    }
-                } else {
-                    queuedTapTurns.removeAll()
-                    return
-                }
+                    if let prev = parent.prevPreload, !prev.slices.isEmpty { targetVC = makeAdjacentVC(prev, pageIndex: prev.slices.count - 1); crossedPrev = prev }
+                    else { queuedTapTurns.removeAll(); parent.onNeedPreviousChapter(); return }
+                } else { queuedTapTurns.removeAll(); return }
             }
+            guard let nextFront = targetVC else { return }
 
-            guard let nextFrontVC = targetVC else { return }
-
-            let viewControllersToSet: [UIViewController]
+            var vcs: [UIViewController] = [nextFront]
             if pvc.isDoubleSided {
-                let backVC: PageBacksideViewController
-                if direction == .forward {
-                    backVC = makeBacksideVC(for: currentVC)
-                } else {
-                    nextFrontVC.view.frame = pvc.view.bounds
-                    nextFrontVC.view.layoutIfNeeded()
-                    backVC = makeBacksideVC(for: nextFrontVC)
-                }
-                viewControllersToSet = [nextFrontVC, backVC]
-            } else {
-                viewControllersToSet = [nextFrontVC]
+                if direction == .reverse { nextFront.view.frame = pvc.view.bounds; nextFront.view.layoutIfNeeded() }
+                vcs.append(makeBackside(for: direction == .forward ? cur : nextFront))
             }
-
-            isUserTransitioning = true
-            pendingReloadAfterTransition = false
+            isUserTransitioning = true; pendingReloadAfterTransition = false
             pvc.view.layer.speed = queuedTapTurns.isEmpty ? 1.65 : 2.35
-            pvc.setViewControllers(viewControllersToSet, direction: direction, animated: true) { [weak self, weak pvc] completed in
+            pvc.setViewControllers(vcs, direction: direction, animated: true) { [weak self, weak pvc] done in
                 guard let self else { return }
-                pvc?.view.layer.speed = 1.0
-                self.isUserTransitioning = false
-                if completed {
-                    if let next = crossedToNext {
-                        self.recordPreloadedSnapshot(preload: next, styleSignature: self.parent.styleSignature)
-                        self.parent.onNeedNextChapter()
-                    } else if let prev = crossedToPrev {
-                        self.recordPreloadedSnapshot(preload: prev, styleSignature: self.parent.styleSignature)
-                        self.parent.onNeedPreviousChapter()
-                    } else if let samePage = targetSameChapterPage {
-                        self.recordSnapshot(for: self.parent, page: samePage)
-                        self.parent.currentPage = samePage
-                    }
+                pvc?.view.layer.speed = 1.0; self.isUserTransitioning = false
+                if done {
+                    if let n = crossedNext { self.recordPreloaded(n); self.parent.onNeedNextChapter() }
+                    else if let p = crossedPrev { self.recordPreloaded(p); self.parent.onNeedPreviousChapter() }
+                    else if let sp = samePage { self.recordSnapshot(for: self.parent, page: sp); self.parent.currentPage = sp }
                 }
-
                 if !self.queuedTapTurns.isEmpty, let pvc {
                     let nextDir = self.queuedTapTurns.removeFirst()
                     DispatchQueue.main.async { [weak self, weak pvc] in
-                        guard let self, let pvc, !self.isUserTransitioning,
-                              let activeVC = pvc.viewControllers?.first as? NovelPageViewController else { return }
-                        self.performAnimatedTapTurn(direction: nextDir, from: activeVC)
+                        guard let self, let pvc, !self.isUserTransitioning, let active = pvc.viewControllers?.first as? NovelPageViewController else { return }
+                        self.performAnimatedTapTurn(direction: nextDir, from: active)
                     }
                     return
                 }
-
-                if self.pendingReloadAfterTransition, let pvc {
-                    self.pendingReloadAfterTransition = false
-                    let safePage = max(0, min(self.parent.currentPage, max(0, self.parent.slices.count - 1)))
-                    DispatchQueue.main.async { [weak self, weak pvc] in
-                        guard let self, let pvc, !self.isUserTransitioning else { return }
-                        if self.needsReload(pvc: pvc, parent: self.parent, safePage: safePage) {
-                            self.applyReload(pvc: pvc, safePage: safePage)
-                        }
-                    }
-                }
+                self.flushPendingReload(pvc)
             }
         }
 
-        private func makeBacksideVC(for frontVC: NovelPageViewController, targetChapterId: String? = nil) -> PageBacksideViewController {
-            PageBacksideViewController(
-                chapterId: targetChapterId ?? frontVC.chapterId,
-                pageIndex: frontVC.pageIndex,
-                sourceView: frontVC.view,
-                isDark: parent.isDark,
-                palette: parent.palette
-            )
-        }
-
-        func pageViewController(_ pageViewController: UIPageViewController, viewControllerBefore viewController: UIViewController) -> UIViewController? {
-            if let backVC = viewController as? PageBacksideViewController {
-                if backVC.chapterId == parent.chapterId, backVC.pageIndex >= 0, backVC.pageIndex < parent.slices.count {
-                    return makeVC(for: backVC.pageIndex)
-                }
-                if let prev = parent.prevPreload, backVC.chapterId == prev.detail.id, !prev.slices.isEmpty {
-                    let lastIdx = max(0, min(backVC.pageIndex, prev.slices.count - 1))
-                    return makeAdjacentVC(preload: prev, pageIndex: lastIdx)
-                }
-                if backVC.pageIndex < 0 && parent.hasPreviousChapter {
-                    return ChapterEdgeTransitionVC(direction: .previous, palette: parent.palette)
-                }
-                return nil
-            }
-            guard let vc = viewController as? NovelPageViewController else { return nil }
-            if pageViewController.isDoubleSided {
-                if vc.chapterId == parent.chapterId && vc.pageIndex > 0, let prevFront = makeVC(for: vc.pageIndex - 1) {
-                    prevFront.view.frame = vc.view.bounds
-                    prevFront.view.layoutIfNeeded()
-                    return makeBacksideVC(for: prevFront)
-                }
-                if vc.chapterId == parent.chapterId && vc.pageIndex == 0 && parent.hasPreviousChapter {
-                    if let prev = parent.prevPreload, !prev.slices.isEmpty,
-                       let prevLast = makeAdjacentVC(preload: prev, pageIndex: prev.slices.count - 1) {
-                        prevLast.view.frame = vc.view.bounds
-                        prevLast.view.layoutIfNeeded()
-                        return makeBacksideVC(for: prevLast, targetChapterId: prev.detail.id)
-                    }
-                    return PageBacksideViewController(chapterId: "__prev__", pageIndex: -1, sourceView: nil, isDark: parent.isDark, palette: parent.palette)
-                }
-                return nil
-            } else {
-                if vc.chapterId == parent.chapterId && vc.pageIndex > 0 {
-                    return makeVC(for: vc.pageIndex - 1)
-                }
-                if vc.chapterId == parent.chapterId && vc.pageIndex == 0 && parent.hasPreviousChapter {
-                    if let prev = parent.prevPreload, !prev.slices.isEmpty {
-                        return makeAdjacentVC(preload: prev, pageIndex: prev.slices.count - 1)
-                    }
-                    return ChapterEdgeTransitionVC(direction: .previous, palette: parent.palette)
-                }
-                return nil
+        private func flushPendingReload(_ pvc: UIPageViewController?) {
+            guard pendingReloadAfterTransition, let pvc else { return }
+            pendingReloadAfterTransition = false
+            let safePage = max(0, min(parent.currentPage, max(0, parent.slices.count - 1)))
+            DispatchQueue.main.async { [weak self, weak pvc] in
+                guard let self, let pvc, !self.isUserTransitioning, self.needsReload(pvc: pvc, parent: self.parent, safePage: safePage) else { return }
+                self.applyReload(pvc: pvc, safePage: safePage)
             }
         }
 
-        func pageViewController(_ pageViewController: UIPageViewController, viewControllerAfter viewController: UIViewController) -> UIViewController? {
-            if let backVC = viewController as? PageBacksideViewController {
-                if backVC.chapterId == parent.chapterId {
-                    let nextIdx = backVC.pageIndex + 1
-                    if nextIdx >= 0 && nextIdx < parent.slices.count {
-                        return makeVC(for: nextIdx)
+        private func makeBackside(for front: NovelPageViewController, targetId: String? = nil) -> PageBacksideViewController {
+            PageBacksideViewController(chapterId: targetId ?? front.chapterId, pageIndex: front.pageIndex, sourceView: front.view, isDark: parent.isDark)
+        }
+
+        func pageViewController(_ pvc: UIPageViewController, viewControllerBefore vc: UIViewController) -> UIViewController? {
+            if let back = vc as? PageBacksideViewController {
+                if back.chapterId == parent.chapterId, back.pageIndex >= 0, back.pageIndex < parent.slices.count { return makeVC(for: back.pageIndex) }
+                if let prev = parent.prevPreload, back.chapterId == prev.detail.id, !prev.slices.isEmpty { return makeAdjacentVC(prev, pageIndex: max(0, min(back.pageIndex, prev.slices.count - 1))) }
+                return (back.pageIndex < 0 && parent.hasPreviousChapter) ? ChapterEdgeTransitionVC(isPrev: true, palette: parent.palette) : nil
+            }
+            guard let cur = vc as? NovelPageViewController, cur.chapterId == parent.chapterId else { return nil }
+            if pvc.isDoubleSided {
+                if cur.pageIndex > 0, let pf = makeVC(for: cur.pageIndex - 1) { pf.view.frame = cur.view.bounds; pf.view.layoutIfNeeded(); return makeBackside(for: pf) }
+                if cur.pageIndex == 0 && parent.hasPreviousChapter {
+                    if let prev = parent.prevPreload, !prev.slices.isEmpty, let pl = makeAdjacentVC(prev, pageIndex: prev.slices.count - 1) {
+                        pl.view.frame = cur.view.bounds; pl.view.layoutIfNeeded(); return makeBackside(for: pl, targetId: prev.detail.id)
                     }
-                    if parent.hasNextChapter {
-                        if let next = parent.nextPreload, !next.slices.isEmpty {
-                            return makeAdjacentVC(preload: next, pageIndex: 0)
-                        }
-                        return ChapterEdgeTransitionVC(direction: .next, palette: parent.palette)
-                    }
+                    return PageBacksideViewController(chapterId: "__prev__", pageIndex: -1, sourceView: nil, isDark: parent.isDark)
                 }
                 return nil
             }
-            guard let vc = viewController as? NovelPageViewController else { return nil }
-            if pageViewController.isDoubleSided {
-                if vc.chapterId == parent.chapterId && (vc.pageIndex + 1 < parent.slices.count || parent.hasNextChapter) {
-                    return makeBacksideVC(for: vc)
-                }
-                return nil
-            } else {
-                if vc.chapterId == parent.chapterId && vc.pageIndex + 1 < parent.slices.count {
-                    return makeVC(for: vc.pageIndex + 1)
-                }
-                if vc.chapterId == parent.chapterId && parent.hasNextChapter {
-                    if let next = parent.nextPreload, !next.slices.isEmpty {
-                        return makeAdjacentVC(preload: next, pageIndex: 0)
-                    }
-                    return ChapterEdgeTransitionVC(direction: .next, palette: parent.palette)
-                }
-                return nil
+            if cur.pageIndex > 0 { return makeVC(for: cur.pageIndex - 1) }
+            guard cur.pageIndex == 0 && parent.hasPreviousChapter else { return nil }
+            if let prev = parent.prevPreload, !prev.slices.isEmpty { return makeAdjacentVC(prev, pageIndex: prev.slices.count - 1) }
+            return ChapterEdgeTransitionVC(isPrev: true, palette: parent.palette)
+        }
+
+        func pageViewController(_ pvc: UIPageViewController, viewControllerAfter vc: UIViewController) -> UIViewController? {
+            if let back = vc as? PageBacksideViewController, back.chapterId == parent.chapterId {
+                let ni = back.pageIndex + 1
+                if ni >= 0 && ni < parent.slices.count { return makeVC(for: ni) }
+                guard parent.hasNextChapter else { return nil }
+                if let next = parent.nextPreload, !next.slices.isEmpty { return makeAdjacentVC(next, pageIndex: 0) }
+                return ChapterEdgeTransitionVC(isPrev: false, palette: parent.palette)
             }
+            guard let cur = vc as? NovelPageViewController, cur.chapterId == parent.chapterId else { return nil }
+            if pvc.isDoubleSided {
+                return (cur.pageIndex + 1 < parent.slices.count || parent.hasNextChapter) ? makeBackside(for: cur) : nil
+            }
+            if cur.pageIndex + 1 < parent.slices.count { return makeVC(for: cur.pageIndex + 1) }
+            guard parent.hasNextChapter else { return nil }
+            if let next = parent.nextPreload, !next.slices.isEmpty { return makeAdjacentVC(next, pageIndex: 0) }
+            return ChapterEdgeTransitionVC(isPrev: false, palette: parent.palette)
         }
 
-        func pageViewController(_ pageViewController: UIPageViewController, willTransitionTo pendingViewControllers: [UIViewController]) {
-            isUserTransitioning = true
-        }
+        func pageViewController(_ pvc: UIPageViewController, willTransitionTo pendingViewControllers: [UIViewController]) { isUserTransitioning = true }
 
-        func pageViewController(_ pageViewController: UIPageViewController, didFinishAnimating finished: Bool, previousViewControllers: [UIViewController], transitionCompleted completed: Bool) {
+        func pageViewController(_ pvc: UIPageViewController, didFinishAnimating finished: Bool, previousViewControllers: [UIViewController], transitionCompleted completed: Bool) {
             isUserTransitioning = false
             if completed {
-                if let currentVC = pageViewController.viewControllers?.first as? NovelPageViewController {
-                    if let next = parent.nextPreload, currentVC.chapterId == next.detail.id {
-                        pendingReloadAfterTransition = false
-                        recordPreloadedSnapshot(preload: next, styleSignature: parent.styleSignature)
-                        parent.onNeedNextChapter()
-                        return
-                    }
-                    if let prev = parent.prevPreload, currentVC.chapterId == prev.detail.id {
-                        pendingReloadAfterTransition = false
-                        recordPreloadedSnapshot(preload: prev, styleSignature: parent.styleSignature)
-                        parent.onNeedPreviousChapter()
-                        return
-                    }
-                    parent.currentPage = currentVC.pageIndex
-                    recordSnapshot(for: parent, page: currentVC.pageIndex)
-                } else if let edgeVC = pageViewController.viewControllers?.first as? ChapterEdgeTransitionVC {
+                if let cur = pvc.viewControllers?.first as? NovelPageViewController {
+                    if let next = parent.nextPreload, cur.chapterId == next.detail.id { pendingReloadAfterTransition = false; recordPreloaded(next); parent.onNeedNextChapter(); return }
+                    if let prev = parent.prevPreload, cur.chapterId == prev.detail.id { pendingReloadAfterTransition = false; recordPreloaded(prev); parent.onNeedPreviousChapter(); return }
+                    parent.currentPage = cur.pageIndex; recordSnapshot(for: parent, page: cur.pageIndex)
+                } else if let edge = pvc.viewControllers?.first as? ChapterEdgeTransitionVC {
                     pendingReloadAfterTransition = false
-                    DispatchQueue.main.async {
-                        switch edgeVC.direction {
-                        case .previous:
-                            self.parent.onNeedPreviousChapter()
-                        case .next:
-                            self.parent.onNeedNextChapter()
-                        }
-                    }
+                    DispatchQueue.main.async { edge.isPrev ? self.parent.onNeedPreviousChapter() : self.parent.onNeedNextChapter() }
                     return
                 }
             }
-            if pendingReloadAfterTransition {
-                pendingReloadAfterTransition = false
-                let safePage = max(0, min(parent.currentPage, max(0, parent.slices.count - 1)))
-                DispatchQueue.main.async { [weak self, weak pageViewController] in
-                    guard let self, let pvc = pageViewController, !self.isUserTransitioning else { return }
-                    if self.needsReload(pvc: pvc, parent: self.parent, safePage: safePage) {
-                        self.applyReload(pvc: pvc, safePage: safePage)
-                    }
-                }
-            }
+            flushPendingReload(pvc)
         }
     }
 }
 
 private final class PageBacksideViewController: UIViewController {
-    let chapterId: String
-    let pageIndex: Int
-    private let snapshotImage: UIImage?
-    private let backColor: UIColor
+    let chapterId: String; let pageIndex: Int
+    private let snapshot: UIImage?; private let backColor: UIColor
 
-    init(chapterId: String, pageIndex: Int, sourceView: UIView?, isDark: Bool, palette: AntigravityPalette) {
-        self.chapterId = chapterId
-        self.pageIndex = pageIndex
+    init(chapterId: String, pageIndex: Int, sourceView: UIView?, isDark: Bool) {
+        self.chapterId = chapterId; self.pageIndex = pageIndex
         self.backColor = isDark ? UIColor(hex: 0x161617) : UIColor(hex: 0xEFEFF2)
-        if let sourceView, sourceView.bounds.width > 0, sourceView.bounds.height > 0 {
-            let format = UIGraphicsImageRendererFormat()
-            format.scale = 1.0
-            format.opaque = true
-            let renderer = UIGraphicsImageRenderer(bounds: sourceView.bounds, format: format)
-            self.snapshotImage = renderer.image { ctx in
-                sourceView.layer.render(in: ctx.cgContext)
-            }
-        } else {
-            self.snapshotImage = nil
-        }
+        if let v = sourceView, v.bounds.width > 0, v.bounds.height > 0 {
+            let fmt = UIGraphicsImageRendererFormat(); fmt.scale = 1.0; fmt.opaque = true
+            self.snapshot = UIGraphicsImageRenderer(bounds: v.bounds, format: fmt).image { v.layer.render(in: $0.cgContext) }
+        } else { self.snapshot = nil }
         super.init(nibName: nil, bundle: nil)
     }
 
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
 
     override func viewDidLoad() {
-        super.viewDidLoad()
-        view.backgroundColor = backColor
-        if let snapshotImage {
-            let iv = UIImageView(image: snapshotImage)
-            iv.frame = view.bounds
-            iv.autoresizingMask = [.flexibleWidth, .flexibleHeight]
-            iv.contentMode = .scaleToFill
-            iv.transform = CGAffineTransform(scaleX: -1, y: 1)
-            iv.alpha = 0.14
+        super.viewDidLoad(); view.backgroundColor = backColor
+        if let snapshot {
+            let iv = UIImageView(image: snapshot)
+            iv.frame = view.bounds; iv.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+            iv.contentMode = .scaleToFill; iv.transform = CGAffineTransform(scaleX: -1, y: 1); iv.alpha = 0.14
             view.addSubview(iv)
         }
     }
 }
 
 private final class ChapterEdgeTransitionVC: UIViewController {
-    enum Direction {
-        case previous
-        case next
-    }
-
-    let direction: Direction
-    private let palette: AntigravityPalette
-
-    init(direction: Direction, palette: AntigravityPalette) {
-        self.direction = direction
-        self.palette = palette
-        super.init(nibName: nil, bundle: nil)
-    }
-
+    let isPrev: Bool; private let palette: AntigravityPalette
+    init(isPrev: Bool, palette: AntigravityPalette) { self.isPrev = isPrev; self.palette = palette; super.init(nibName: nil, bundle: nil) }
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
 
     override func viewDidLoad() {
-        super.viewDidLoad()
-        view.backgroundColor = palette.uiBgCanvas
-        let label = UILabel()
-        label.text = direction == .previous ? "正在切换上一章..." : "正在切换下一章..."
-        label.textColor = palette.uiTextSecondary
-        label.font = .systemFont(ofSize: 15, weight: .medium)
-        label.translatesAutoresizingMaskIntoConstraints = false
-        view.addSubview(label)
-        NSLayoutConstraint.activate([
-            label.centerXAnchor.constraint(equalTo: view.centerXAnchor),
-            label.centerYAnchor.constraint(equalTo: view.centerYAnchor),
-        ])
+        super.viewDidLoad(); view.backgroundColor = palette.uiBgCanvas
+        let lbl = UILabel()
+        lbl.text = isPrev ? "正在切换上一章..." : "正在切换下一章..."
+        lbl.textColor = palette.uiTextSecondary; lbl.font = .systemFont(ofSize: 15, weight: .medium)
+        lbl.translatesAutoresizingMaskIntoConstraints = false; view.addSubview(lbl)
+        NSLayoutConstraint.activate([lbl.centerXAnchor.constraint(equalTo: view.centerXAnchor), lbl.centerYAnchor.constraint(equalTo: view.centerYAnchor)])
     }
 }

@@ -1,16 +1,14 @@
-"""小说正文文件变更监听（带防抖），用于实时通知 iOS 阅读器刷新。"""
+"""小说正文文件变更监听（按项目防抖合并），用于实时通知 iOS 阅读器刷新。"""
 
 from __future__ import annotations
 
 import asyncio
 import threading
-import time
 from pathlib import Path
 from typing import Awaitable, Callable
 
 from watchdog.events import FileSystemEvent, FileSystemEventHandler
 from watchdog.observers import Observer
-
 
 ChapterChangeCallback = Callable[[str, str], Awaitable[None]]
 
@@ -29,77 +27,51 @@ class _TxtDebounceHandler(FileSystemEventHandler):
         self.loop = loop
         self.callback = callback
         self.debounce_sec = debounce_sec
-        # 按项目级合并防抖：批量导入数千章时仅合并触发一次刷新广播，杜绝广播风暴
         self._timers: dict[str, threading.Timer] = {}
-        self._latest_chapter: dict[str, str] = {}
+        self._latest: dict[str, str] = {}
         self._lock = threading.Lock()
 
-    def _extract_project_and_chapter(self, path_str: str) -> tuple[str, str] | None:
+    def _schedule(self, path_str: str) -> None:
         p = Path(path_str).resolve()
         if p.suffix.lower() != ".txt":
-            return None
-        try:
-            rel = p.relative_to(self.novels_root)
-        except ValueError:
-            return None
-        parts = rel.parts
-        if len(parts) < 2:
-            return None
-        project_id = parts[0]
-        if project_id.startswith(".") or project_id in self.ignored_dirs:
-            return None
-        if any(part.startswith(".") for part in parts[1:]):
-            return None
-        chapter_id = Path(*parts[1:]).as_posix()
-        return project_id, chapter_id
-
-    def _schedule(self, path_str: str) -> None:
-        extracted = self._extract_project_and_chapter(path_str)
-        if not extracted:
             return
-        project_id, chapter_id = extracted
+        try:
+            parts = p.relative_to(self.novels_root).parts
+        except ValueError:
+            return
+        if len(parts) < 2 or parts[0].startswith(".") or parts[0] in self.ignored_dirs:
+            return
+        if any(part.startswith(".") for part in parts[1:]):
+            return
+        project_id, chapter_id = parts[0], Path(*parts[1:]).as_posix()
 
         def fire() -> None:
             with self._lock:
                 self._timers.pop(project_id, None)
-                latest_ch = self._latest_chapter.pop(project_id, chapter_id)
-            asyncio.run_coroutine_threadsafe(self.callback(project_id, latest_ch), self.loop)
+                ch = self._latest.pop(project_id, chapter_id)
+            asyncio.run_coroutine_threadsafe(self.callback(project_id, ch), self.loop)
 
         with self._lock:
-            self._latest_chapter[project_id] = chapter_id
-            old = self._timers.pop(project_id, None)
-            if old:
+            self._latest[project_id] = chapter_id
+            if old := self._timers.pop(project_id, None):
                 old.cancel()
-            timer = threading.Timer(self.debounce_sec, fire)
-            timer.daemon = True
-            self._timers[project_id] = timer
-            timer.start()
+            t = threading.Timer(self.debounce_sec, fire)
+            t.daemon = True
+            self._timers[project_id] = t
+            t.start()
 
-    def on_modified(self, event: FileSystemEvent) -> None:
-        if not event.is_directory:
-            self._schedule(event.src_path)
-
-    def on_created(self, event: FileSystemEvent) -> None:
-        if not event.is_directory:
-            self._schedule(event.src_path)
-
-    def on_moved(self, event: FileSystemEvent) -> None:
-        if not event.is_directory:
-            dest = getattr(event, "dest_path", "")
-            if dest:
-                self._schedule(dest)
+    def on_any_event(self, event: FileSystemEvent) -> None:
+        if event.is_directory or event.event_type not in ("modified", "created", "moved"):
+            return
+        target = getattr(event, "dest_path", "") if event.event_type == "moved" else event.src_path
+        if target:
+            self._schedule(target)
 
 
 class NovelFileWatcher:
     """封装 watchdog Observer 生命周期。"""
 
-    def __init__(
-        self,
-        novels_root: Path,
-        ignored_dirs: set[str],
-        loop: asyncio.AbstractEventLoop,
-        callback: ChapterChangeCallback,
-    ) -> None:
+    def __init__(self, novels_root: Path, ignored_dirs: set[str], loop: asyncio.AbstractEventLoop, callback: ChapterChangeCallback) -> None:
         self.novels_root = novels_root
         self.handler = _TxtDebounceHandler(novels_root, ignored_dirs, loop, callback)
         self.observer = Observer()

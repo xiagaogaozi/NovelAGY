@@ -1,5 +1,25 @@
 import Foundation
 
+// MARK: - 共享编解码器（统一消除冗余 snake_case CodingKeys）
+
+extension JSONDecoder {
+    static let snakeCase: JSONDecoder = {
+        let d = JSONDecoder()
+        d.keyDecodingStrategy = .convertFromSnakeCase
+        return d
+    }()
+}
+
+extension JSONEncoder {
+    static let snakeCase: JSONEncoder = {
+        let e = JSONEncoder()
+        e.keyEncodingStrategy = .convertToSnakeCase
+        return e
+    }()
+}
+
+// MARK: - 连接配对与核心业务模型
+
 struct ServerPairing: Codable, Equatable {
     let host: String
     let port: Int
@@ -14,162 +34,84 @@ struct ServerPairing: Codable, Equatable {
     }
 
     init(host: String, port: Int, token: String, name: String, scheme: String? = nil, basePath: String? = nil) {
-        self.host = host
-        self.port = port
-        self.token = token
-        self.name = name
-        self.scheme = scheme
-        self.basePath = basePath
+        self.host = host; self.port = port; self.token = token
+        self.name = name; self.scheme = scheme; self.basePath = basePath
     }
 
-    var effectiveScheme: String {
-        let s = (scheme ?? "http").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        return s == "https" ? "https" : "http"
-    }
-
-    var wsScheme: String {
-        effectiveScheme == "https" ? "wss" : "ws"
-    }
+    var effectiveScheme: String { (scheme ?? "http").trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "https" ? "https" : "http" }
+    var wsScheme: String { effectiveScheme == "https" ? "wss" : "ws" }
 
     var normalizedBasePath: String {
         var raw = (basePath ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         while raw.hasSuffix("/") { raw.removeLast() }
-        if raw.isEmpty { return "" }
-        return raw.hasPrefix("/") ? raw : "/\(raw)"
+        return raw.isEmpty ? "" : (raw.hasPrefix("/") ? raw : "/\(raw)")
     }
 
     private var portSuffix: String {
-        if (effectiveScheme == "https" && port == 443) || (effectiveScheme == "http" && port == 80) {
-            return ""
-        }
-        return ":\(port)"
+        ((effectiveScheme == "https" && port == 443) || (effectiveScheme == "http" && port == 80)) ? "" : ":\(port)"
     }
 
-    var baseURLString: String {
-        "\(effectiveScheme)://\(host)\(portSuffix)\(normalizedBasePath)"
-    }
+    var baseURLString: String { "\(effectiveScheme)://\(host)\(portSuffix)\(normalizedBasePath)" }
+    var displayAddress: String { "\(host)\(portSuffix)\(normalizedBasePath)" }
 
     func wsURLString(token: String) -> String {
-        let encodedToken = token.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? token
-        return "\(wsScheme)://\(host)\(portSuffix)\(normalizedBasePath)/ws?token=\(encodedToken)"
-    }
-
-    var displayAddress: String {
-        "\(host)\(portSuffix)\(normalizedBasePath)"
+        let enc = token.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? token
+        return "\(wsScheme)://\(host)\(portSuffix)\(normalizedBasePath)/ws?token=\(enc)"
     }
 }
 
 struct NovelProject: Codable, Identifiable, Hashable {
-    let id: String
-    let name: String
+    let id, name: String
     let chapterCount: Int
-    let hasLoreDir: Bool
-    let hasStyleDir: Bool
+    let hasLoreDir, hasStyleDir: Bool
     let updatedAt: Double
-
-    enum CodingKeys: String, CodingKey {
-        case id, name
-        case chapterCount = "chapter_count"
-        case hasLoreDir = "has_lore_dir"
-        case hasStyleDir = "has_style_dir"
-        case updatedAt = "updated_at"
-    }
 }
 
 struct ChapterSummary: Codable, Identifiable, Hashable {
-    let id: String
-    let title: String
-    let relPath: String
+    let id, title, relPath: String
     let charCount: Int
     let updatedAt: Double
-
-    enum CodingKeys: String, CodingKey {
-        case id, title
-        case relPath = "rel_path"
-        case charCount = "char_count"
-        case updatedAt = "updated_at"
-    }
 }
 
 struct ChapterDetail: Codable, Identifiable, Hashable {
-    let id: String
-    let title: String
-    let relPath: String
+    let id, title, relPath: String
     let charCount: Int
     let updatedAt: Double
     let content: String
-
-    enum CodingKeys: String, CodingKey {
-        case id, title, content
-        case relPath = "rel_path"
-        case charCount = "char_count"
-        case updatedAt = "updated_at"
-    }
 }
 
 struct ConversationSummary: Codable, Identifiable, Hashable {
     let id: String
     var title: String
     let agyConversationId: String?
-    let createdAt: Double
-    let updatedAt: Double
+    let createdAt, updatedAt: Double
     let messageCount: Int
-
-    enum CodingKeys: String, CodingKey {
-        case id, title
-        case agyConversationId = "agy_conversation_id"
-        case createdAt = "created_at"
-        case updatedAt = "updated_at"
-        case messageCount = "message_count"
-    }
 }
 
 struct ExcerptContext: Codable, Hashable {
-    let chapterId: String
-    let chapterTitle: String
-    let selectedText: String
-    let contextBefore: String
-    let contextAfter: String
-    let instruction: String
-
-    enum CodingKeys: String, CodingKey {
-        case chapterId = "chapter_id"
-        case chapterTitle = "chapter_title"
-        case selectedText = "selected_text"
-        case contextBefore = "context_before"
-        case contextAfter = "context_after"
-        case instruction
-    }
+    let chapterId, chapterTitle, selectedText, contextBefore, contextAfter, instruction: String
 }
 
 struct ToolCallItem: Codable, Identifiable, Hashable {
-    let id: String
-    let name: String
+    let id, name: String
     var argsSummary: String
-    var isCompleted: Bool
-    var isSuccess: Bool
+    var isCompleted, isSuccess: Bool
 
     init(id: String, name: String, argsSummary: String = "", isCompleted: Bool = false, isSuccess: Bool = true) {
         self.id = id.isEmpty ? UUID().uuidString : id
-        self.name = name
-        self.argsSummary = argsSummary
-        self.isCompleted = isCompleted
-        self.isSuccess = isSuccess
+        self.name = name; self.argsSummary = argsSummary
+        self.isCompleted = isCompleted; self.isSuccess = isSuccess
     }
 }
 
 struct SubagentTaskItem: Codable, Identifiable, Hashable {
     let id: String
-    var role: String
-    var summary: String
-    var status: String // "running" | "completed" | "failed"
+    var role, summary, status: String
 }
 
 struct ChatMessageItem: Identifiable, Hashable {
-    let id: String
-    let role: String // "user" | "assistant"
-    var text: String
-    var thought: String
+    let id, role: String
+    var text, thought: String
     var toolCalls: [ToolCallItem]
     var subagents: [SubagentTaskItem]
     var excerptContext: ExcerptContext?
@@ -178,24 +120,13 @@ struct ChatMessageItem: Identifiable, Hashable {
     let timestamp: Double
 }
 
-struct AGYModelOption: Codable, Identifiable, Hashable {
-    let id: String
-    let name: String
-}
+struct AGYModelOption: Codable, Identifiable, Hashable { let id, name: String }
 
 struct UploadedAttachment: Codable, Identifiable, Hashable {
     var id: String { path }
-    let filename: String
-    let originalName: String
-    let path: String
+    let filename, originalName, path: String
     let size: Int
     let extractedPaths: [String]?
-
-    enum CodingKeys: String, CodingKey {
-        case filename, path, size
-        case originalName = "original_name"
-        case extractedPaths = "extracted_paths"
-    }
 }
 
 struct RewriteDraft: Identifiable, Equatable {
@@ -205,9 +136,7 @@ struct RewriteDraft: Identifiable, Equatable {
 }
 
 struct BookmarkItem: Codable, Identifiable, Hashable {
-    let id: String
-    let chapterId: String
-    let chapterTitle: String
+    let id, chapterId, chapterTitle: String
     let charOffset: Int
     let excerpt: String
     let createdAt: Double
@@ -215,27 +144,14 @@ struct BookmarkItem: Codable, Identifiable, Hashable {
 
 struct SearchResultItem: Codable, Identifiable, Hashable {
     var id: String { "\(chapterId)#\(offset)" }
-    let chapterId: String
-    let chapterTitle: String
-    let offset: Int
-    let length: Int
+    let chapterId, chapterTitle: String
+    let offset, length: Int
     let snippet: String
-
-    enum CodingKeys: String, CodingKey {
-        case offset, length, snippet
-        case chapterId = "chapter_id"
-        case chapterTitle = "chapter_title"
-    }
 }
 
 struct GlobalReplaceResult: Codable {
     let replacedCount: Int
     let modifiedChapters: [String]
-
-    enum CodingKeys: String, CodingKey {
-        case replacedCount = "replaced_count"
-        case modifiedChapters = "modified_chapters"
-    }
 }
 
 struct SavedReadingPosition: Equatable {
@@ -246,14 +162,9 @@ struct SavedReadingPosition: Equatable {
 struct ImportedBookResponse: Codable {
     let project: NovelProject
     let importedChapters: Int
-
-    enum CodingKeys: String, CodingKey {
-        case project
-        case importedChapters = "imported_chapters"
-    }
 }
 
-// MARK: - 朗读引擎配置模型（支持系统离线语音 / Fish Studio 官方 / 自建 Fish Speech）
+// MARK: - 朗读引擎配置模型（系统语音 / Fish 官方 / 自建接口 / 离线配音）
 
 enum TTSProviderMode: String, Codable, CaseIterable, Identifiable {
     case systemOffline = "system_offline"
@@ -262,7 +173,6 @@ enum TTSProviderMode: String, Codable, CaseIterable, Identifiable {
     case offlineAudiobook = "offline_audiobook"
 
     var id: String { rawValue }
-
     var displayName: String {
         switch self {
         case .systemOffline: return "系统语音"
@@ -275,260 +185,125 @@ enum TTSProviderMode: String, Codable, CaseIterable, Identifiable {
 
 struct TTSVoicePreset: Codable, Identifiable, Hashable {
     let id: String
-    var name: String
-    var referenceId: String
-    var model: String
+    var name, referenceId, model: String
 
     init(id: String = UUID().uuidString, name: String, referenceId: String, model: String = "s3-pro") {
-        self.id = id
-        self.name = name
-        self.referenceId = referenceId
-        self.model = model
+        self.id = id; self.name = name; self.referenceId = referenceId; self.model = model
     }
 }
 
 struct TTSConfig: Codable, Equatable {
     var mode: TTSProviderMode
-    var systemVoiceIdentifier: String
-    var officialBaseURL: String
-    var selfHostedBaseURL: String
-    var officialModel: String
-    var referenceId: String
-    var selfHostedReferenceId: String
-    var format: String
-    var speed: Double
-    var volume: Double
+    var systemVoiceIdentifier, officialBaseURL, selfHostedBaseURL, officialModel: String
+    var referenceId, selfHostedReferenceId, format: String
+    var speed, volume: Double
     var normalizeLoudness: Bool
-    var temperature: Double
-    var topP: Double
-    var presets: [TTSVoicePreset]
-    var selfHostedPresets: [TTSVoicePreset]
+    var temperature, topP: Double
+    var presets, selfHostedPresets: [TTSVoicePreset]
 
-    static let defaultModels: [String] = ["s3-pro-free", "s3-pro", "s2-pro", "s1", "speech-1.6"]
-
+    static let defaultModels = ["s3-pro-free", "s3-pro", "s2-pro", "s1", "speech-1.6"]
     static let `default` = TTSConfig(
-        mode: .systemOffline,
-        systemVoiceIdentifier: "",
-        officialBaseURL: "https://api.fish.audio",
-        selfHostedBaseURL: "",
-        officialModel: "s3-pro",
-        referenceId: "",
-        selfHostedReferenceId: "",
-        format: "mp3",
-        speed: 1.0,
-        volume: 0.0,
-        normalizeLoudness: true,
-        temperature: 0.7,
-        topP: 0.7,
-        presets: [],
-        selfHostedPresets: []
+        mode: .systemOffline, systemVoiceIdentifier: "", officialBaseURL: "https://api.fish.audio",
+        selfHostedBaseURL: "", officialModel: "s3-pro", referenceId: "", selfHostedReferenceId: "",
+        format: "mp3", speed: 1.0, volume: 0.0, normalizeLoudness: true, temperature: 0.7, topP: 0.7,
+        presets: [], selfHostedPresets: []
     )
 
     init(
-        mode: TTSProviderMode,
-        systemVoiceIdentifier: String,
-        officialBaseURL: String,
-        selfHostedBaseURL: String,
-        officialModel: String,
-        referenceId: String,
-        selfHostedReferenceId: String = "",
-        format: String,
-        speed: Double,
-        volume: Double,
-        normalizeLoudness: Bool,
-        temperature: Double,
-        topP: Double,
-        presets: [TTSVoicePreset],
-        selfHostedPresets: [TTSVoicePreset] = []
+        mode: TTSProviderMode, systemVoiceIdentifier: String, officialBaseURL: String, selfHostedBaseURL: String,
+        officialModel: String, referenceId: String, selfHostedReferenceId: String = "", format: String,
+        speed: Double, volume: Double, normalizeLoudness: Bool, temperature: Double, topP: Double,
+        presets: [TTSVoicePreset], selfHostedPresets: [TTSVoicePreset] = []
     ) {
-        self.mode = mode
-        self.systemVoiceIdentifier = systemVoiceIdentifier
-        self.officialBaseURL = officialBaseURL
-        self.selfHostedBaseURL = selfHostedBaseURL
-        self.officialModel = officialModel
-        self.referenceId = referenceId
-        self.selfHostedReferenceId = selfHostedReferenceId
-        self.format = format
-        self.speed = speed
-        self.volume = volume
-        self.normalizeLoudness = normalizeLoudness
-        self.temperature = temperature
-        self.topP = topP
-        self.presets = presets
-        self.selfHostedPresets = selfHostedPresets
+        self.mode = mode; self.systemVoiceIdentifier = systemVoiceIdentifier
+        self.officialBaseURL = officialBaseURL; self.selfHostedBaseURL = selfHostedBaseURL
+        self.officialModel = officialModel; self.referenceId = referenceId
+        self.selfHostedReferenceId = selfHostedReferenceId; self.format = format
+        self.speed = speed; self.volume = volume; self.normalizeLoudness = normalizeLoudness
+        self.temperature = temperature; self.topP = topP
+        self.presets = presets; self.selfHostedPresets = selfHostedPresets
     }
 
     init(from decoder: Decoder) throws {
-        let c = try decoder.container(keyedBy: CodingKeys.self)
-        let def = TTSConfig.default
-        self.mode = (try? c.decode(TTSProviderMode.self, forKey: .mode)) ?? def.mode
-        self.systemVoiceIdentifier = (try? c.decode(String.self, forKey: .systemVoiceIdentifier)) ?? def.systemVoiceIdentifier
-        self.officialBaseURL = (try? c.decode(String.self, forKey: .officialBaseURL)) ?? def.officialBaseURL
-        self.selfHostedBaseURL = (try? c.decode(String.self, forKey: .selfHostedBaseURL)) ?? def.selfHostedBaseURL
-        self.officialModel = (try? c.decode(String.self, forKey: .officialModel)) ?? def.officialModel
-        self.referenceId = (try? c.decode(String.self, forKey: .referenceId)) ?? def.referenceId
-        self.selfHostedReferenceId = (try? c.decodeIfPresent(String.self, forKey: .selfHostedReferenceId)) ?? def.selfHostedReferenceId
-        self.format = (try? c.decode(String.self, forKey: .format)) ?? def.format
-        self.speed = (try? c.decode(Double.self, forKey: .speed)) ?? def.speed
-        self.volume = (try? c.decode(Double.self, forKey: .volume)) ?? def.volume
-        self.normalizeLoudness = (try? c.decode(Bool.self, forKey: .normalizeLoudness)) ?? def.normalizeLoudness
-        self.temperature = (try? c.decode(Double.self, forKey: .temperature)) ?? def.temperature
-        self.topP = (try? c.decode(Double.self, forKey: .topP)) ?? def.topP
-        self.presets = (try? c.decode([TTSVoicePreset].self, forKey: .presets)) ?? def.presets
-        self.selfHostedPresets = (try? c.decodeIfPresent([TTSVoicePreset].self, forKey: .selfHostedPresets)) ?? def.selfHostedPresets
+        let c = try decoder.container(keyedBy: CodingKeys.self), d = Self.default
+        mode = (try? c.decode(TTSProviderMode.self, forKey: .mode)) ?? d.mode
+        systemVoiceIdentifier = (try? c.decode(String.self, forKey: .systemVoiceIdentifier)) ?? d.systemVoiceIdentifier
+        officialBaseURL = (try? c.decode(String.self, forKey: .officialBaseURL)) ?? d.officialBaseURL
+        selfHostedBaseURL = (try? c.decode(String.self, forKey: .selfHostedBaseURL)) ?? d.selfHostedBaseURL
+        officialModel = (try? c.decode(String.self, forKey: .officialModel)) ?? d.officialModel
+        referenceId = (try? c.decode(String.self, forKey: .referenceId)) ?? d.referenceId
+        selfHostedReferenceId = (try? c.decodeIfPresent(String.self, forKey: .selfHostedReferenceId)) ?? d.selfHostedReferenceId
+        format = (try? c.decode(String.self, forKey: .format)) ?? d.format
+        speed = (try? c.decode(Double.self, forKey: .speed)) ?? d.speed
+        volume = (try? c.decode(Double.self, forKey: .volume)) ?? d.volume
+        normalizeLoudness = (try? c.decode(Bool.self, forKey: .normalizeLoudness)) ?? d.normalizeLoudness
+        temperature = (try? c.decode(Double.self, forKey: .temperature)) ?? d.temperature
+        topP = (try? c.decode(Double.self, forKey: .topP)) ?? d.topP
+        presets = (try? c.decode([TTSVoicePreset].self, forKey: .presets)) ?? d.presets
+        selfHostedPresets = (try? c.decodeIfPresent([TTSVoicePreset].self, forKey: .selfHostedPresets)) ?? d.selfHostedPresets
     }
 
-    /// 按当前模式分流：Fish 官方与自建接口各自独立存储当前音色 ID 与预设列表
     var activeReferenceId: String {
         get { mode == .fishSelfHosted ? selfHostedReferenceId : referenceId }
-        set {
-            if mode == .fishSelfHosted {
-                selfHostedReferenceId = newValue
-            } else {
-                referenceId = newValue
-            }
-        }
+        set { if mode == .fishSelfHosted { selfHostedReferenceId = newValue } else { referenceId = newValue } }
     }
 
     var activePresets: [TTSVoicePreset] {
         get { mode == .fishSelfHosted ? selfHostedPresets : presets }
-        set {
-            if mode == .fishSelfHosted {
-                selfHostedPresets = newValue
-            } else {
-                presets = newValue
-            }
-        }
+        set { if mode == .fishSelfHosted { selfHostedPresets = newValue } else { presets = newValue } }
     }
 
     var activeEndpointURL: URL? {
-        let raw = (mode == .fishOfficial ? officialBaseURL : selfHostedBaseURL)
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !raw.isEmpty else { return nil }
-        var trimmed = raw
-        while trimmed.hasSuffix("/") {
-            trimmed.removeLast()
-        }
-        let lower = trimmed.lowercased()
-        if lower.hasSuffix("/v1/tts") {
-            return URL(string: trimmed)
-        }
-        if lower.hasSuffix("/v1") {
-            return URL(string: trimmed + "/tts")
-        }
-        return URL(string: trimmed + "/v1/tts")
+        var base = (mode == .fishOfficial ? officialBaseURL : selfHostedBaseURL).trimmingCharacters(in: .whitespacesAndNewlines)
+        while base.hasSuffix("/") { base.removeLast() }
+        guard !base.isEmpty else { return nil }
+        let low = base.lowercased()
+        return URL(string: low.hasSuffix("/v1/tts") ? base : (low.hasSuffix("/v1") ? "\(base)/tts" : "\(base)/v1/tts"))
     }
 
     var activeReferencesListURL: URL? {
-        let raw = officialBaseURL.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !raw.isEmpty else { return nil }
-        var base = raw
-        while base.hasSuffix("/") {
-            base.removeLast()
-        }
-        if base.lowercased().hasSuffix("/v1/tts") {
-            base = String(base.dropLast("/v1/tts".count))
-        } else if base.lowercased().hasSuffix("/v1") {
-            base = String(base.dropLast("/v1".count))
-        }
-        return URL(string: base + "/model?self=true&page_size=50")
+        var base = officialBaseURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        while base.hasSuffix("/") { base.removeLast() }
+        guard !base.isEmpty else { return nil }
+        if base.lowercased().hasSuffix("/v1/tts") { base = String(base.dropLast(7)) }
+        else if base.lowercased().hasSuffix("/v1") { base = String(base.dropLast(3)) }
+        return URL(string: "\(base)/model?self=true&page_size=50")
     }
 }
 
-// MARK: - 离线有声书与家宽沙盒 Colab 控制台模型
+// MARK: - 离线有声书与 Colab 控制台模型
 
 struct AudiobookSegment: Codable, Identifiable, Equatable {
-    let id: Int
-    let charStart: Int
-    let charLen: Int
-    let startMs: Int
-    let endMs: Int
+    let id, charStart, charLen, startMs, endMs: Int
     let text: String?
-
-    enum CodingKeys: String, CodingKey {
-        case id, text
-        case charStart = "char_start"
-        case charLen = "char_len"
-        case startMs = "start_ms"
-        case endMs = "end_ms"
-    }
-
-    var globalRange: NSRange {
-        NSRange(location: max(0, charStart), length: max(0, charLen))
-    }
+    var globalRange: NSRange { NSRange(location: max(0, charStart), length: max(0, charLen)) }
 }
 
 struct AudiobookManifest: Codable, Equatable {
     let version: Int
-    let chapterId: String
-    let chapterTitle: String
+    let chapterId, chapterTitle: String
     let contentSha256: String?
     let voice: String
     let speed: Double
     let durationMs: Int
     let createdAt: Double?
     let segments: [AudiobookSegment]
-
-    enum CodingKeys: String, CodingKey {
-        case version, voice, speed, segments
-        case chapterId = "chapter_id"
-        case chapterTitle = "chapter_title"
-        case contentSha256 = "content_sha256"
-        case durationMs = "duration_ms"
-        case createdAt = "created_at"
-    }
 }
 
 struct AudiobookChapterSummary: Codable, Identifiable, Hashable {
     var id: String { chapterId }
-    let chapterId: String
-    let chapterTitle: String
-    let voice: String
-    let durationMs: Int
-    let sizeBytes: Int
-    let segmentCount: Int
-
-    enum CodingKeys: String, CodingKey {
-        case voice
-        case chapterId = "chapter_id"
-        case chapterTitle = "chapter_title"
-        case durationMs = "duration_ms"
-        case sizeBytes = "size_bytes"
-        case segmentCount = "segment_count"
-    }
+    let chapterId, chapterTitle, voice: String
+    let durationMs, sizeBytes, segmentCount: Int
 }
 
 struct AudiobookJobProgress: Codable, Equatable {
-    let jobId: String
-    let projectId: String
-    let voice: String
-    let totalChapters: Int
-    let completedChapters: Int
-    let currentChapterId: String
-    let currentChapterTitle: String
-    let currentSegment: Int
-    let currentTotalSegments: Int
+    let jobId, projectId, voice: String
+    let totalChapters, completedChapters: Int
+    let currentChapterId, currentChapterTitle: String
+    let currentSegment, currentTotalSegments: Int
     let autoShutdownColab: Bool
-    let status: String
-    let message: String
-    let error: String
-
-    enum CodingKeys: String, CodingKey {
-        case voice, status, message, error
-        case jobId = "job_id"
-        case projectId = "project_id"
-        case totalChapters = "total_chapters"
-        case completedChapters = "completed_chapters"
-        case currentChapterId = "current_chapter_id"
-        case currentChapterTitle = "current_chapter_title"
-        case currentSegment = "current_segment"
-        case currentTotalSegments = "current_total_segments"
-        case autoShutdownColab = "auto_shutdown_colab"
-    }
-
-    var isRunning: Bool {
-        status == "queued" || status == "starting_colab" || status == "running"
-    }
+    let status, message, error: String
+    var isRunning: Bool { status == "queued" || status == "starting_colab" || status == "running" }
 }
 
 struct AudiobookProjectStatus: Codable {
@@ -536,88 +311,36 @@ struct AudiobookProjectStatus: Codable {
     let readyChapters: [AudiobookChapterSummary]
     let readyChapterIds: [String]
     let job: AudiobookJobProgress?
-
-    enum CodingKeys: String, CodingKey {
-        case job
-        case projectId = "project_id"
-        case readyChapters = "ready_chapters"
-        case readyChapterIds = "ready_chapter_ids"
-    }
 }
 
 struct ColabPublicConfig: Codable, Equatable {
-    let notebookUrl: String
-    let ttsBaseUrl: String
+    let notebookUrl, ttsBaseUrl: String
     let hasApiKey: Bool
-    let apiKeyMasked: String
-    let defaultVoice: String
+    let apiKeyMasked, defaultVoice: String
     let keepBrowserAlive: Bool
-
-    enum CodingKeys: String, CodingKey {
-        case notebookUrl = "notebook_url"
-        case ttsBaseUrl = "tts_base_url"
-        case hasApiKey = "has_api_key"
-        case apiKeyMasked = "api_key_masked"
-        case defaultVoice = "default_voice"
-        case keepBrowserAlive = "keep_browser_alive"
-    }
 }
 
 struct ColabStatusResponse: Codable, Equatable {
     let online: Bool
-    let powerState: String
-    let powerMessage: String
-    let gpuName: String
-    let vramUsedMb: Int
-    let vramTotalMb: Int
-    let uptimeSec: Double
-    let estimatedSessionCu: Double
-    let cuBalance: Double?
-    let estimatedRemainingCu: Double?
+    let powerState, powerMessage, gpuName: String
+    let vramUsedMb, vramTotalMb: Int
+    let uptimeSec, estimatedSessionCu: Double
+    let cuBalance, estimatedRemainingCu: Double?
     let subscriptionTier: String
     let quotaCheckedAt: Double
     let voices: [String]
-    let browserActive: Bool
-    let vncRunning: Bool
+    let browserActive, vncRunning: Bool
     let config: ColabPublicConfig
-
-    enum CodingKeys: String, CodingKey {
-        case online, voices, config
-        case powerState = "power_state"
-        case powerMessage = "power_message"
-        case gpuName = "gpu_name"
-        case vramUsedMb = "vram_used_mb"
-        case vramTotalMb = "vram_total_mb"
-        case uptimeSec = "uptime_sec"
-        case estimatedSessionCu = "estimated_session_cu"
-        case cuBalance = "cu_balance"
-        case estimatedRemainingCu = "estimated_remaining_cu"
-        case subscriptionTier = "subscription_tier"
-        case quotaCheckedAt = "quota_checked_at"
-        case browserActive = "browser_active"
-        case vncRunning = "vnc_running"
-    }
 }
 
 struct CustomVoiceItem: Codable, Identifiable, Equatable, Hashable {
     var id: String { voiceId }
     let voiceId: String
-    let displayName: String?
-    let source: String?
-    let filename: String
-    let transcript: String
+    let displayName, source: String?
+    let filename, transcript: String
     let durationSec: Double
     let sizeBytes: Int
     let updatedAt: Double
-
-    enum CodingKeys: String, CodingKey {
-        case filename, transcript, source
-        case voiceId = "voice_id"
-        case displayName = "display_name"
-        case durationSec = "duration_sec"
-        case sizeBytes = "size_bytes"
-        case updatedAt = "updated_at"
-    }
 
     var effectiveDisplayName: String {
         let d = (displayName ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
@@ -634,63 +357,46 @@ struct CustomVoiceItem: Codable, Identifiable, Equatable, Hashable {
     }
 }
 
-// MARK: - 跨重装/跨设备云端用户状态同步模型
+struct CloneVoiceResponse: Codable {
+    let ok: Bool
+    let voice: CustomVoiceItem
+    let autoTranscribed, hotReloaded: Bool
+    let message: String
+    let voices: [CustomVoiceItem]
+}
+
+// MARK: - 跨重装云端用户状态同步模型（保持与线上 user_state.json 字节级兼容）
 
 struct ReaderProgressRecord: Codable, Equatable {
     let chapterId: String
-    let page: Int
-    let charOffset: Int
+    let page, charOffset: Int
     let updatedAt: Double
-
-    enum CodingKeys: String, CodingKey {
-        case page
-        case chapterId = "chapter_id"
-        case charOffset = "char_offset"
-        case updatedAt = "updated_at"
-    }
+    enum CodingKeys: String, CodingKey { case page, chapterId = "chapter_id", charOffset = "char_offset", updatedAt = "updated_at" }
 }
 
 struct BookmarkSyncBucket: Codable, Equatable {
     let items: [BookmarkItem]
     let updatedAt: Double
-
-    enum CodingKeys: String, CodingKey {
-        case items
-        case updatedAt = "updated_at"
-    }
+    enum CodingKeys: String, CodingKey { case items, updatedAt = "updated_at" }
 }
 
 struct TTSConfigSyncEnvelope: Codable, Equatable {
     let config: TTSConfig
     let updatedAt: Double
-
-    enum CodingKeys: String, CodingKey {
-        case config
-        case updatedAt = "updated_at"
-    }
+    enum CodingKeys: String, CodingKey { case config, updatedAt = "updated_at" }
 }
 
 struct ReaderThemeSyncState: Codable, Equatable {
     let mode: String
-    let fontSize: Double
-    let lineSpacing: Double
-    let paragraphSpacing: Double
+    let fontSize, lineSpacing, paragraphSpacing: Double
     let firstLineIndent: Bool
     let horizontalPadding: Double
     let pageTransition: String
-    let autoPageTurnInterval: Double
-    let updatedAt: Double
-
+    let autoPageTurnInterval, updatedAt: Double
     enum CodingKeys: String, CodingKey {
-        case mode
-        case fontSize = "font_size"
-        case lineSpacing = "line_spacing"
-        case paragraphSpacing = "paragraph_spacing"
-        case firstLineIndent = "first_line_indent"
-        case horizontalPadding = "horizontal_padding"
-        case pageTransition = "page_transition"
-        case autoPageTurnInterval = "auto_page_turn_interval"
-        case updatedAt = "updated_at"
+        case mode, fontSize = "font_size", lineSpacing = "line_spacing", paragraphSpacing = "paragraph_spacing"
+        case firstLineIndent = "first_line_indent", horizontalPadding = "horizontal_padding"
+        case pageTransition = "page_transition", autoPageTurnInterval = "auto_page_turn_interval", updatedAt = "updated_at"
     }
 }
 
@@ -700,91 +406,32 @@ struct RemoteUserState: Codable, Equatable {
     let readerProgress: [String: ReaderProgressRecord]?
     let bookmarks: [String: BookmarkSyncBucket]?
     let updatedAt: Double?
-
     enum CodingKeys: String, CodingKey {
-        case bookmarks
-        case ttsConfig = "tts_config"
-        case readerTheme = "reader_theme"
-        case readerProgress = "reader_progress"
-        case updatedAt = "updated_at"
+        case bookmarks, ttsConfig = "tts_config", readerTheme = "reader_theme"
+        case readerProgress = "reader_progress", updatedAt = "updated_at"
     }
 }
 
-struct CloneVoiceResponse: Codable {
-    let ok: Bool
-    let voice: CustomVoiceItem
-    let autoTranscribed: Bool
-    let hotReloaded: Bool
-    let message: String
-    let voices: [CustomVoiceItem]
-
-    enum CodingKeys: String, CodingKey {
-        case ok, voice, message, voices
-        case autoTranscribed = "auto_transcribed"
-        case hotReloaded = "hot_reloaded"
-    }
-}
-
-// MARK: - IGS（Immersive Galgame System）独立模式模型
+// MARK: - IGS 沉浸式 Galgame 模型
 
 enum AppRunMode: String, Codable, CaseIterable, Identifiable {
-    case novel = "novel"
-    case igs = "igs"
-
+    case novel, igs
     var id: String { rawValue }
-
-    var displayName: String {
-        switch self {
-        case .novel: return "小说创作模式"
-        case .igs: return "IGS 沉浸式 Galgame"
-        }
-    }
-
-    var shortName: String {
-        switch self {
-        case .novel: return "小说模式"
-        case .igs: return "IGS 模式"
-        }
-    }
+    var displayName: String { self == .novel ? "小说创作模式" : "IGS 沉浸式 Galgame" }
+    var shortName: String { self == .novel ? "小说模式" : "IGS 模式" }
 }
 
 struct IGSSessionSummary: Codable, Identifiable, Equatable, Hashable {
-    let id: String
-    let name: String
-    let characterName: String
-    let userName: String
-    let messageCount: Int
-    let worldCount: Int
+    let id, name, characterName, userName: String
+    let messageCount, worldCount: Int
     let updatedAt: Double
-    let preview: String
-    let avatarUrl: String
-
-    enum CodingKeys: String, CodingKey {
-        case id, name, preview
-        case characterName = "character_name"
-        case userName = "user_name"
-        case messageCount = "message_count"
-        case worldCount = "world_count"
-        case updatedAt = "updated_at"
-        case avatarUrl = "avatar_url"
-    }
+    let preview, avatarUrl: String
 }
 
 struct IGSVersionStatus: Codable, Equatable {
     let installed: Bool
-    let version: String
-    let name: String
-    let entry: String
-    let style: String
-    let upstreamRepo: String
+    let version, name, entry, style, upstreamRepo: String
     let syncing: Bool
     let lastSyncedAt: Double
     let lastError: String
-
-    enum CodingKeys: String, CodingKey {
-        case installed, version, name, entry, style, syncing
-        case upstreamRepo = "upstream_repo"
-        case lastSyncedAt = "last_synced_at"
-        case lastError = "last_error"
-    }
 }
