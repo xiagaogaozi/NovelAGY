@@ -131,6 +131,14 @@ class RenameVoiceReq(BaseModel):
     display_name: str | None = None
 
 
+class CommitRefinedVoiceReq(BaseModel):
+    refine_id: str
+    voice_id: str
+    display_name: str = ""
+    target: str = "public_direct"
+    transcript: str = ""
+
+
 PORTAL_HTML = """<!DOCTYPE html>
 <html lang="zh-CN">
 <head>
@@ -263,10 +271,64 @@ PORTAL_HTML = """<!DOCTYPE html>
   }
   audio { width: 100%; height: 34px; border-radius: 8px; }
   .file-drop {
-    border: 1.5px dashed var(--border); border-radius: 12px; padding: 16px;
+    border: 1.5px dashed var(--border); border-radius: 12px; padding: 18px 16px;
     text-align: center; cursor: pointer; background: rgba(255,255,255,0.015); margin-bottom: 12px;
+    transition: border-color 0.15s, background 0.15s;
   }
-  .file-drop:hover { border-color: var(--accent); background: rgba(59,130,246,0.08); }
+  .file-drop:hover, .file-drop.dragover {
+    border-color: var(--accent); background: rgba(59,130,246,0.12);
+  }
+  .dual-range-box {
+    background: var(--elevated); border: 1px solid var(--border); border-radius: 10px;
+    padding: 12px 14px; margin-bottom: 12px;
+  }
+  .dual-range-head {
+    display: flex; align-items: center; justify-content: space-between; gap: 8px;
+    flex-wrap: wrap; font-size: 12.5px; margin-bottom: 10px;
+  }
+  .dual-range {
+    position: relative; height: 28px; display: flex; align-items: center; user-select: none;
+  }
+  .dual-track {
+    position: absolute; left: 0; right: 0; height: 6px; border-radius: 999px;
+    background: rgba(148,163,184,0.22); pointer-events: none;
+  }
+  .dual-fill {
+    position: absolute; height: 6px; border-radius: 999px;
+    background: linear-gradient(90deg, #3b82f6, #60a5fa); pointer-events: none;
+  }
+  .dual-range input[type="range"] {
+    position: absolute; left: 0; right: 0; width: 100%; margin: 0;
+    appearance: none; -webkit-appearance: none; background: transparent;
+    pointer-events: none; height: 28px; padding: 0; border: none;
+  }
+  .dual-range input[type="range"]::-webkit-slider-thumb {
+    -webkit-appearance: none; appearance: none;
+    width: 18px; height: 18px; border-radius: 50%;
+    background: #fff; border: 2.5px solid var(--accent);
+    box-shadow: 0 1px 4px rgba(0,0,0,0.45); cursor: grab; pointer-events: auto;
+  }
+  .dual-range input[type="range"]::-moz-range-thumb {
+    width: 18px; height: 18px; border-radius: 50%;
+    background: #fff; border: 2.5px solid var(--accent);
+    box-shadow: 0 1px 4px rgba(0,0,0,0.45); cursor: grab; pointer-events: auto;
+  }
+  .step-panel {
+    border: 1px solid var(--border); border-radius: 12px; padding: 14px;
+    background: rgba(255,255,255,0.015); margin-top: 12px;
+  }
+  .step-panel.step-ready {
+    border-color: rgba(34,197,94,0.45); background: rgba(34,197,94,0.06);
+  }
+  .step-header {
+    display: flex; align-items: center; justify-content: space-between; gap: 8px;
+    flex-wrap: wrap; margin-bottom: 10px; font-size: 13.5px; font-weight: 600;
+  }
+  .chk-row {
+    display: inline-flex; align-items: center; gap: 8px; cursor: pointer;
+    font-size: 13px; color: var(--text); user-select: none;
+  }
+  .chk-row input[type="checkbox"] { width: 16px; height: 16px; accent-color: var(--accent); cursor: pointer; }
   .login-wrap { min-height: 100vh; display: flex; align-items: center; justify-content: center; padding: 20px; }
   .login-card { width: 100%; max-width: 400px; }
   .table-wrap { overflow-x: auto; }
@@ -425,36 +487,39 @@ PORTAL_HTML = """<!DOCTYPE html>
   <section id="panel-voices" class="hidden">
     <div id="uploadVoiceCard" class="card">
       <div class="card-title">
-        <span>上传音频炼制音色（支持直接发布公共库免审核，或私有保存）</span>
-        <span class="hint">支持 MP3 / WAV / M4A，离线 Whisper 自动识别台词并热加载</span>
+        <span>上传音频炼制音色（先去背景音试听纯干声 → 确认后再入库）</span>
+        <span class="hint">支持拖拽 MP3 / WAV / M4A，UVR5 自动去背景音 + 离线 Whisper 识别台词</span>
       </div>
       <form id="uploadVoiceForm">
-        <div class="file-drop" onclick="document.getElementById('voiceFile').click()">
-          <div id="voiceFileLabel" style="font-weight:600;">点击选择 MP3 / WAV / M4A 参考音频</div>
-          <div class="hint" style="margin-top:4px;">建议 6 ~ 15 秒清晰干声，选完可先试听再填起止秒数</div>
+        <div id="voiceDropZone" class="file-drop" onclick="document.getElementById('voiceFile').click()">
+          <div id="voiceFileLabel" style="font-weight:600;">点击选择或直接拖拽 MP3 / WAV / M4A 音频到这里</div>
+          <div class="hint" style="margin-top:4px;">支持拖拽上传 · 建议截取 6 ~ 20 秒清晰人声（单段上限 22 秒）</div>
           <input id="voiceFile" type="file" accept=".mp3,.wav,.m4a,.ogg,.flac,.aac,audio/*" style="display:none;" />
         </div>
+
         <div id="localAudioWrap" class="hidden" style="margin-bottom:12px;">
-          <label style="display:block; margin-bottom:6px;">本地音频试听</label>
-          <audio id="localAudioPlayer" controls></audio>
+          <div class="row" style="justify-content:space-between; margin-bottom:6px;">
+            <label style="margin:0;">原音频试听与起止区间截取</label>
+            <button id="btnPlaySelection" class="btn btn-ghost" type="button" onclick="togglePlaySelection()">试听选中区间</button>
+          </div>
+          <audio id="localAudioPlayer" controls style="margin-bottom:10px;"></audio>
+
+          <div id="dualRangeWrap" class="dual-range-box hidden">
+            <div class="dual-range-head">
+              <span>起始：<strong id="rangeStartLabel" class="mono">0.0s</strong></span>
+              <span id="rangeDurLabel" class="badge online">已选 0.0s</span>
+              <span>结束：<strong id="rangeEndLabel" class="mono">0.0s</strong></span>
+            </div>
+            <div class="dual-range">
+              <div class="dual-track"></div>
+              <div id="dualRangeFill" class="dual-fill" style="left:0%; width:100%;"></div>
+              <input id="rangeStart" type="range" min="0" max="20" step="0.1" value="0" />
+              <input id="rangeEnd" type="range" min="0" max="20" step="0.1" value="20" />
+            </div>
+            <div class="hint" style="margin-top:6px;">拖动左右双滑杆精确框选人声片段（也可以在下方手动微调数字）</div>
+          </div>
         </div>
-        <div class="row">
-          <div class="field">
-            <label for="upVoiceId">音色 ID（英文字母/数字/_/-）</label>
-            <input id="upVoiceId" type="text" placeholder="例如 my_char_01" required pattern="[A-Za-z0-9_-]{1,48}" />
-          </div>
-          <div class="field">
-            <label for="upDisplayName">中文展示名（可选）</label>
-            <input id="upDisplayName" type="text" placeholder="例如 温柔女声" />
-          </div>
-          <div class="field">
-            <label for="upTarget">保存目标</label>
-            <select id="upTarget">
-              <option value="public_direct">直接发布到「公共声音库」（免审核，全员立即可用）</option>
-              <option value="private">保存到「我的私有声音库」（仅自己可见）</option>
-            </select>
-          </div>
-        </div>
+
         <div class="row">
           <div class="field">
             <label for="upStartSec">起始秒（可选）</label>
@@ -462,16 +527,59 @@ PORTAL_HTML = """<!DOCTYPE html>
           </div>
           <div class="field">
             <label for="upEndSec">结束秒（可选）</label>
-            <input id="upEndSec" type="number" step="0.1" min="0" placeholder="如 12" />
+            <input id="upEndSec" type="number" step="0.1" min="0" placeholder="如 15" />
           </div>
         </div>
-        <div class="field">
-          <label for="upTranscript">参考台词（留空自动离线识别）</label>
-          <textarea id="upTranscript" placeholder="可留空，由服务器离线 Whisper 自动识别音频台词"></textarea>
+
+        <div class="row" style="justify-content:space-between; margin-bottom:12px;">
+          <label class="chk-row">
+            <input id="upRemoveBgm" type="checkbox" checked />
+            <span>自动去除背景音 / BGM（UVR5 MDX-Net 提取纯干声）</span>
+          </label>
+          <button id="refineBtn" class="btn" type="submit">① 炼制纯干声并识别台词</button>
         </div>
-        <button id="upBtn" class="btn" type="submit">开始炼制并上传</button>
         <div id="upMsg" class="msg"></div>
       </form>
+
+      <!-- 第二步：纯干声试听确认 → 填信息并入库 -->
+      <div id="refinePreviewBox" class="step-panel step-ready hidden">
+        <div class="step-header">
+          <span>第二步：试听纯干声并确认参考台词后入库</span>
+          <span id="refineMetaBadge" class="badge online">纯干声已就绪</span>
+        </div>
+        <div style="margin-bottom:12px;">
+          <label style="display:block; margin-bottom:6px;">炼制后的纯干声音频（确认干净无背景音后再上传）</label>
+          <audio id="refinedAudioPlayer" controls></audio>
+        </div>
+        <form id="commitVoiceForm">
+          <div class="field">
+            <label for="upTranscript">识别出的参考台词（可直接修改纠错）</label>
+            <textarea id="upTranscript" required placeholder="请确认或修改纯干声对应的准确台词"></textarea>
+          </div>
+          <div class="row">
+            <div class="field">
+              <label for="upVoiceId">音色 ID（英文字母/数字/_/-）</label>
+              <input id="upVoiceId" type="text" placeholder="例如 my_char_01" required pattern="[A-Za-z0-9_-]{1,48}" />
+            </div>
+            <div class="field">
+              <label for="upDisplayName">中文展示名（可选）</label>
+              <input id="upDisplayName" type="text" placeholder="例如 温柔女声" />
+            </div>
+            <div class="field">
+              <label for="upTarget">保存目标</label>
+              <select id="upTarget">
+                <option value="public_direct">直接发布到「公共声音库」（免审核，全员立即可用）</option>
+                <option value="private">保存到「我的私有声音库」（仅自己可见）</option>
+              </select>
+            </div>
+          </div>
+          <div class="row" style="gap:10px;">
+            <button id="commitBtn" class="btn" type="submit">② 确认无误，上传入库</button>
+            <button class="btn btn-ghost" type="button" onclick="resetRefineStep()">重新调区间 / 重炼</button>
+          </div>
+          <div id="commitMsg" class="msg"></div>
+        </form>
+      </div>
     </div>
 
     <div id="ttsPreviewCard" class="card hidden">
@@ -651,8 +759,13 @@ if (!TTS_ORIGIN || TTS_ORIGIN.startsWith("__")) TTS_ORIGIN = location.origin;
 let sessionToken = localStorage.getItem(TOKEN_KEY) || "";
 let currentUser = null;
 let isColabOnline = false;
+let offlineStreak = 0;
 let cachedVoices = { public: [], private: [], pending: [] };
 let localBlobUrl = null;
+let selectedVoiceFile = null;
+let audioTotalDuration = 0;
+let currentRefineId = "";
+let selectionPlayActive = false;
 let ttsBlobUrl = null;
 let statusTimer = null;
 
@@ -754,9 +867,20 @@ async function loadStatus() {
     if (!r.ok) return;
     const st = await r.json();
     const prevOnline = isColabOnline;
-    isColabOnline = !!st.online;
-    const badge = document.getElementById("statusBadge");
     if (st.online) {
+      offlineStreak = 0;
+      isColabOnline = true;
+    } else if (isColabOnline) {
+      // 前端二级防抖：若之前处于在线态，需连续 2 次确认离线才隐藏试听卡片，彻底杜绝闪烁消失
+      offlineStreak += 1;
+      if (offlineStreak >= 2 || st.power_state === "stopping") {
+        isColabOnline = false;
+      }
+    } else {
+      isColabOnline = false;
+    }
+    const badge = document.getElementById("statusBadge");
+    if (isColabOnline) {
       badge.className = "badge online";
       badge.innerHTML = '<span class="dot"></span>Colab 在线';
     } else if (st.power_state === "starting") {
@@ -766,12 +890,17 @@ async function loadStatus() {
       badge.className = "badge offline";
       badge.innerHTML = '<span class="dot"></span>Colab 未开机';
     }
-    document.getElementById("statOnline").textContent = st.online ? "在线可用" : (st.power_state === "starting" ? "启动中" : "已关机");
-    document.getElementById("statGpu").textContent = st.online ? (st.gpu_name || "NVIDIA GPU") : "-";
-    document.getElementById("statVram").textContent = (st.online && st.vram_total_mb) ? `${st.vram_used_mb} / ${st.vram_total_mb} MB` : "-";
-    document.getElementById("statVoiceCount").textContent = `${st.online ? (st.online_voices_count || 0) : (st.public_voices_count || 0)} 个`;
-    document.getElementById("colabMetaHint").textContent = st.online ? "当前推理在线，可直接调用或试听" : "当前推理未开机，仍可管理 Key 与上传音色";
-    document.getElementById("ttsPreviewCard").classList.toggle("hidden", !st.online);
+    document.getElementById("statOnline").textContent = isColabOnline ? "在线可用" : (st.power_state === "starting" ? "启动中" : "已关机");
+    if (st.online) {
+      document.getElementById("statGpu").textContent = st.gpu_name || "NVIDIA GPU";
+      document.getElementById("statVram").textContent = st.vram_total_mb ? `${st.vram_used_mb} / ${st.vram_total_mb} MB` : "-";
+    } else if (!isColabOnline) {
+      document.getElementById("statGpu").textContent = "-";
+      document.getElementById("statVram").textContent = "-";
+    }
+    document.getElementById("statVoiceCount").textContent = `${isColabOnline ? (st.online_voices_count || st.public_voices_count || 0) : (st.public_voices_count || 0)} 个`;
+    document.getElementById("colabMetaHint").textContent = isColabOnline ? "当前推理在线，可直接调用或试听" : "当前推理未开机，仍可管理 Key 与上传音色";
+    document.getElementById("ttsPreviewCard").classList.toggle("hidden", !isColabOnline);
     if (prevOnline !== isColabOnline && ((cachedVoices.public || []).length || (cachedVoices.private || []).length)) {
       renderVoiceLists();
     }
@@ -1167,51 +1296,244 @@ document.getElementById("createKeyForm").addEventListener("submit", async (e) =>
   }
 });
 
-document.getElementById("voiceFile").addEventListener("change", (ev) => {
-  const f = ev.target.files && ev.target.files[0];
+function updateDualRangeVisuals(source) {
+  const rs = document.getElementById("rangeStart");
+  const re = document.getElementById("rangeEnd");
+  const inpS = document.getElementById("upStartSec");
+  const inpE = document.getElementById("upEndSec");
+  const maxDur = Math.max(2.0, audioTotalDuration || 20.0);
+  const minGap = Math.min(1.5, maxDur * 0.5);
+
+  let s = source === "num" ? parseFloat(inpS.value) : parseFloat(rs.value);
+  let e = source === "num" ? parseFloat(inpE.value) : parseFloat(re.value);
+  if (!Number.isFinite(s)) s = 0;
+  if (!Number.isFinite(e)) e = Math.min(maxDur, 18.0);
+  s = Math.max(0, Math.min(maxDur, s));
+  e = Math.max(0, Math.min(maxDur, e));
+
+  if (source === "start" && s > e - minGap) {
+    s = Math.max(0, e - minGap);
+  } else if (source === "end" && e < s + minGap) {
+    e = Math.min(maxDur, s + minGap);
+  } else if (e < s + minGap) {
+    e = Math.min(maxDur, s + minGap);
+  }
+
+  s = Math.round(s * 10) / 10;
+  e = Math.round(e * 10) / 10;
+  rs.value = s.toFixed(1);
+  re.value = e.toFixed(1);
+  if (source !== "num" || inpS.value !== "") inpS.value = s.toFixed(1);
+  if (source !== "num" || inpE.value !== "") inpE.value = e.toFixed(1);
+
+  const pStart = (s / maxDur) * 100;
+  const pEnd = (e / maxDur) * 100;
+  const fill = document.getElementById("dualRangeFill");
+  fill.style.left = pStart.toFixed(2) + "%";
+  fill.style.width = Math.max(0, pEnd - pStart).toFixed(2) + "%";
+  document.getElementById("rangeStartLabel").textContent = s.toFixed(1) + "s";
+  document.getElementById("rangeEndLabel").textContent = e.toFixed(1) + "s";
+
+  const span = Math.max(0, e - s);
+  const durBadge = document.getElementById("rangeDurLabel");
+  if (span > 22.0) {
+    durBadge.className = "badge starting";
+    durBadge.textContent = `已选 ${span.toFixed(1)}s（将自动截前 22s · 总长 ${maxDur.toFixed(1)}s）`;
+  } else {
+    durBadge.className = "badge online";
+    durBadge.textContent = `已选 ${span.toFixed(1)}s / 总长 ${maxDur.toFixed(1)}s`;
+  }
+}
+
+function togglePlaySelection() {
+  const player = document.getElementById("localAudioPlayer");
+  const btn = document.getElementById("btnPlaySelection");
+  if (!player || !player.src) return;
+  if (selectionPlayActive && !player.paused) {
+    player.pause();
+    selectionPlayActive = false;
+    btn.textContent = "试听选中区间";
+    return;
+  }
+  const s = parseFloat(document.getElementById("upStartSec").value || "0") || 0;
+  player.currentTime = Math.max(0, s);
+  selectionPlayActive = true;
+  btn.textContent = "停止选区试听";
+  player.play().catch(() => {
+    selectionPlayActive = false;
+    btn.textContent = "试听选中区间";
+  });
+}
+
+function resetRefineStep() {
+  currentRefineId = "";
+  document.getElementById("refinePreviewBox").classList.add("hidden");
+  clearMsg("commitMsg");
+  const rp = document.getElementById("refinedAudioPlayer");
+  if (rp) { rp.pause(); rp.removeAttribute("src"); rp.load(); }
+}
+
+function handleSelectedVoiceFile(f) {
   if (!f) return;
-  document.getElementById("voiceFileLabel").textContent = `已选择：${f.name} (${(f.size / 1024).toFixed(0)} KB)`;
+  selectedVoiceFile = f;
+  resetRefineStep();
+  clearMsg("upMsg");
+  document.getElementById("voiceFileLabel").textContent = `已选择：${f.name} (${(f.size / 1024).toFixed(0)} KB) · 可重新拖拽替换`;
   if (localBlobUrl) URL.revokeObjectURL(localBlobUrl);
   localBlobUrl = URL.createObjectURL(f);
-  document.getElementById("localAudioPlayer").src = localBlobUrl;
+  const player = document.getElementById("localAudioPlayer");
+  selectionPlayActive = false;
+  document.getElementById("btnPlaySelection").textContent = "试听选中区间";
+  player.src = localBlobUrl;
   document.getElementById("localAudioWrap").classList.remove("hidden");
+
+  // 自动根据文件名预填一个合规的音色 ID（若当前未填写）
+  const idInput = document.getElementById("upVoiceId");
+  if (idInput && !idInput.value.trim()) {
+    const stem = (f.name || "").replace(/\\.[^.]+$/, "").replace(/[^A-Za-z0-9_-]+/g, "_").replace(/^_+|_+$/g, "").slice(0, 32);
+    if (stem) idInput.value = stem.toLowerCase();
+  }
+}
+
+document.getElementById("localAudioPlayer").addEventListener("loadedmetadata", (ev) => {
+  const dur = Number(ev.target.duration || 0);
+  if (!Number.isFinite(dur) || dur <= 0) return;
+  audioTotalDuration = Math.round(dur * 10) / 10;
+  const rs = document.getElementById("rangeStart");
+  const re = document.getElementById("rangeEnd");
+  rs.min = "0"; rs.max = audioTotalDuration.toFixed(1); rs.value = "0";
+  re.min = "0"; re.max = audioTotalDuration.toFixed(1);
+  const initEnd = Math.min(audioTotalDuration, 18.0);
+  re.value = initEnd.toFixed(1);
+  document.getElementById("upStartSec").value = "0.0";
+  document.getElementById("upEndSec").value = initEnd.toFixed(1);
+  document.getElementById("dualRangeWrap").classList.remove("hidden");
+  updateDualRangeVisuals("init");
 });
+
+document.getElementById("localAudioPlayer").addEventListener("timeupdate", (ev) => {
+  if (!selectionPlayActive) return;
+  const endVal = parseFloat(document.getElementById("upEndSec").value || "");
+  if (Number.isFinite(endVal) && ev.target.currentTime >= endVal) {
+    ev.target.pause();
+    selectionPlayActive = false;
+    document.getElementById("btnPlaySelection").textContent = "试听选中区间";
+  }
+});
+
+document.getElementById("rangeStart").addEventListener("input", () => updateDualRangeVisuals("start"));
+document.getElementById("rangeEnd").addEventListener("input", () => updateDualRangeVisuals("end"));
+document.getElementById("upStartSec").addEventListener("input", () => updateDualRangeVisuals("num"));
+document.getElementById("upEndSec").addEventListener("input", () => updateDualRangeVisuals("num"));
+
+document.getElementById("voiceFile").addEventListener("change", (ev) => {
+  const f = ev.target.files && ev.target.files[0];
+  handleSelectedVoiceFile(f);
+});
+
+(() => {
+  const dz = document.getElementById("voiceDropZone");
+  if (!dz) return;
+  ["dragenter", "dragover"].forEach(evtName => {
+    dz.addEventListener(evtName, (e) => {
+      e.preventDefault(); e.stopPropagation();
+      dz.classList.add("dragover");
+    });
+  });
+  ["dragleave", "drop"].forEach(evtName => {
+    dz.addEventListener(evtName, (e) => {
+      e.preventDefault(); e.stopPropagation();
+      dz.classList.remove("dragover");
+    });
+  });
+  dz.addEventListener("drop", (e) => {
+    const f = e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files[0];
+    if (f) handleSelectedVoiceFile(f);
+  });
+})();
 
 document.getElementById("uploadVoiceForm").addEventListener("submit", async (e) => {
   e.preventDefault();
   clearMsg("upMsg");
-  const f = document.getElementById("voiceFile").files[0];
-  if (!f) return showMsg("upMsg", "请先选择音频文件", true);
-  const btn = document.getElementById("upBtn");
-  btn.disabled = true; btn.textContent = "正在裁剪提纯并识别台词...";
+  clearMsg("commitMsg");
+  const f = selectedVoiceFile || (document.getElementById("voiceFile").files && document.getElementById("voiceFile").files[0]);
+  if (!f) return showMsg("upMsg", "请先选择或拖拽一个音频文件", true);
+  const removeBgm = document.getElementById("upRemoveBgm").checked;
+  const btn = document.getElementById("refineBtn");
+  btn.disabled = true;
+  btn.textContent = removeBgm ? "正在去除背景音并识别台词..." : "正在裁剪提纯并识别台词...";
   try {
     const fd = new FormData();
     fd.append("file", f, f.name);
     const params = new URLSearchParams({
-      voice_id: document.getElementById("upVoiceId").value.trim(),
-      display_name: document.getElementById("upDisplayName").value.trim(),
-      target: document.getElementById("upTarget").value,
-      transcript: document.getElementById("upTranscript").value.trim(),
+      remove_bgm: removeBgm ? "true" : "false",
     });
     const s = document.getElementById("upStartSec").value.trim();
     const en = document.getElementById("upEndSec").value.trim();
     if (s) params.set("start_sec", s);
     if (en) params.set("end_sec", en);
-    const r = await apiFetch("/portal-api/voices/upload?" + params.toString(), { method: "POST", body: fd });
+    const r = await apiFetch("/portal-api/voices/refine?" + params.toString(), { method: "POST", body: fd });
     const txt = await r.text();
     let d = {}; try { d = JSON.parse(txt); } catch (_) {}
-    if (!r.ok) return showMsg("upMsg", d.detail || txt.slice(0, 200), true);
-    showMsg("upMsg", d.message || "上传成功！", false);
+    if (!r.ok) return showMsg("upMsg", d.detail || txt.slice(0, 220), true);
+
+    currentRefineId = d.refine_id || "";
+    const sepTag = d.vocal_separated ? "UVR5 纯干声（已去背景音）" : "原音提纯（未去背景音）";
+    document.getElementById("refineMetaBadge").textContent = `${sepTag} · ${Number(d.duration_sec || 0).toFixed(1)}s`;
+    document.getElementById("upTranscript").value = d.transcript || "";
+    const audioUrl = `${APP_BASE}/portal-api/voices/refine/${encodeURIComponent(currentRefineId)}/audio?st=${encodeURIComponent(sessionToken)}&t=${Date.now()}`;
+    const rp = document.getElementById("refinedAudioPlayer");
+    rp.src = audioUrl;
+    rp.load();
+    const box = document.getElementById("refinePreviewBox");
+    box.classList.remove("hidden");
+    showMsg("upMsg", `第一步炼制完成（${sepTag}，${Number(d.duration_sec || 0).toFixed(1)}s）！请在下方试听纯干声并核对台词后点击「确认上传入库」。`, false);
+    box.scrollIntoView({ behavior: "smooth", block: "nearest" });
+  } catch (err) {
+    showMsg("upMsg", "炼制失败：" + err.message, true);
+  } finally {
+    btn.disabled = false; btn.textContent = "① 炼制纯干声并识别台词";
+  }
+});
+
+document.getElementById("commitVoiceForm").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  clearMsg("commitMsg");
+  if (!currentRefineId) return showMsg("commitMsg", "请先完成第一步「炼制纯干声并识别台词」", true);
+  const vid = document.getElementById("upVoiceId").value.trim();
+  const dname = document.getElementById("upDisplayName").value.trim();
+  const target = document.getElementById("upTarget").value;
+  const tr = document.getElementById("upTranscript").value.trim();
+  if (!vid) return showMsg("commitMsg", "请填写音色 ID", true);
+  if (!tr) return showMsg("commitMsg", "请确认或填写参考台词", true);
+
+  const btn = document.getElementById("commitBtn");
+  btn.disabled = true; btn.textContent = "正在入库并热同步到 Colab...";
+  try {
+    const r = await apiFetch("/portal-api/voices/commit", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        refine_id: currentRefineId,
+        voice_id: vid,
+        display_name: dname,
+        target,
+        transcript: tr,
+      }),
+    });
+    const txt = await r.text();
+    let d = {}; try { d = JSON.parse(txt); } catch (_) {}
+    if (!r.ok) return showMsg("commitMsg", d.detail || txt.slice(0, 220), true);
+    showMsg("upMsg", d.message || "上传入库成功！", false);
+    resetRefineStep();
     document.getElementById("upVoiceId").value = "";
     document.getElementById("upDisplayName").value = "";
     document.getElementById("upTranscript").value = "";
-    document.getElementById("upStartSec").value = "";
-    document.getElementById("upEndSec").value = "";
     await loadVoices();
   } catch (err) {
-    showMsg("upMsg", "上传失败：" + err.message, true);
+    showMsg("commitMsg", "入库失败：" + err.message, true);
   } finally {
-    btn.disabled = false; btn.textContent = "开始炼制并上传";
+    btn.disabled = false; btn.textContent = "② 确认无误，上传入库";
   }
 });
 
@@ -1908,6 +2230,220 @@ def create_tts_studio_app(colab_ctrl: ColabController, user_store: StudioUserSto
             raise HTTPException(status_code=404, detail="未找到音频文件")
         return FileResponse(str(target), media_type="audio/wav", filename=target.name)
 
+    _REFINE_ID_RE = re.compile(r"^rf_[a-f0-9]{8,24}$")
+
+    def _refine_cache_root() -> Path:
+        root = _assets_dir() / ".refine_cache"
+        root.mkdir(parents=True, exist_ok=True)
+        # 清理超过 1 小时的历史炼制预览缓存，防止占满磁盘
+        now = time.time()
+        try:
+            for item in root.iterdir():
+                if not item.is_dir():
+                    continue
+                try:
+                    if now - item.stat().st_mtime > 3600:
+                        shutil.rmtree(item, ignore_errors=True)
+                except Exception:
+                    pass
+        except Exception:
+            pass
+        return root
+
+    async def _commit_wav_to_library(
+        src_wav: Path,
+        vid: str,
+        dname: str,
+        effective_target: str,
+        final_tr: str,
+        duration_sec: float,
+        user: dict[str, Any],
+    ) -> dict[str, Any]:
+        is_admin = user["role"] == "admin"
+        pub_list = _scan_public_voices()
+        pub_map = {v["voice_id"]: v for v in pub_list}
+        if effective_target == "private" and vid in pub_map:
+            raise HTTPException(status_code=409, detail=f"音色 ID「{vid}」与公共库重名，请换一个 ID")
+        if effective_target == "public_direct" and vid in pub_map:
+            existing_owner = str(pub_map[vid].get("owner_username") or "")
+            if not is_admin and existing_owner != user["username"]:
+                raise HTTPException(status_code=409, detail=f"公共音色 ID「{vid}」已存在，请换一个新的 ID")
+
+        ad = _assets_dir()
+        dest_dir = (ad / "private_voices") if effective_target == "private" else (ad / "drama3_fast")
+        dest_dir.mkdir(parents=True, exist_ok=True)
+
+        if effective_target == "private":
+            meta_p = dest_dir / "private_meta.json"
+            meta = _read_json_dict(meta_p)
+            existing = meta.get(vid) if isinstance(meta.get(vid), dict) else {}
+            if existing and not is_admin and existing.get("owner_username") not in ("", None, user["username"]):
+                raise HTTPException(status_code=403, detail=f"私有音色 ID「{vid}」已被其他用户占用")
+
+        wav_path = dest_dir / f"{vid}.wav"
+        txt_path = dest_dir / f"{vid}_transcript.txt"
+        if src_wav.resolve() != wav_path.resolve():
+            shutil.copy2(src_wav, wav_path)
+        txt_path.write_text(final_tr + "\n", encoding="utf-8")
+
+        wav_b64 = base64.b64encode(wav_path.read_bytes()).decode("ascii")
+        hot_ok = False
+
+        if effective_target == "private":
+            meta_p = dest_dir / "private_meta.json"
+            meta = _read_json_dict(meta_p)
+            meta[vid] = {
+                "voice_id": vid,
+                "display_name": dname,
+                "owner_username": user["username"],
+                "updated_at": time.time(),
+            }
+            _write_json_atomic(meta_p, meta)
+            store.bind_private_voice(user["username"], vid)
+            r_up = await _upstream_admin_call(
+                "POST",
+                "/v1/voices/private",
+                {"voice_id": vid, "display_name": dname, "transcript": final_tr, "audio_base64": wav_b64, "filename": f"{vid}.wav"},
+                timeout=120.0,
+            )
+            hot_ok = bool(r_up is not None and r_up.status_code in (200, 201))
+            if not hot_ok:
+                hot_ok = await colab_ctrl._hot_sync_voice_to_colab(vid, wav_path, txt_path, delete=False, subdir="private_voices", sync_meta=False)
+            msg = f"私有音色「{dname} ({vid})」入库成功（{duration_sec:.1f}s）" + ("，已热加载立即可用！" if hot_ok else "，已保存！")
+        else:
+            meta_p = ad / "voices_meta.json"
+            meta = _read_json_dict(meta_p)
+            meta_entry = {
+                "title": dname,
+                "name": dname,
+                "languages": ["zh"],
+                "owner_username": user["username"],
+            }
+            if isinstance(meta.get("voices"), dict):
+                meta["voices"][vid] = meta_entry
+            else:
+                meta[vid] = meta_entry
+            _write_json_atomic(meta_p, meta)
+            hot_ok = await colab_ctrl._hot_sync_voice_to_colab(vid, wav_path, txt_path, delete=False, subdir="drama3_fast", sync_meta=True)
+            msg = f"公共音色「{dname} ({vid})」发布成功（{duration_sec:.1f}s）" + ("，免审核已热加载全员可用！" if hot_ok else "，已入公共库，下次开机自动加载！")
+
+        return {"ok": True, "voice_id": vid, "display_name": dname, "transcript": final_tr, "hot_reloaded": hot_ok, "message": msg}
+
+    @studio.post("/portal-api/voices/refine")
+    async def portal_refine_voice(
+        start_sec: float | None = Query(default=None),
+        end_sec: float | None = Query(default=None),
+        remove_bgm: bool = Query(default=True),
+        transcript: str = Query(default=""),
+        file: UploadFile = File(...),
+        user: dict[str, Any] = Depends(get_current_user),
+    ) -> dict[str, Any]:
+        """第一步：裁剪音频、可选自动去背景音（UVR5 ONNX）并离线识别台词，生成纯干声试听预览。"""
+        is_admin = user["role"] == "admin"
+        if not is_admin and not user.get("can_upload_voice", True):
+            raise HTTPException(status_code=403, detail="当前账号未开通上传音色权限")
+
+        raw = await file.read()
+        if not raw:
+            raise HTTPException(status_code=400, detail="上传的音频为空")
+        if len(raw) > 80 * 1024 * 1024:
+            raise HTTPException(status_code=413, detail="单个音频文件不能超过 80MB")
+
+        refine_id = "rf_" + secrets.token_hex(8)
+        rdir = _refine_cache_root() / refine_id
+        rdir.mkdir(parents=True, exist_ok=True)
+        wav_path = rdir / "refined.wav"
+        try:
+            duration_sec, vocal_separated = await asyncio.to_thread(
+                colab_ctrl._prepare_reference_wav_ex,
+                raw,
+                file.filename or "voice.mp3",
+                wav_path,
+                start_sec,
+                end_sec,
+                remove_bgm,
+            )
+            final_tr = (transcript or "").strip()
+            if not final_tr:
+                final_tr = await asyncio.to_thread(colab_ctrl._transcribe_wav_offline, wav_path)
+        except ValueError as exc:
+            shutil.rmtree(rdir, ignore_errors=True)
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except Exception as exc:
+            shutil.rmtree(rdir, ignore_errors=True)
+            raise HTTPException(status_code=500, detail=f"干声炼制或识别台词失败：{exc}") from exc
+
+        meta = {
+            "refine_id": refine_id,
+            "owner_username": user["username"],
+            "duration_sec": round(duration_sec, 2),
+            "vocal_separated": bool(vocal_separated),
+            "transcript": final_tr,
+            "created_at": time.time(),
+        }
+        _write_json_atomic(rdir / "meta.json", meta)
+        return {
+            "ok": True,
+            "refine_id": refine_id,
+            "duration_sec": round(duration_sec, 2),
+            "vocal_separated": bool(vocal_separated),
+            "transcript": final_tr,
+            "audio_url": f"/portal-api/voices/refine/{refine_id}/audio",
+        }
+
+    @studio.get("/portal-api/voices/refine/{refine_id}/audio")
+    async def portal_refine_audio(
+        refine_id: str,
+        user: dict[str, Any] = Depends(get_current_user),
+    ) -> FileResponse:
+        if not _REFINE_ID_RE.fullmatch(refine_id):
+            raise HTTPException(status_code=400, detail="非法的预览 ID")
+        rdir = _refine_cache_root() / refine_id
+        meta = _read_json_dict(rdir / "meta.json")
+        wav_path = rdir / "refined.wav"
+        if not meta or not wav_path.is_file():
+            raise HTTPException(status_code=404, detail="干声试听预览已过期，请重新炼制")
+        if user["role"] != "admin" and meta.get("owner_username") != user["username"]:
+            raise HTTPException(status_code=403, detail="无权访问他人的试听预览")
+        return FileResponse(str(wav_path), media_type="audio/wav", filename=f"{refine_id}.wav")
+
+    @studio.post("/portal-api/voices/commit")
+    async def portal_commit_refined_voice(
+        req: CommitRefinedVoiceReq,
+        user: dict[str, Any] = Depends(get_current_user),
+    ) -> dict[str, Any]:
+        """第二步：用户试听纯干声并核对台词确认后，直接保存入库并热同步至在线 Colab。"""
+        is_admin = user["role"] == "admin"
+        if not is_admin and not user.get("can_upload_voice", True):
+            raise HTTPException(status_code=403, detail="当前账号未开通上传音色权限")
+        if not _REFINE_ID_RE.fullmatch(req.refine_id.strip()):
+            raise HTTPException(status_code=400, detail="非法的预览 ID")
+
+        vid = req.voice_id.strip()
+        if not _VOICE_ID_RE.fullmatch(vid):
+            raise HTTPException(status_code=400, detail="音色 ID 仅支持 1~48 位字母、数字、下划线或短横线")
+        effective_target = "public_direct" if req.target in ("public_direct", "public_submit") else req.target
+        if effective_target not in ("private", "public_direct"):
+            raise HTTPException(status_code=400, detail="无效保存目标")
+
+        rdir = _refine_cache_root() / req.refine_id.strip()
+        meta = _read_json_dict(rdir / "meta.json")
+        wav_path = rdir / "refined.wav"
+        if not meta or not wav_path.is_file():
+            raise HTTPException(status_code=404, detail="干声预览已过期或不存在，请重新炼制")
+        if not is_admin and meta.get("owner_username") != user["username"]:
+            raise HTTPException(status_code=403, detail="无权提交他人的干声预览")
+
+        final_tr = (req.transcript or meta.get("transcript") or "").strip()
+        if not final_tr:
+            raise HTTPException(status_code=400, detail="参考台词不能为空")
+        dname = (req.display_name or vid).strip()[:40]
+        duration_sec = float(meta.get("duration_sec") or _wav_duration(wav_path))
+
+        res = await _commit_wav_to_library(wav_path, vid, dname, effective_target, final_tr, duration_sec, user)
+        shutil.rmtree(rdir, ignore_errors=True)
+        return res
+
     @studio.post("/portal-api/voices/upload")
     async def portal_upload_voice(
         voice_id: str = Query(...),
@@ -1916,6 +2452,7 @@ def create_tts_studio_app(colab_ctrl: ColabController, user_store: StudioUserSto
         transcript: str = Query(default=""),
         start_sec: float | None = Query(default=None),
         end_sec: float | None = Query(default=None),
+        remove_bgm: bool = Query(default=True),
         file: UploadFile = File(...),
         user: dict[str, Any] = Depends(get_current_user),
     ) -> dict[str, Any]:
@@ -1936,87 +2473,33 @@ def create_tts_studio_app(colab_ctrl: ColabController, user_store: StudioUserSto
         if len(raw) > 80 * 1024 * 1024:
             raise HTTPException(status_code=413, detail="单个音频文件不能超过 80MB")
 
-        pub_list = _scan_public_voices()
-        pub_map = {v["voice_id"]: v for v in pub_list}
-        if effective_target == "private" and vid in pub_map:
-            raise HTTPException(status_code=409, detail=f"音色 ID「{vid}」与公共库重名，请换一个 ID")
-        if effective_target == "public_direct" and vid in pub_map:
-            existing_owner = str(pub_map[vid].get("owner_username") or "")
-            if not is_admin and existing_owner != user["username"]:
-                raise HTTPException(status_code=409, detail=f"公共音色 ID「{vid}」已存在，请换一个新的 ID")
-
-        ad = _assets_dir()
-        dest_dir = (ad / "private_voices") if effective_target == "private" else (ad / "drama3_fast")
-        dest_dir.mkdir(parents=True, exist_ok=True)
-
-        wav_path = dest_dir / f"{vid}.wav"
-        txt_path = dest_dir / f"{vid}_transcript.txt"
-
-        # 1. 本地 ffmpeg 裁剪提纯 + 离线 faster-whisper 自动识别台词
-        duration_sec = await asyncio.to_thread(
-            colab_ctrl._prepare_reference_wav,
-            raw,
-            file.filename or "voice.mp3",
-            wav_path,
-            start_sec,
-            end_sec,
-        )
-        final_tr = (transcript or "").strip()
-        if not final_tr:
-            try:
-                final_tr = await asyncio.to_thread(colab_ctrl._transcribe_wav_offline, wav_path)
-            except Exception as exc:
-                wav_path.unlink(missing_ok=True)
-                raise HTTPException(status_code=500, detail=f"离线识别台词失败：{exc}") from exc
-        txt_path.write_text(final_tr + "\n", encoding="utf-8")
-
-        dname = (display_name or vid).strip()[:40]
-        wav_b64 = base64.b64encode(wav_path.read_bytes()).decode("ascii")
-        hot_ok = False
-
-        if effective_target == "private":
-            meta_p = dest_dir / "private_meta.json"
-            meta = _read_json_dict(meta_p)
-            existing = meta.get(vid) if isinstance(meta.get(vid), dict) else {}
-            if existing and not is_admin and existing.get("owner_username") not in ("", None, user["username"]):
-                raise HTTPException(status_code=403, detail=f"私有音色 ID「{vid}」已被其他用户占用")
-            meta[vid] = {
-                "voice_id": vid,
-                "display_name": dname,
-                "owner_username": user["username"],
-                "updated_at": time.time(),
-            }
-            _write_json_atomic(meta_p, meta)
-            store.bind_private_voice(user["username"], vid)
-            r_up = await _upstream_admin_call(
-                "POST",
-                "/v1/voices/private",
-                {"voice_id": vid, "display_name": dname, "transcript": final_tr, "audio_base64": wav_b64, "filename": f"{vid}.wav"},
-                timeout=120.0,
+        tmp_id = "up_" + secrets.token_hex(6)
+        tdir = _refine_cache_root() / tmp_id
+        tdir.mkdir(parents=True, exist_ok=True)
+        tmp_wav = tdir / f"{vid}.wav"
+        try:
+            duration_sec, _ = await asyncio.to_thread(
+                colab_ctrl._prepare_reference_wav_ex,
+                raw,
+                file.filename or "voice.mp3",
+                tmp_wav,
+                start_sec,
+                end_sec,
+                remove_bgm,
             )
-            hot_ok = bool(r_up is not None and r_up.status_code in (200, 201))
-            if not hot_ok:
-                hot_ok = await colab_ctrl._hot_sync_voice_to_colab(vid, wav_path, txt_path, delete=False, subdir="private_voices", sync_meta=False)
-            msg = f"私有音色「{dname} ({vid})」炼制成功（{duration_sec:.1f}s）" + ("，已热加载立即可用！" if hot_ok else "，已保存！")
-
-        else:  # public_direct（免审核直接写入公共库）
-            meta_p = ad / "voices_meta.json"
-            meta = _read_json_dict(meta_p)
-            meta_entry = {
-                "title": dname,
-                "name": dname,
-                "languages": ["zh"],
-                "owner_username": user["username"],
-            }
-            if isinstance(meta.get("voices"), dict):
-                meta["voices"][vid] = meta_entry
-            else:
-                meta[vid] = meta_entry
-            _write_json_atomic(meta_p, meta)
-            hot_ok = await colab_ctrl._hot_sync_voice_to_colab(vid, wav_path, txt_path, delete=False, subdir="drama3_fast", sync_meta=True)
-            msg = f"公共音色「{dname} ({vid})」发布成功（{duration_sec:.1f}s）" + ("，免审核已热加载全员可用！" if hot_ok else "，已入公共库，下次开机自动加载！")
-
-        return {"ok": True, "voice_id": vid, "display_name": dname, "transcript": final_tr, "hot_reloaded": hot_ok, "message": msg}
+            final_tr = (transcript or "").strip()
+            if not final_tr:
+                final_tr = await asyncio.to_thread(colab_ctrl._transcribe_wav_offline, tmp_wav)
+            dname = (display_name or vid).strip()[:40]
+            return await _commit_wav_to_library(tmp_wav, vid, dname, effective_target, final_tr, duration_sec, user)
+        except HTTPException:
+            raise
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except Exception as exc:
+            raise HTTPException(status_code=500, detail=f"炼制或识别台词失败：{exc}") from exc
+        finally:
+            shutil.rmtree(tdir, ignore_errors=True)
 
     @studio.patch("/portal-api/voices/{tier}/{voice_id}")
     async def portal_rename_voice(

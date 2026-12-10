@@ -90,6 +90,10 @@ class ColabController:
         self._pw_page: Any = None
         self._vnc_procs: list[subprocess.Popen[Any]] = []
         self._whisper_model: Any = None
+        # 健康探测防抖缓存：防止跨洲单次网络抖动导致前端在线试听卡片闪烁消失
+        self._last_health: dict[str, Any] | None = None
+        self._last_health_at: float = 0.0
+        self._health_fail_streak: int = 0
 
     def _load_config(self) -> dict[str, Any]:
         cfg = dict(DEFAULT_COLAB_CONFIG)
@@ -165,7 +169,30 @@ class ColabController:
         return None
 
     async def get_status(self) -> dict[str, Any]:
-        health = await self.probe_tts_health(timeout=4.0)
+        health = await self.probe_tts_health(timeout=6.0)
+        now = time.time()
+        if health is not None:
+            self._last_health = dict(health)
+            self._last_health_at = now
+            self._health_fail_streak = 0
+        else:
+            if self.power.state == "stopping":
+                self._last_health = None
+                self._health_fail_streak = 3
+            else:
+                self._health_fail_streak += 1
+                # 防抖：连续失败未满 3 次且 45 秒内曾在线时，沿用上次健康快照，避免试听模块偶发消失
+                if (
+                    self._last_health is not None
+                    and self._health_fail_streak < 3
+                    and (now - self._last_health_at) < 45.0
+                ):
+                    cached = dict(self._last_health)
+                    cached["uptime_sec"] = float(cached.get("uptime_sec") or 0.0) + max(0.0, now - self._last_health_at)
+                    health = cached
+                else:
+                    self._last_health = None
+
         online = health is not None
         gpu_name = str(health.get("gpu_name") or "") if health else ""
         uptime_sec = float(health.get("uptime_sec") or 0.0) if health else 0.0
@@ -1578,15 +1605,22 @@ class ColabController:
                     return cand
         return None
 
-    def _prepare_reference_wav(
+    def _vocal_model_path(self) -> Path:
+        return self._assets_dir() / "models" / "Kim_Vocal_2.onnx"
+
+    def _prepare_reference_wav_ex(
         self,
         raw_bytes: bytes,
         filename: str,
         out_wav: Path,
         start_sec: float | None = None,
         end_sec: float | None = None,
-    ) -> float:
-        """用 ffmpeg 将上传的任意音频按可选起止秒数裁剪、去静音并提纯为 44.1kHz 单声道 WAV。"""
+        remove_bgm: bool = True,
+    ) -> tuple[float, bool]:
+        """裁剪音频、可选执行 UVR5 MDX-Net (ONNX) 去除背景音提取纯干声，并规范化为 44.1kHz 单声道 WAV。
+
+        返回 (duration_sec, vocal_separated)。
+        """
         if not raw_bytes or len(raw_bytes) < 256:
             raise ValueError("上传的音频文件为空或已损坏")
         ffmpeg_bin = shutil.which("ffmpeg")
@@ -1623,18 +1657,52 @@ class ColabController:
         with tempfile.TemporaryDirectory(prefix="novelagy_voice_") as tmp:
             in_path = Path(tmp) / f"input{suffix}"
             in_path.write_bytes(raw_bytes)
+            source_for_norm = in_path
+            source_already_trimmed = False
+            vocal_separated = False
+
+            # 若启用自动去背景音且 ONNX 模型已就绪：先裁切为 44.1kHz 立体声，再执行 MDX-Net 人声分离
+            model_path = self._vocal_model_path()
+            if remove_bgm and model_path.is_file():
+                clip_stereo = Path(tmp) / "clip_stereo.wav"
+                vocals_stereo = Path(tmp) / "vocals_stereo.wav"
+                clip_cmd = [ffmpeg_bin, "-nostdin", "-hide_banner", "-loglevel", "error", "-y"]
+                if use_manual_trim and clip_start > 0:
+                    clip_cmd += ["-ss", f"{clip_start:.3f}"]
+                clip_cmd += [
+                    "-i", str(in_path),
+                    "-t", f"{clip_dur:.3f}",
+                    "-ac", "2",
+                    "-ar", "44100",
+                    "-c:a", "pcm_s16le",
+                    str(clip_stereo),
+                ]
+                cproc = subprocess.run(clip_cmd, capture_output=True)
+                if cproc.returncode == 0 and clip_stereo.is_file() and clip_stereo.stat().st_size > 4096:
+                    try:
+                        from vocal_separator import get_vocal_separator
+
+                        sep = get_vocal_separator(model_path)
+                        sep.separate_wav_file(clip_stereo, vocals_stereo)
+                        if vocals_stereo.is_file() and vocals_stereo.stat().st_size > 4096:
+                            source_for_norm = vocals_stereo
+                            source_already_trimmed = True
+                            vocal_separated = True
+                    except Exception as exc:
+                        print(f"[NovelAGY] 人声分离失败，已降级为原音处理: {exc}", flush=True)
+
             tmp_out = Path(tmp) / "out.wav"
 
             def _run_ffmpeg(af_filter: str | None) -> bool:
                 cmd = [ffmpeg_bin, "-nostdin", "-hide_banner", "-loglevel", "error", "-y"]
-                if use_manual_trim and clip_start > 0:
+                if not source_already_trimmed and use_manual_trim and clip_start > 0:
                     cmd += ["-ss", f"{clip_start:.3f}"]
-                cmd += ["-i", str(in_path)]
+                cmd += ["-i", str(source_for_norm)]
                 if af_filter:
                     cmd += ["-af", af_filter]
+                if not source_already_trimmed:
+                    cmd += ["-t", f"{clip_dur:.3f}"]
                 cmd += [
-                    "-t",
-                    f"{clip_dur:.3f}",
                     "-ac",
                     "1",
                     "-ar",
@@ -1648,7 +1716,6 @@ class ColabController:
 
             ok = False
             if not use_manual_trim:
-                # 未手动指定区间时，优先去开头静音 + 响度归一化
                 ok = _run_ffmpeg("silenceremove=start_periods=1:start_silence=0.1:start_threshold=-42dB,loudnorm=I=-16:TP=-1.5:LRA=11")
                 if ok and self._probe_wav_duration_sec(tmp_out) < 2.0:
                     ok = False
@@ -1664,7 +1731,27 @@ class ColabController:
                 raise ValueError(f"裁切后的有效音频仅 {dur:.1f} 秒，请调整起止秒数或换一段更长的人声")
             out_wav.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(tmp_out, out_wav)
-            return dur
+            return dur, vocal_separated
+
+    def _prepare_reference_wav(
+        self,
+        raw_bytes: bytes,
+        filename: str,
+        out_wav: Path,
+        start_sec: float | None = None,
+        end_sec: float | None = None,
+        remove_bgm: bool = False,
+    ) -> float:
+        """向后兼容封装：返回裁剪并规范化后的 WAV 时长（秒）。"""
+        dur, _ = self._prepare_reference_wav_ex(
+            raw_bytes,
+            filename,
+            out_wav,
+            start_sec=start_sec,
+            end_sec=end_sec,
+            remove_bgm=remove_bgm,
+        )
+        return dur
 
     def _transcribe_wav_offline(self, wav_path: Path) -> str:
         """在沙盒 CPU 上使用 faster-whisper 离线自动转写参考音频台词（通过 ffmpeg 解码 16k PCM 绕过 PyAV 版本差异）。"""
