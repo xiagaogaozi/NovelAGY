@@ -262,6 +262,22 @@ class IGSStore:
         (fp := tdir / f"{stem}.{safe_ext}").write_bytes(raw_bytes)
         return f"/user/images/{safe_dir}/{fp.name}"
 
+    def delete_global_file(self, filename: str) -> bool:
+        fp = self.read_global_file(filename)
+        return (fp.unlink(missing_ok=True) or True) if fp else False
+
+    def list_user_images(self, folder: str = "", sort_field: str = "date", sort_order: str = "asc") -> list[str]:
+        parts = [p for p in Path(folder or "").parts if p not in ("", ".", "..")]
+        tdir = (self.global_images_dir.joinpath(*parts) if parts else self.global_images_dir).resolve()
+        if not str(tdir).startswith(str(self.global_images_dir.resolve())) or not tdir.is_dir():
+            return []
+        files = sorted((fp for fp in tdir.iterdir() if fp.is_file()), key=(lambda p: p.stat().st_mtime) if sort_field == "date" else (lambda p: p.name.lower()), reverse=(sort_order == "desc"))
+        return [fp.name for fp in files]
+
+    def delete_user_image(self, rel_path: str) -> bool:
+        fp = self.resolve_user_image(re.sub(r"^/?user/images/", "", (rel_path or "").strip()))
+        return (fp.unlink(missing_ok=True) or True) if fp else False
+
     def resolve_user_image(self, rel_path: str) -> Path | None:
         parts = [p for p in Path(rel_path).parts if p not in ("", ".", "..")]
         fp = self.global_images_dir.joinpath(*parts).resolve() if parts else None

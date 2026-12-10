@@ -11,9 +11,22 @@
   let currentSessionId = String(cfg.sessionId || '');
   let currentModel = String(cfg.model || '');
 
-  // 1. 透明反代前缀改写与 Bearer 鉴权头注入
+  // 1. 透明反代前缀改写（兼容带/不带前导斜杠的相对路径与 <img src>）与 Bearer 鉴权头注入
   const REWRITE_PREFIXES = ['/api/', '/user/', '/proxy/', '/igs-dist/', '/igs-host/', '/characters/'];
-  const rewriteUrl = (u) => (typeof u === 'string' && BASE && REWRITE_PREFIXES.some((p) => u.startsWith(p))) ? BASE + u : u;
+  const REL_PREFIXES = ['api/', 'user/', 'proxy/', 'characters/'];
+  const rewriteUrl = (u) => {
+    if (typeof u !== 'string') return u;
+    if (REL_PREFIXES.some((p) => u.startsWith(p))) return (BASE ? BASE + '/' : '/') + u;
+    return (BASE && REWRITE_PREFIXES.some((p) => u.startsWith(p))) ? BASE + u : u;
+  };
+  const imgSrcDesc = Object.getOwnPropertyDescriptor(HTMLImageElement.prototype, 'src');
+  if (imgSrcDesc?.set) {
+    Object.defineProperty(HTMLImageElement.prototype, 'src', { ...imgSrcDesc, set(v) { imgSrcDesc.set.call(this, rewriteUrl(v)); } });
+  }
+  const origSetAttr = Element.prototype.setAttribute;
+  Element.prototype.setAttribute = function (k, v) {
+    return origSetAttr.call(this, k, (k === 'src' || k === 'href') && typeof v === 'string' ? rewriteUrl(v) : v);
+  };
   const isOurBackend = (u) => {
     if (typeof u !== 'string') return false;
     if (u.startsWith('/') && !u.startsWith('//')) return true;

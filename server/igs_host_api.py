@@ -291,6 +291,12 @@ def register_igs_routes(app: FastAPI, *, igs_store: IGSStore, igs_updater: IGSUp
             raise HTTPException(status_code=404, detail="文件不存在")
         return FileResponse(str(fp), headers={"Cache-Control": "no-store"})
 
+    @app.post("/api/files/delete", dependencies=auth_dep)
+    async def st_compat_delete_file(request: Request) -> dict[str, Any]:
+        raw = str((await request.json()).get("path") or "").strip().lstrip("/")
+        fname = raw[len("user/files/"):] if raw.startswith("user/files/") else raw
+        return {"ok": igs_store.delete_global_file(fname)}
+
     @app.post("/api/images/upload", dependencies=auth_dep)
     async def st_compat_upload_image(request: Request) -> dict[str, Any]:
         body = await request.json()
@@ -300,7 +306,17 @@ def register_igs_routes(app: FastAPI, *, igs_store: IGSStore, igs_updater: IGSUp
             raise HTTPException(status_code=400, detail=f"无效图片数据：{exc}") from exc
         return {"path": igs_store.save_uploaded_image(str(body.get("ch_name") or "igs-media"), str(body.get("filename") or f"img_{int(time.time() * 1000)}"), str(body.get("format") or "png"), raw)}
 
+    @app.post("/api/images/list", dependencies=auth_dep)
+    async def st_compat_list_images(request: Request) -> list[str]:
+        body = await request.json()
+        return igs_store.list_user_images(str(body.get("folder") or ""), str(body.get("sortField") or "date"), str(body.get("sortOrder") or "asc"))
+
+    @app.post("/api/images/delete", dependencies=auth_dep)
+    async def st_compat_delete_image(request: Request) -> dict[str, Any]:
+        return {"ok": igs_store.delete_user_image(str((await request.json()).get("path") or ""))}
+
     @app.get("/user/images/{rel_path:path}", dependencies=auth_dep)
+    @app.get("/igs-host/user/images/{rel_path:path}", dependencies=auth_dep)
     async def st_compat_get_image(rel_path: str) -> FileResponse:
         if not (fp := igs_store.resolve_user_image(rel_path)):
             raise HTTPException(status_code=404, detail="图片不存在")

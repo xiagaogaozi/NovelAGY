@@ -135,6 +135,10 @@ def test_igs_store_isolation_dual_view_and_png_import(tmp_path: Path) -> None:
     )
     assert img_up.status_code == 200
     assert client.get(img_up.json()["path"], headers=hdrs).status_code == 200
+    assert "test_cg.png" in client.post("/api/images/list", json={"folder": "igs-media"}, headers=hdrs).json()
+    assert client.post("/api/images/delete", json={"path": img_up.json()["path"]}, headers=hdrs).json()["ok"] is True
+    assert client.get(img_up.json()["path"], headers=hdrs).status_code == 404
+    assert client.post("/api/files/delete", json={"path": f_up.json()["path"]}, headers=hdrs).json()["ok"] is True
 
     # 5. 导入 SillyTavern PNG 角色卡（含内嵌世界书）
     imp = client.post(
