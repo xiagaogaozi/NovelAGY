@@ -124,10 +124,17 @@ def _sanitize_name(raw: str, fallback: str = "未命名", max_len: int = 60) -> 
     return cleaned or fallback
 
 
+def _normalize_imported_body(body: str) -> str:
+    """清理导入正文中每段段首与段尾多余空白（含全角空格），由阅读器排版开关统一控制首行缩进与段距。"""
+    normalized = body.replace("\r\n", "\n").replace("\r", "\n")
+    paragraphs = [line.strip() for line in normalized.split("\n") if line.strip()]
+    return "\n\n".join(paragraphs)
+
+
 def _ensure_leading_title(title: str, body: str) -> str:
-    """确保落盘章节正文的第一行保留章节标题，方便阅读器首行大号加粗渲染且不重复。"""
+    """确保落盘章节正文的第一行保留章节标题并清理每段段首多余空白，方便阅读器统一排版。"""
     t = title.strip()
-    b = body.strip()
+    b = _normalize_imported_body(body)
     if not t:
         return b
     if not b:
@@ -706,7 +713,7 @@ class NovelStore:
         for idx, (ch_title, ch_body) in enumerate(chapters, start=1):
             safe_ch_title = _sanitize_name(ch_title, fallback=f"第{idx}章", max_len=50)
             file_path = chapters_dir / f"{idx:04d}_{safe_ch_title}.txt"
-            file_path.write_text(ch_body, encoding="utf-8")
+            file_path.write_text(ch_body, encoding="utf-8", newline="\n")
 
         proj.chapter_count = len(chapters)
         proj.updated_at = time.time()

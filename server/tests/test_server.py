@@ -369,9 +369,10 @@ def test_import_txt_and_epub_book(tmp_path: Path) -> None:
         "序章 风起云涌\n"
         "黑云压城，少年站在雨夜屋檐下。\n\n"
         "第一章 初入江湖\n"
-        "清晨的露水打湿了青石板路。\n\n"
+        "\u3000\u3000清晨的露水打湿了青石板路。\n"
+        "\u3000\u3000街角茶摊刚升起一缕青烟。\n\n"
         "第二章 夜探古寺\n"
-        "残月如钩，庙门吱呀一声被推开。\n"
+        "    残月如钩，庙门吱呀一声被推开。\n"
     ).encode("gb18030")
     resp_txt = client.post(
         "/api/projects/import",
@@ -390,8 +391,7 @@ def test_import_txt_and_epub_book(tmp_path: Path) -> None:
         params={"chapter_id": ch_list[2]["id"]},
         headers=headers,
     ).json()["chapter"]["content"]
-    assert ch2_content.splitlines()[0] == "第一章 初入江湖"
-    assert "青石板路" in ch2_content
+    assert ch2_content == "第一章 初入江湖\n\n清晨的露水打湿了青石板路。\n\n街角茶摊刚升起一缕青烟。"
 
     # 再次同名上传应自动防覆盖重命名
     resp_dup = client.post(
