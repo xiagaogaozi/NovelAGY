@@ -649,6 +649,18 @@ class NovelStore:
             start_idx = first_pos
 
         updated = normalized[:start_idx] + new_norm + normalized[start_idx + len(orig_norm) :]
+        if new_norm == "":
+            # 直接删除整段时，收敛衔接处多余的 3 个及以上连续空行
+            left = normalized[:start_idx]
+            right = normalized[start_idx + len(orig_norm) :]
+            if left.endswith("\n\n") and right.startswith("\n"):
+                right = right.lstrip("\n")
+                updated = left + right
+            elif left.endswith("\n") and right.startswith("\n\n"):
+                right = "\n" + right.lstrip("\n")
+                updated = left + right
+            elif not left and right.startswith("\n"):
+                updated = right.lstrip("\n")
         path.write_text(updated, encoding="utf-8")
         info = ChapterInfo(
             id=chapter_id,

@@ -24,6 +24,7 @@ final class NovelPageViewController: UIViewController, UITextViewDelegate, UIGes
     private var crossPageSelectionGlobalRange: NSRange?
 
     var onManualEdit: ((TextSelectionPayload) -> Void)?
+    var onDeleteSelection: ((TextSelectionPayload) -> Void)?
     var onSendToAGY: ((TextSelectionPayload) -> Void)?
     var onStartTTSFromOffset: ((Int) -> Void)?
     var onTapParagraphOffset: ((Int) -> Void)?
@@ -480,6 +481,10 @@ final class NovelPageViewController: UIViewController, UITextViewDelegate, UIGes
         let editAction = UIAction(title: "修改", image: UIImage(systemName: "pencil")) { [weak self] _ in
             self?.onManualEdit?(payload)
         }
+        let deleteAction = UIAction(title: "删除", image: UIImage(systemName: "trash"), attributes: .destructive) { [weak self, weak textView] _ in
+            textView?.selectedTextRange = nil
+            self?.onDeleteSelection?(payload)
+        }
         let agyAction = UIAction(title: "发给AGY", image: UIImage(systemName: "sparkles")) { [weak self] _ in
             self?.onSendToAGY?(payload)
         }
@@ -491,7 +496,7 @@ final class NovelPageViewController: UIViewController, UITextViewDelegate, UIGes
         }
 
         let localizedRest = localizeMenuElements(suggestedActions, dropCopy: true)
-        return UIMenu(children: [editAction, agyAction, ttsAction, copyAction] + localizedRest)
+        return UIMenu(children: [editAction, deleteAction, agyAction, ttsAction, copyAction] + localizedRest)
     }
 
     /// 将系统菜单中的英文项兜底翻译为简体中文，并移除重复的 Copy（改用支持跨页的自定义「复制」）

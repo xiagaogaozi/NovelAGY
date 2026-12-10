@@ -34,6 +34,7 @@ struct PageCurlContainerView: UIViewControllerRepresentable {
     let onToggleOverlay: () -> Void
     let onSwipeDownBookmark: () -> Void
     let onManualEdit: (TextSelectionPayload) -> Void
+    let onDeleteSelection: (TextSelectionPayload) -> Void
     let onSendToAGY: (TextSelectionPayload) -> Void
     let onStartTTSFromOffset: (Int) -> Void
     let onTapParagraphOffset: (Int) -> Void
@@ -229,6 +230,7 @@ struct PageCurlContainerView: UIViewControllerRepresentable {
 
         private func attachCallbacks(to vc: NovelPageViewController) {
             vc.onManualEdit = parent.onManualEdit
+            vc.onDeleteSelection = parent.onDeleteSelection
             vc.onSendToAGY = parent.onSendToAGY
             vc.onStartTTSFromOffset = parent.onStartTTSFromOffset
             vc.onTapParagraphOffset = parent.onTapParagraphOffset

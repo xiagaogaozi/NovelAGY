@@ -615,56 +615,68 @@ class ColabController:
         self._proxy_token = ""
         return unassigned
 
-    async def _upload_drama3_assets(self, client: httpx.AsyncClient, purl: str, phdrs: dict[str, str], assets_dir: Path) -> None:
+    async def _upload_drama3_assets(self, purl: str, phdrs: dict[str, str], assets_dir: Path) -> None:
         """通过 Jupyter Contents API 将私有配置、SSH 隧道密钥与自定义音色上传至 Colab /content/ 目录。"""
-        # 探测 Jupyter Contents API 根目录是否为 "/"（若是则目标前缀为 "content/"）
-        prefix = ""
-        try:
-            r_root = await client.get(f"{purl}/api/contents", headers=phdrs)
-            if r_root.status_code == 200:
-                names = {item.get("name") for item in (r_root.json().get("content") or []) if isinstance(item, dict)}
-                if "content" in names:
-                    prefix = "content/"
-        except Exception:
-            pass
+        # 关闭 keep-alive 复用连接，彻底杜绝透明代理环境下半关闭 CLOSE-WAIT 导致上传永久卡死
+        upload_timeout = httpx.Timeout(connect=15.0, read=45.0, write=45.0, pool=15.0)
+        upload_limits = httpx.Limits(max_keepalive_connections=0, max_connections=4)
+        async with httpx.AsyncClient(timeout=upload_timeout, limits=upload_limits) as client:
+            prefix = ""
+            try:
+                r_root = await client.get(f"{purl}/api/contents", headers=phdrs)
+                if r_root.status_code == 200:
+                    names = {item.get("name") for item in (r_root.json().get("content") or []) if isinstance(item, dict)}
+                    if "content" in names:
+                        prefix = "content/"
+            except Exception:
+                pass
 
-        # 创建 /content/drama3_voices 目录
-        await client.put(f"{purl}/api/contents/{prefix}drama3_voices", headers=phdrs, json={"type": "directory"})
+            await client.put(f"{purl}/api/contents/{prefix}drama3_voices", headers=phdrs, json={"type": "directory"})
 
-        # 上传除 .ipynb / drama3_config.json 外的所有资产（SSH 私钥、mucheng.wav 等）
-        for fp in sorted(assets_dir.iterdir()):
-            if not fp.is_file():
-                continue
-            if fp.suffix.lower() == ".ipynb" or fp.name == "drama3_config.json":
-                continue
-            b64 = base64.b64encode(fp.read_bytes()).decode("ascii")
-            resp = await client.put(
-                f"{purl}/api/contents/{prefix}drama3_voices/{fp.name}",
-                headers=phdrs,
-                json={"type": "file", "format": "base64", "content": b64},
-            )
-            if resp.status_code not in (200, 201):
-                raise RuntimeError(f"上传资产 {fp.name} 失败 (HTTP {resp.status_code})")
+            files_to_upload = [
+                fp for fp in sorted(assets_dir.iterdir())
+                if fp.is_file() and fp.suffix.lower() != ".ipynb" and fp.name != "drama3_config.json"
+            ]
+            total_files = len(files_to_upload) + 1
 
-        # 生成并上传 /content/drama3_runtime_cfg.json（免 Drive 弹窗模式，本地盘运行）
-        cfg = json.loads((assets_dir / "drama3_config.json").read_text(encoding="utf-8"))
-        runtime_cfg = dict(cfg)
-        runtime_cfg["voice_dir"] = "/content/drama3_voices"
-        runtime_cfg["no_drive_mode"] = True
-        runtime_cfg["vps_ssh_key_or_pass"] = "/content/drama3_voices/id_ed25519"
-        if str(runtime_cfg.get("tunnel_mode") or "auto") in ("auto", "vps_ssh"):
-            runtime_cfg["tunnel_mode"] = "vps_ssh"
-            runtime_cfg["resolved_tunnel"] = "vps_ssh"
-        else:
-            runtime_cfg["resolved_tunnel"] = runtime_cfg.get("tunnel_mode")
-        cfg_b64 = base64.b64encode(json.dumps(runtime_cfg, ensure_ascii=False, indent=2).encode("utf-8")).decode("ascii")
-        r_cfg = await client.put(
-            f"{purl}/api/contents/{prefix}drama3_runtime_cfg.json",
-            headers=phdrs,
-            json={"type": "file", "format": "base64", "content": cfg_b64},
-        )
-        if r_cfg.status_code not in (200, 201):
-            raise RuntimeError(f"上传 drama3_runtime_cfg.json 失败 (HTTP {r_cfg.status_code})")
+            async def _put_file_with_retry(rel_path: str, payload_bytes: bytes, label: str, idx: int) -> None:
+                b64 = base64.b64encode(payload_bytes).decode("ascii")
+                last_exc: Exception | None = None
+                for attempt in range(1, 4):
+                    self._set_power(
+                        "starting",
+                        f"[1/4] 正在同步 {label} ({idx}/{total_files})" + (f" [重试 {attempt}/3]" if attempt > 1 else "") + "...",
+                    )
+                    try:
+                        resp = await client.put(
+                            f"{purl}/api/contents/{prefix}{rel_path}",
+                            headers=phdrs,
+                            json={"type": "file", "format": "base64", "content": b64},
+                        )
+                        if resp.status_code in (200, 201):
+                            return
+                        last_exc = RuntimeError(f"HTTP {resp.status_code}")
+                    except Exception as exc:
+                        last_exc = exc
+                    await asyncio.sleep(1.5 * attempt)
+                raise RuntimeError(f"上传资产 {label} 失败（已重试 3 次）: {last_exc}")
+
+            for i, fp in enumerate(files_to_upload, start=1):
+                await _put_file_with_retry(f"drama3_voices/{fp.name}", fp.read_bytes(), fp.name, i)
+
+            # 生成并上传 /content/drama3_runtime_cfg.json（免 Drive 弹窗模式，本地盘运行）
+            cfg = json.loads((assets_dir / "drama3_config.json").read_text(encoding="utf-8"))
+            runtime_cfg = dict(cfg)
+            runtime_cfg["voice_dir"] = "/content/drama3_voices"
+            runtime_cfg["no_drive_mode"] = True
+            runtime_cfg["vps_ssh_key_or_pass"] = "/content/drama3_voices/id_ed25519"
+            if str(runtime_cfg.get("tunnel_mode") or "auto") in ("auto", "vps_ssh"):
+                runtime_cfg["tunnel_mode"] = "vps_ssh"
+                runtime_cfg["resolved_tunnel"] = "vps_ssh"
+            else:
+                runtime_cfg["resolved_tunnel"] = runtime_cfg.get("tunnel_mode")
+            cfg_bytes = json.dumps(runtime_cfg, ensure_ascii=False, indent=2).encode("utf-8")
+            await _put_file_with_retry("drama3_runtime_cfg.json", cfg_bytes, "drama3_runtime_cfg.json", total_files)
 
     async def _run_jupyter_cell(
         self,
@@ -797,10 +809,13 @@ class ColabController:
                 return
 
             phdrs = {"X-Colab-Runtime-Proxy-Token": ptok, "X-Colab-Client-Agent": "vscode"}
-            async with httpx.AsyncClient(timeout=60.0) as client:
-                self._set_power("starting", "[1/4] L4 已就绪，正在同步私有配置、SSH 密钥与音色...")
-                await self._upload_drama3_assets(client, purl, phdrs, assets_dir)
+            self._set_power("starting", "[1/4] L4 已就绪，正在同步私有配置、SSH 密钥与音色...")
+            await asyncio.wait_for(self._upload_drama3_assets(purl, phdrs, assets_dir), timeout=240.0)
 
+            async with httpx.AsyncClient(
+                timeout=httpx.Timeout(connect=15.0, read=35.0, write=35.0, pool=15.0),
+                limits=httpx.Limits(max_keepalive_connections=0, max_connections=4),
+            ) as client:
                 rk = await client.post(f"{purl}/api/kernels", headers=phdrs, json={"name": "python3"})
                 if rk.status_code not in (200, 201):
                     raise RuntimeError(f"创建 Colab Python Kernel 失败 (HTTP {rk.status_code})")
@@ -864,7 +879,13 @@ class ColabController:
         except asyncio.CancelledError:
             return
         except Exception as exc:
-            first_line = (str(exc) or "").splitlines()[0][:180]
+            first_line = (str(exc) or repr(exc)).splitlines()[0][:180]
+            # 若本次开机中途异常且已分配了新 GPU，自动释放防止空转扣费
+            if self._active_endpoint:
+                try:
+                    await self._unassign_all_runtimes()
+                except Exception:
+                    pass
             self._set_power("error", f"自动开机异常：{first_line}")
 
     def _start_keepalive(self, purl: str, ptok: str, kernel_id: str = "") -> None:
@@ -1354,7 +1375,10 @@ class ColabController:
         purl, ptok = proxy
         phdrs = {"X-Colab-Runtime-Proxy-Token": ptok, "X-Colab-Client-Agent": "vscode"}
         try:
-            async with httpx.AsyncClient(timeout=45.0) as client:
+            async with httpx.AsyncClient(
+                timeout=httpx.Timeout(connect=15.0, read=45.0, write=45.0, pool=15.0),
+                limits=httpx.Limits(max_keepalive_connections=0, max_connections=4),
+            ) as client:
                 prefix = ""
                 r_root = await client.get(f"{purl}/api/contents", headers=phdrs)
                 if r_root.status_code == 200:

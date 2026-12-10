@@ -249,6 +249,10 @@ struct NovelReaderView: View {
                                 crossPageSelectionRange = nil
                                 manualEditItem = IdentifiablePayload(payload: payload)
                             },
+                            onDeleteSelection: { payload in
+                                crossPageSelectionRange = nil
+                                deleteSelectionDirectly(payload, detail: detail)
+                            },
                             onSendToAGY: { payload in
                                 crossPageSelectionRange = nil
                                 sendPayloadToAGY(payload, detail: detail)
@@ -386,6 +390,21 @@ struct NovelReaderView: View {
                 Button {
                     if let payload = buildPayloadFromGlobalRange(range, detail: detail) {
                         crossPageSelectionRange = nil
+                        deleteSelectionDirectly(payload, detail: detail)
+                    }
+                } label: {
+                    Label("删除", systemImage: "trash")
+                        .font(.caption.weight(.semibold))
+                        .foregroundColor(.white)
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 8)
+                        .background(p.danger)
+                        .clipShape(RoundedRectangle(cornerRadius: 8))
+                }
+
+                Button {
+                    if let payload = buildPayloadFromGlobalRange(range, detail: detail) {
+                        crossPageSelectionRange = nil
                         sendPayloadToAGY(payload, detail: detail)
                     }
                 } label: {
@@ -471,6 +490,27 @@ struct NovelReaderView: View {
         let before = fullNS.substring(with: NSRange(location: beforeStart, length: max(0, safeLoc - beforeStart)))
         let after = fullNS.substring(with: NSRange(location: afterStart, length: min(120, fullNS.length - afterStart)))
         return TextSelectionPayload(selectedText: selected, globalOffset: safeLoc, contextBefore: before, contextAfter: after)
+    }
+
+    private func deleteSelectionDirectly(_ payload: TextSelectionPayload, detail: ChapterDetail) {
+        guard let pid = connection.selectedProjectId else { return }
+        let removedChars = payload.selectedText.count
+        Task {
+            do {
+                let updated = try await connection.replaceExcerpt(
+                    projectId: pid,
+                    chapterId: detail.id,
+                    originalText: payload.selectedText,
+                    newText: "",
+                    offsetHint: payload.globalOffset
+                )
+                chapterDetail = updated
+                repaginate(keepProgress: true)
+                showToast("已删除 \(removedChars) 字")
+            } catch {
+                showToast("删除失败：\(error.localizedDescription)")
+            }
+        }
     }
 
     private func sendPayloadToAGY(_ payload: TextSelectionPayload, detail: ChapterDetail) {

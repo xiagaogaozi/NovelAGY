@@ -65,6 +65,14 @@ private struct RootContainerView: View {
 
     private let drawerSpring = Animation.spring(response: 0.28, dampingFraction: 0.9)
 
+    /// 沉浸阅读：在阅读页且未唤出菜单/章节目录时，隐藏顶部 iOS 系统时间与状态栏；唤出菜单时再显示
+    private var shouldHideStatusBar: Bool {
+        connection.pairing != nil
+            && activeScreen == .reader
+            && !showReaderOverlay
+            && !isChapterDrawerOpen
+    }
+
     var body: some View {
         let p = theme.palette
         ZStack(alignment: .leading) {
@@ -73,6 +81,22 @@ private struct RootContainerView: View {
             } else {
                 ZStack(alignment: .leading) {
                     threeLayerDrawerContainer(p: p)
+
+                    // 阅读页悬浮上下栏放在裁切容器外层并直铺整屏，确保顶栏与底栏整块实心铺满状态栏/底部安全区不镂空
+                    if activeScreen == .reader && showReaderOverlay {
+                        GeometryReader { overlayGeo in
+                            readerOverlayView(
+                                p: p,
+                                screenWidth: max(overlayGeo.size.width, 1),
+                                safeTop: overlayGeo.safeAreaInsets.top,
+                                safeBottom: overlayGeo.safeAreaInsets.bottom
+                            )
+                            .ignoresSafeArea()
+                        }
+                        .offset(x: readerReturnDrag)
+                        .transition(.opacity)
+                        .zIndex(12)
+                    }
 
                     // 侧边章节目录 & 书签抽屉（仅小说阅读页使用）
                     if isChapterDrawerOpen {
@@ -162,6 +186,8 @@ private struct RootContainerView: View {
         .onOpenURL { url in
             handleIncomingBookURL(url)
         }
+        .statusBarHidden(shouldHideStatusBar)
+        .animation(.easeInOut(duration: 0.18), value: shouldHideStatusBar)
     }
 
     // MARK: - 三层常驻推拉式抽屉架构（左：项目抽屉 | 中：AGY 对话 | 右：小说阅读页）
@@ -332,12 +358,6 @@ private struct RootContainerView: View {
                             isTTSEngineSettingsOpen = true
                         }
                     )
-
-                    if activeScreen == .reader && showReaderOverlay {
-                        readerOverlayView(p: p, screenWidth: w)
-                            .transition(.opacity)
-                            .zIndex(10)
-                    }
                 }
                 .background(p.bgCanvas.ignoresSafeArea())
                 .clipShape(RoundedRectangle(cornerRadius: readerCornerRadius, style: .continuous))
@@ -522,65 +542,71 @@ private struct RootContainerView: View {
     }
 
     @ViewBuilder
-    private func readerOverlayView(p: AntigravityPalette, screenWidth: CGFloat) -> some View {
+    private func readerOverlayView(p: AntigravityPalette, screenWidth: CGFloat, safeTop: CGFloat, safeBottom: CGFloat) -> some View {
+        let effectiveTop = max(safeTop, 20)
         VStack(spacing: 0) {
-            // 小说页悬浮顶栏：最左上角纯左箭头图标返回 AGY（无文字），中间书名章节，右侧「日夜模式」+「搜全文」
-            HStack(spacing: 8) {
-                Button {
-                    returnToChatWithDrawerAnimation()
-                } label: {
-                    Image(systemName: "chevron.left")
-                        .font(.system(size: 19, weight: .semibold))
-                        .foregroundColor(p.textPrimary)
-                        .frame(width: 34, height: 36, alignment: .leading)
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
+            // 小说页悬浮顶栏：整块实心从屏幕最顶端 0pt 延伸至顶栏下缘，绝不镂空
+            VStack(spacing: 0) {
+                Color.clear
+                    .frame(height: effectiveTop)
 
-                VStack(alignment: .leading, spacing: 2) {
-                    HStack(spacing: 6) {
-                        Text(connection.selectedProjectId ?? "未选择小说")
-                            .font(.subheadline.weight(.semibold))
+                HStack(spacing: 8) {
+                    Button {
+                        returnToChatWithDrawerAnimation()
+                    } label: {
+                        Image(systemName: "chevron.left")
+                            .font(.system(size: 19, weight: .semibold))
                             .foregroundColor(p.textPrimary)
-                            .lineLimit(1)
-                        Circle()
-                            .fill(connection.isConnected ? Color.green : Color.orange)
-                            .frame(width: 7, height: 7)
+                            .frame(width: 34, height: 36, alignment: .leading)
+                            .contentShape(Rectangle())
                     }
-                    Text(readerBridge.currentChapterTitle.isEmpty ? "小说阅读器" : readerBridge.currentChapterTitle)
-                        .font(.caption)
-                        .foregroundColor(p.textSecondary)
-                        .lineLimit(1)
-                }
+                    .buttonStyle(.plain)
 
-                Spacer()
+                    VStack(alignment: .leading, spacing: 2) {
+                        HStack(spacing: 6) {
+                            Text(connection.selectedProjectId ?? "未选择小说")
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundColor(p.textPrimary)
+                                .lineLimit(1)
+                            Circle()
+                                .fill(connection.isConnected ? Color.green : Color.orange)
+                                .frame(width: 7, height: 7)
+                        }
+                        Text(readerBridge.currentChapterTitle.isEmpty ? "小说阅读器" : readerBridge.currentChapterTitle)
+                            .font(.caption)
+                            .foregroundColor(p.textSecondary)
+                            .lineLimit(1)
+                    }
 
-                Button {
-                    theme.toggleMode()
-                } label: {
-                    Image(systemName: theme.mode == .dark ? "sun.max" : "moon.stars")
-                        .font(.system(size: 19, weight: .regular))
-                        .foregroundColor(p.textPrimary)
-                        .frame(width: 36, height: 36)
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
+                    Spacer()
 
-                Button {
-                    showReaderOverlay = false
-                    isSearchOpen = true
-                } label: {
-                    Image(systemName: "magnifyingglass")
-                        .font(.system(size: 18, weight: .regular))
-                        .foregroundColor(p.textPrimary)
-                        .frame(width: 36, height: 36)
-                        .contentShape(Rectangle())
+                    Button {
+                        theme.toggleMode()
+                    } label: {
+                        Image(systemName: theme.mode == .dark ? "sun.max" : "moon.stars")
+                            .font(.system(size: 19, weight: .regular))
+                            .foregroundColor(p.textPrimary)
+                            .frame(width: 36, height: 36)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+
+                    Button {
+                        showReaderOverlay = false
+                        isSearchOpen = true
+                    } label: {
+                        Image(systemName: "magnifyingglass")
+                            .font(.system(size: 18, weight: .regular))
+                            .foregroundColor(p.textPrimary)
+                            .frame(width: 36, height: 36)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
                 }
-                .buttonStyle(.plain)
+                .padding(.horizontal, 14)
+                .padding(.vertical, 10)
             }
-            .padding(.horizontal, 14)
-            .padding(.vertical, 10)
-            .background(p.bgSurface.ignoresSafeArea(edges: .top))
+            .background(p.bgSurface)
             .overlay(Rectangle().fill(p.borderSubtle).frame(height: 0.5), alignment: .bottom)
             .gesture(
                 DragGesture(minimumDistance: 16)
@@ -684,8 +710,9 @@ private struct RootContainerView: View {
                 }
             }
             .padding(.horizontal, 12)
-            .padding(.vertical, 14)
-            .background(p.bgSurface.ignoresSafeArea(edges: .bottom))
+            .padding(.top, 14)
+            .padding(.bottom, max(safeBottom, 12) + 8)
+            .background(p.bgSurface)
             .overlay(Rectangle().fill(p.borderSubtle).frame(height: 0.5), alignment: .top)
             .gesture(
                 DragGesture(minimumDistance: 16)

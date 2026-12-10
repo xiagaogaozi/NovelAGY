@@ -627,3 +627,51 @@ def test_acp_large_json_line_and_reader_recovery(tmp_path: Path) -> None:
 
     asyncio.run(run())
 
+
+def test_tts_studio_web_auth_isolation_and_delete_excerpt(tmp_path: Path) -> None:
+    """验证独立 TTS 音色工坊网关的口令拦截、只读 Colab 状态、禁用管理/开关机路由，以及正文一键删除收敛空行。"""
+    from colab_controller import ColabController
+    from tts_studio_web import create_tts_studio_app
+
+    cfg_path = tmp_path / ".colab_config.json"
+    ctrl = ColabController(config_path=cfg_path)
+    ctrl.update_config({"tts_api_key": "secret-studio-key", "tts_base_url": "http://127.0.0.1:19999"})
+
+    studio_app = create_tts_studio_app(ctrl)
+    client = TestClient(studio_app)
+
+    # 1. 网页入口可达
+    home = client.get("/")
+    assert home.status_code == 200
+    assert "Drama 3 音色工坊" in home.text
+
+    # 2. 未鉴权/错口令严格 401
+    assert client.get("/studio-api/status").status_code == 401
+    assert client.get("/studio-api/status", headers={"X-Studio-Key": "wrong"}).status_code == 401
+    assert client.get("/studio-api/voices").status_code == 401
+
+    # 3. 正确口令只读查看状态与音色列表
+    hdrs = {"X-Studio-Key": "secret-studio-key"}
+    st = client.get("/studio-api/status", headers=hdrs)
+    assert st.status_code == 200
+    body = st.json()
+    assert body["online"] is False
+    assert "saved_voices_count" in body
+    assert client.get("/studio-api/voices", headers=hdrs).status_code == 200
+
+    # 4. 严格隔离管理接口、关机接口与小说主服务接口
+    assert client.post("/v1/admin/shutdown", headers=hdrs).status_code == 403
+    assert client.get("/admin", headers=hdrs).status_code == 403
+    assert client.post("/api/colab/start", headers=hdrs).status_code == 404
+    assert client.get("/api/projects", headers=hdrs).status_code == 404
+
+    # 5. 一键删除整段正文应正确清理衔接处多余空行
+    novels_root = tmp_path / "novels"
+    (novels_root / "书A").mkdir(parents=True)
+    ch_path = novels_root / "书A" / "第1章.txt"
+    ch_path.write_text("第一段。\n\n要删除的整段。\n\n第三段。\n", encoding="utf-8")
+    store = NovelStore(novels_root)
+    _, updated = store.replace_excerpt("书A", "第1章.txt", "要删除的整段。", "")
+    assert updated == "第一段。\n\n第三段。\n"
+
+

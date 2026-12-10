@@ -24,6 +24,7 @@ from pydantic import BaseModel
 from agent_backend import AgyAcpBackend, build_history_recovery_prompt, build_novel_prompt
 from audiobook_manager import AudiobookManager
 from colab_controller import ColabController
+from tts_studio_web import create_tts_studio_app
 from config import ServerConfig, load_or_create_token
 from conversation_store import ConversationStore
 from novel_store import NovelStore, NovelStoreError
@@ -296,9 +297,31 @@ def create_app(config: ServerConfig | None = None, backend: Any | None = None) -
         watcher.start()
         # 后台预热常驻 ACP 引擎与真实模型列表，不阻塞端口监听
         warmup_task = asyncio.create_task(agent.list_models(force_refresh=True))
+
+        # 若开启了独立 TTS 网页工坊端口（如沙盒内 NOVELAGY_TTS_STUDIO_PORT=18080 供 Cloudflare Tunnel 接入），
+        # 在同事件循环中挂载隔离的 studio_app（不暴露小说/AGY/Colab开关机）
+        studio_server: uvicorn.Server | None = None
+        studio_task: asyncio.Task[None] | None = None
+        studio_port_raw = (os.environ.get("NOVELAGY_TTS_STUDIO_PORT") or "").strip()
+        if studio_port_raw.isdigit() and int(studio_port_raw) > 0:
+            studio_port = int(studio_port_raw)
+            studio_app = create_tts_studio_app(colab_ctrl)
+            studio_cfg = uvicorn.Config(studio_app, host="127.0.0.1", port=studio_port, log_level="warning")
+            studio_server = uvicorn.Server(studio_cfg)
+            studio_server.install_signal_handlers = lambda: None  # type: ignore[method-assign]
+            studio_task = asyncio.create_task(studio_server.serve())
+            print(f"[NovelAGY] 独立 TTS 音色工坊网关已监听 http://127.0.0.1:{studio_port}")
+
         try:
             yield
         finally:
+            if studio_server is not None:
+                studio_server.should_exit = True
+            if studio_task is not None:
+                try:
+                    await asyncio.wait_for(studio_task, timeout=3.0)
+                except Exception:
+                    studio_task.cancel()
             warmup_task.cancel()
             watcher.stop()
             for t in list(active_tasks.values()):
