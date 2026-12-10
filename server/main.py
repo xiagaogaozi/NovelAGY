@@ -305,7 +305,7 @@ def create_app(config: ServerConfig | None = None, backend: Any | None = None) -
         studio_port_raw = (os.environ.get("NOVELAGY_TTS_STUDIO_PORT") or "").strip()
         if studio_port_raw.isdigit() and int(studio_port_raw) > 0:
             studio_port = int(studio_port_raw)
-            studio_app = create_tts_studio_app(colab_ctrl)
+            studio_app = create_tts_studio_app(colab)
             studio_cfg = uvicorn.Config(studio_app, host="127.0.0.1", port=studio_port, log_level="warning")
             studio_server = uvicorn.Server(studio_cfg)
             studio_server.install_signal_handlers = lambda: None  # type: ignore[method-assign]
