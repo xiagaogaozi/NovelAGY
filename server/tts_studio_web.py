@@ -2329,6 +2329,26 @@ def create_tts_studio_app(colab_ctrl: ColabController, user_store: StudioUserSto
 
         return {"ok": True, "voice_id": vid, "display_name": dname, "transcript": final_tr, "hot_reloaded": hot_ok, "message": msg}
 
+    def _run_prepare_wav(
+        raw: bytes,
+        filename: str,
+        out_wav: Path,
+        start_sec: float | None,
+        end_sec: float | None,
+        remove_bgm: bool,
+    ) -> tuple[float, bool]:
+        inst_dict = getattr(colab_ctrl, "__dict__", {})
+        if "_prepare_reference_wav" in inst_dict and "_prepare_reference_wav_ex" not in inst_dict:
+            return float(colab_ctrl._prepare_reference_wav(raw, filename, out_wav, start_sec, end_sec)), False
+        return colab_ctrl._prepare_reference_wav_ex(
+            raw,
+            filename,
+            out_wav,
+            start_sec=start_sec,
+            end_sec=end_sec,
+            remove_bgm=remove_bgm,
+        )
+
     @studio.post("/portal-api/voices/refine")
     async def portal_refine_voice(
         start_sec: float | None = Query(default=None),
@@ -2355,7 +2375,7 @@ def create_tts_studio_app(colab_ctrl: ColabController, user_store: StudioUserSto
         wav_path = rdir / "refined.wav"
         try:
             duration_sec, vocal_separated = await asyncio.to_thread(
-                colab_ctrl._prepare_reference_wav_ex,
+                _run_prepare_wav,
                 raw,
                 file.filename or "voice.mp3",
                 wav_path,
@@ -2479,7 +2499,7 @@ def create_tts_studio_app(colab_ctrl: ColabController, user_store: StudioUserSto
         tmp_wav = tdir / f"{vid}.wav"
         try:
             duration_sec, _ = await asyncio.to_thread(
-                colab_ctrl._prepare_reference_wav_ex,
+                _run_prepare_wav,
                 raw,
                 file.filename or "voice.mp3",
                 tmp_wav,
