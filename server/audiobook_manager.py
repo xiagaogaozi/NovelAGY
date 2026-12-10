@@ -9,6 +9,7 @@ import json
 import shutil
 import subprocess
 import time
+import unicodedata
 import zipfile
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -21,6 +22,55 @@ from novel_store import NovelStore, NovelStoreError
 
 AUDIOBOOK_DIR_NAME = "audiobook"
 _BREAKERS = frozenset("。！？；.!?")
+# 合法 MPEG1 Layer3 128kbps 44.1kHz 单帧静音（417 字节 ≈ 26.12ms），用于无 ffmpeg 环境兜底
+_SILENT_MP3_FRAME = b"\xff\xfb\x90\x64" + (b"\x00" * 413)
+
+
+def has_speakable_content(text: str) -> bool:
+    """判断段落是否包含可发声文字（字母/汉字/数字）；纯省略号、标点或分割线返回 False。"""
+    for ch in text or "":
+        cat = unicodedata.category(ch)
+        if cat and cat[0] in ("L", "N"):
+            return True
+    return False
+
+
+def write_silence_mp3(output_path: Path, duration_sec: float = 0.5) -> None:
+    """生成指定时长的纯静音 MP3，用于离线配音跳过纯标点段落时保留自然停顿。"""
+    dur = max(0.2, min(1.5, float(duration_sec)))
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    ffmpeg = shutil.which("ffmpeg")
+    if ffmpeg:
+        try:
+            subprocess.run(
+                [
+                    ffmpeg,
+                    "-nostdin",
+                    "-hide_banner",
+                    "-loglevel",
+                    "error",
+                    "-y",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "anullsrc=r=24000:cl=mono",
+                    "-t",
+                    f"{dur:.2f}",
+                    "-c:a",
+                    "libmp3lame",
+                    "-b:a",
+                    "128k",
+                    str(output_path),
+                ],
+                check=True,
+                timeout=15,
+            )
+            if output_path.is_file() and output_path.stat().st_size > 128:
+                return
+        except Exception:
+            pass
+    frames = max(8, int(round(dur / 0.02612)))
+    output_path.write_bytes(_SILENT_MP3_FRAME * frames)
 
 
 def _utf16_len(s: str) -> int:
@@ -498,9 +548,13 @@ class AudiobookManager:
                         seg_sha = hashlib.sha1(f"{job.voice}|{job.speed}|{seg['text']}".encode("utf-8")).hexdigest()[:12]
                         seg_file = tmp_dir / f"{s_idx:04d}_{seg_sha}.mp3"
                         if not seg_file.is_file() or seg_file.stat().st_size < 128:
-                            async with sem:
-                                mp3_bytes = await self._synthesize_segment_mp3(client, seg["text"], job.voice, job.speed)
-                            seg_file.write_bytes(mp3_bytes)
+                            if not has_speakable_content(seg["text"]):
+                                pause_sec = max(0.28, min(0.8, 0.5 / max(0.5, job.speed)))
+                                await asyncio.to_thread(write_silence_mp3, seg_file, pause_sec)
+                            else:
+                                async with sem:
+                                    mp3_bytes = await self._synthesize_segment_mp3(client, seg["text"], job.voice, job.speed)
+                                seg_file.write_bytes(mp3_bytes)
                         dur_ms = await asyncio.to_thread(probe_audio_duration_ms, seg_file)
                         seg_files[s_idx] = seg_file
                         seg_durs[s_idx] = dur_ms

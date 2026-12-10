@@ -429,6 +429,7 @@ final class SpeechTTSManager: NSObject, ObservableObject {
         }
         if config.mode == .systemOffline {
             if isPlaying {
+                playbackTask?.cancel()
                 speechSynthesizer.pauseSpeaking(at: .immediate)
                 isPlaying = false
                 updateNowPlayingInfo()
@@ -444,6 +445,7 @@ final class SpeechTTSManager: NSObject, ObservableObject {
         }
 
         if isPlaying {
+            playbackTask?.cancel()
             audioPlayer?.pause()
             isPlaying = false
             updateNowPlayingInfo()
@@ -643,6 +645,17 @@ final class SpeechTTSManager: NSObject, ObservableObject {
         return utterance
     }
 
+    /// 判断一段文本是否包含可发声字符（汉字/各语种字母/数字）；纯省略号、纯标点、纯符号/分割线返回 false
+    static func hasSpeakableContent(_ text: String) -> Bool {
+        let speakable = CharacterSet.letters.union(.decimalDigits)
+        for scalar in text.unicodeScalars {
+            if speakable.contains(scalar) {
+                return true
+            }
+        }
+        return false
+    }
+
     private func playSegment(at index: Int) {
         guard index >= 0 && index < segments.count else {
             advanceToNextChapterIfPossible()
@@ -661,6 +674,21 @@ final class SpeechTTSManager: NSObject, ObservableObject {
         currentSegmentIndex = index
         currentSegmentRange = segments[index].globalRange
         lastError = nil
+
+        // 纯省略号 / 纯标点符号段落：绝不发给 TTS（防止神经模型瞎念乱叫），短暂静默停顿后自动跳过到下一段
+        if !Self.hasSpeakableContent(segments[index].text) {
+            isSynthesizing = false
+            isPlaying = true
+            updateNowPlayingInfo()
+            prefetchAhead(from: index)
+            let pauseSec = max(0.28, min(0.8, 0.5 / max(0.5, config.speed)))
+            playbackTask = Task { [weak self] in
+                try? await Task.sleep(nanoseconds: UInt64(pauseSec * 1_000_000_000))
+                guard !Task.isCancelled, let self, self.isActive, self.isPlaying else { return }
+                self.playSegment(at: index + 1)
+            }
+            return
+        }
 
         if config.mode == .systemOffline {
             isSynthesizing = false
@@ -701,8 +729,15 @@ final class SpeechTTSManager: NSObject, ObservableObject {
     }
 
     private func prefetchAhead(from currentIndex: Int) {
-        guard config.mode != .systemOffline else { return }
-        let targets = [currentIndex + 1, currentIndex + 2].filter { $0 < segments.count }
+        guard config.mode == .fishOfficial || config.mode == .fishSelfHosted else { return }
+        var targets: [Int] = []
+        var cursor = currentIndex + 1
+        while cursor < segments.count && targets.count < 2 {
+            if Self.hasSpeakableContent(segments[cursor].text) {
+                targets.append(cursor)
+            }
+            cursor += 1
+        }
         for idx in targets where prefetchTasks[idx] == nil {
             let text = segments[idx].text
             prefetchTasks[idx] = Task { [weak self] in

@@ -1031,6 +1031,17 @@ def test_user_state_sync_batch_chapters_and_full_voice_scan(tmp_path: Path) -> N
     assert ctrl.get_custom_voice_audio_path("furina_cn") == ad / "drama3_fast" / "furina_cn.wav"
     assert ctrl.get_custom_voice_audio_path("my_priv") == ad / "private_voices" / "my_priv.wav"
 
+    # 4. 纯标点/省略号段落过滤与静音生成（防止发给 TTS 瞎念）
+    from audiobook_manager import has_speakable_content, write_silence_mp3
+
+    for punct_only in ("……", "......", "“……”", "——", "？！", "  ***  ", "。。。"):
+        assert has_speakable_content(punct_only) is False
+    for speakable in ("你好", "……嗯。", "123", "A...", "「……」他说。"):
+        assert has_speakable_content(speakable) is True
+    silent_mp3 = tmp_path / "pause.mp3"
+    write_silence_mp3(silent_mp3, 0.45)
+    assert silent_mp3.is_file() and silent_mp3.stat().st_size > 256
+
 
 
 
