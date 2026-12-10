@@ -451,6 +451,25 @@ class NovelStore:
         self.root = root.resolve()
         self.ignored_dirs = set(ignored_dirs or ())
         self._char_count_cache: dict[str, tuple[int, int, int]] = {}
+        # 千章级长篇目录缓存：project_id -> (dir_mtime_ns, cached_at, chapters)
+        self._chapter_list_cache: dict[str, tuple[int, float, list[ChapterInfo]]] = {}
+
+    def invalidate_chapter_cache(self, project_id: str | None = None) -> None:
+        if project_id is None:
+            self._chapter_list_cache.clear()
+        else:
+            self._chapter_list_cache.pop(project_id, None)
+
+    def _chapters_root_mtime_ns(self, project_dir: Path) -> int:
+        mtimes = [project_dir.stat().st_mtime_ns]
+        for sub_name in CHAPTER_DIR_CANDIDATES:
+            sub = project_dir / sub_name
+            if sub.is_dir():
+                try:
+                    mtimes.append(sub.stat().st_mtime_ns)
+                except OSError:
+                    pass
+        return max(mtimes)
 
     def _safe_project_dir(self, project_id: str) -> Path:
         if not project_id or "/" in project_id or "\\" in project_id or project_id in (".", ".."):
@@ -540,6 +559,7 @@ class NovelStore:
 
         project_dir = self._safe_project_dir(project_id)
         shutil.rmtree(project_dir)
+        self.invalidate_chapter_cache(project_id)
 
     def get_project_dir(self, project_id: str) -> Path:
         return self._safe_project_dir(project_id)
@@ -552,6 +572,12 @@ class NovelStore:
 
     def list_chapters(self, project_id: str) -> list[ChapterInfo]:
         project_dir = self._safe_project_dir(project_id)
+        dir_mtime = self._chapters_root_mtime_ns(project_dir)
+        cached_entry = self._chapter_list_cache.get(project_id)
+        now = time.time()
+        if cached_entry and cached_entry[0] == dir_mtime and (now - cached_entry[1]) < 30.0:
+            return list(cached_entry[2])
+
         files = self._find_chapter_files(project_dir)
         large_book = len(files) > 120
         result: list[ChapterInfo] = []
@@ -577,7 +603,23 @@ class NovelStore:
                     updated_at=st.st_mtime,
                 )
             )
-        return result
+        self._chapter_list_cache[project_id] = (dir_mtime, now, result)
+        return list(result)
+
+    def read_chapters_batch(self, project_id: str, chapter_ids: list[str], max_items: int = 8) -> list[tuple[ChapterInfo, str]]:
+        """单次批量读取多章正文（用于长篇翻页前后多章预取，减少公网 RTT）。"""
+        self._safe_project_dir(project_id)
+        out: list[tuple[ChapterInfo, str]] = []
+        seen: set[str] = set()
+        for cid in chapter_ids[:max_items]:
+            if not cid or cid in seen:
+                continue
+            seen.add(cid)
+            try:
+                out.append(self.read_chapter(project_id, cid))
+            except NovelStoreError:
+                continue
+        return out
 
     def _safe_chapter_file(self, project_id: str, chapter_id: str) -> Path:
         project_dir = self._safe_project_dir(project_id)
@@ -607,6 +649,7 @@ class NovelStore:
     def write_chapter(self, project_id: str, chapter_id: str, content: str) -> ChapterInfo:
         path = self._safe_chapter_file(project_id, chapter_id)
         path.write_text(content, encoding="utf-8")
+        self.invalidate_chapter_cache(project_id)
         return ChapterInfo(
             id=chapter_id,
             title=display_chapter_title(path),
@@ -669,6 +712,7 @@ class NovelStore:
             elif not left and right.startswith("\n"):
                 updated = right.lstrip("\n")
         path.write_text(updated, encoding="utf-8")
+        self.invalidate_chapter_cache(project_id)
         info = ChapterInfo(
             id=chapter_id,
             title=display_chapter_title(path),
@@ -717,6 +761,7 @@ class NovelStore:
 
         proj.chapter_count = len(chapters)
         proj.updated_at = time.time()
+        self.invalidate_chapter_cache(proj.id)
         return proj, len(chapters)
 
     def search_project(self, project_id: str, query: str, max_results: int = 300) -> list[dict[str, object]]:
@@ -770,6 +815,8 @@ class NovelStore:
                 f.write_text(updated, encoding="utf-8")
                 total_replacements += count
                 modified_chapters.append(f.relative_to(project_dir).as_posix())
+        if modified_chapters:
+            self.invalidate_chapter_cache(project_id)
         return {
             "replaced_count": total_replacements,
             "modified_chapters": modified_chapters,

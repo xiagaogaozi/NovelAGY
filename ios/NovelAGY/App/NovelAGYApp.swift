@@ -123,7 +123,10 @@ private struct RootContainerView: View {
                     if newPhase == .active && connection.pairing != nil {
                         Task {
                             await connection.resumeOnForeground()
+                            await connection.pullAndMergeRemoteUserState()
                         }
+                    } else if newPhase == .inactive || newPhase == .background {
+                        connection.flushPendingUserStateSync()
                     }
                 }
                 .sheet(isPresented: $isTypographySettingsOpen) {
@@ -154,7 +157,28 @@ private struct RootContainerView: View {
                     )
                 }
                 .sheet(isPresented: $isTTSEngineSettingsOpen) {
-                    TTSSettingsView()
+                    TTSSettingsView(
+                        currentChapterId: readerBridge.currentChapterId,
+                        onPlayOfflineChapter: { chId in
+                            tts.config.mode = .offlineAudiobook
+                            showReaderOverlay = false
+                            if chId == readerBridge.currentChapterId {
+                                startTTSRequestToken &+= 1
+                            } else {
+                                if let idx = connection.chapters.firstIndex(where: { $0.id == chId }) {
+                                    requestedChapterIndex = idx
+                                } else {
+                                    targetChapterHint = chId
+                                }
+                                DispatchQueue.main.asyncAfter(deadline: .now() + 0.45) {
+                                    startTTSRequestToken &+= 1
+                                }
+                            }
+                        },
+                        onOpenAudiobookConsole: {
+                            isAudiobookConsoleOpen = true
+                        }
+                    )
                 }
                 .sheet(isPresented: $isBookshelfOpen) {
                     BookshelfSheet { proj in
@@ -199,6 +223,7 @@ private struct RootContainerView: View {
             handleIncomingBookURL(url)
         }
         .onAppear {
+            connection.bindStateManagers(tts: tts, theme: theme)
             let live = hardwareSafeArea
             if live.top > 0 || live.bottom > 0 {
                 cachedSafeInsets = live

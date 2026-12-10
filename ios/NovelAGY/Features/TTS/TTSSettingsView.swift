@@ -2,9 +2,14 @@ import AVFoundation
 import SwiftUI
 
 struct TTSSettingsView: View {
+    @EnvironmentObject var connection: ConnectionManager
     @EnvironmentObject var tts: SpeechTTSManager
     @EnvironmentObject var theme: ThemeManager
     @Environment(\.dismiss) private var dismiss
+
+    var currentChapterId: String? = nil
+    var onPlayOfflineChapter: ((String) -> Void)? = nil
+    var onOpenAudiobookConsole: (() -> Void)? = nil
 
     @State private var officialKeyInput: String = ""
     @State private var selfHostedKeyInput: String = ""
@@ -13,6 +18,8 @@ struct TTSSettingsView: View {
 
     @State private var isTesting = false
     @State private var isLoadingVoices = false
+    @State private var isLoadingOfflineList = false
+    @State private var offlineChapters: [AudiobookChapterSummary] = []
     @State private var statusText: String?
     @State private var isError = false
     @State private var systemVoices: [SpeechTTSManager.SystemVoiceOption] = []
@@ -30,9 +37,11 @@ struct TTSSettingsView: View {
                     } else if tts.config.mode == .fishOfficial {
                         fishOfficialSection(p: p)
                         fishVoicePresetsSection(p: p)
-                    } else {
+                    } else if tts.config.mode == .fishSelfHosted {
                         fishSelfHostedSection(p: p)
                         fishVoicePresetsSection(p: p)
+                    } else {
+                        offlineAudiobookSection(p: p)
                     }
 
                     prosodySection(p: p)
@@ -47,7 +56,9 @@ struct TTSSettingsView: View {
                             .clipShape(RoundedRectangle(cornerRadius: 10))
                     }
 
-                    testSpeakButton(p: p)
+                    if tts.config.mode != .offlineAudiobook {
+                        testSpeakButton(p: p)
+                    }
                 }
                 .padding(18)
             }
@@ -69,12 +80,19 @@ struct TTSSettingsView: View {
             .onAppear {
                 officialKeyInput = tts.officialAPIKey
                 selfHostedKeyInput = tts.selfHostedAPIKey
+                offlineChapters = connection.readyAudiobookChapters
             }
             .task {
                 if systemVoices.isEmpty {
                     isLoadingSystemVoices = true
                     systemVoices = await SpeechTTSManager.loadChineseSystemVoicesAsync()
                     isLoadingSystemVoices = false
+                }
+                await refreshOfflineAudiobooks()
+            }
+            .onChange(of: tts.config.mode) { newMode in
+                if newMode == .offlineAudiobook {
+                    Task { await refreshOfflineAudiobooks() }
                 }
             }
         }
@@ -100,7 +118,9 @@ struct TTSSettingsView: View {
                         }
                     } label: {
                         Text(mode.displayName)
-                            .font(.subheadline.weight(active ? .semibold : .regular))
+                            .font(.caption.weight(active ? .semibold : .regular))
+                            .lineLimit(1)
+                            .minimumScaleFactor(0.85)
                             .foregroundColor(active ? (theme.mode == .dark ? .black : .white) : p.textSecondary)
                             .frame(maxWidth: .infinity)
                             .frame(height: 36)
@@ -353,6 +373,211 @@ struct TTSSettingsView: View {
     }
 
     @ViewBuilder
+    private func offlineAudiobookSection(p: AntigravityPalette) -> some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("已生成的离线配音章节")
+                        .font(.caption.weight(.semibold))
+                        .foregroundColor(p.textSecondary)
+                    Text("切换到此模式后，开始朗读将直接使用已生成的离线配音逐句跟读")
+                        .font(.caption2)
+                        .foregroundColor(p.textSecondary.opacity(0.85))
+                }
+                Spacer()
+                Button {
+                    Task { await refreshOfflineAudiobooks(showFeedback: true) }
+                } label: {
+                    HStack(spacing: 4) {
+                        if isLoadingOfflineList {
+                            ProgressView().scaleEffect(0.7)
+                        } else {
+                            Image(systemName: "arrow.clockwise")
+                                .font(.caption)
+                        }
+                        Text("刷新")
+                            .font(.caption.weight(.medium))
+                    }
+                    .foregroundColor(p.accent)
+                }
+                .disabled(isLoadingOfflineList)
+            }
+
+            if let pid = connection.selectedProjectId {
+                HStack {
+                    Text("当前书籍：\(pid)")
+                        .font(.caption2)
+                        .foregroundColor(p.textSecondary)
+                    Spacer()
+                    Text("已就绪 \(offlineChapters.count) / \(connection.chapters.count) 章")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundColor(p.accent)
+                }
+
+                if offlineChapters.isEmpty {
+                    VStack(spacing: 10) {
+                        Image(systemName: "headphones.circle")
+                            .font(.title2)
+                            .foregroundColor(p.textSecondary)
+                        Text("本书暂无已完成的离线配音")
+                            .font(.subheadline.weight(.medium))
+                            .foregroundColor(p.textPrimary)
+                        Text("可在「离线配音与 Colab 控制台」批量生成整本或单章配音，完成后会自动出现在这里。")
+                            .font(.caption)
+                            .foregroundColor(p.textSecondary)
+                            .multilineTextAlignment(.center)
+                        if let onOpenAudiobookConsole {
+                            Button {
+                                dismiss()
+                                DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) {
+                                    onOpenAudiobookConsole()
+                                }
+                            } label: {
+                                Label("前往批量离线配音", systemImage: "waveform.badge.plus")
+                                    .font(.caption.weight(.semibold))
+                                    .foregroundColor(.white)
+                                    .padding(.horizontal, 14)
+                                    .padding(.vertical, 8)
+                                    .background(p.accent)
+                                    .clipShape(Capsule())
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                    .frame(maxWidth: .infinity)
+                    .padding(18)
+                    .background(p.bgElevated)
+                    .clipShape(RoundedRectangle(cornerRadius: 12))
+                } else {
+                    VStack(spacing: 6) {
+                        ForEach(offlineChapters) { item in
+                            let isCur = (item.chapterId == currentChapterId)
+                            let isCached = connection.loadLocalOfflineAudiobook(projectId: pid, chapterId: item.chapterId) != nil
+                            HStack(spacing: 10) {
+                                Image(systemName: isCur ? "waveform.circle.fill" : "headphones")
+                                    .font(.subheadline)
+                                    .foregroundColor(isCur ? p.accent : p.textSecondary)
+
+                                VStack(alignment: .leading, spacing: 2) {
+                                    HStack(spacing: 6) {
+                                        Text(item.chapterTitle.isEmpty ? item.chapterId : item.chapterTitle)
+                                            .font(.subheadline.weight(isCur ? .semibold : .regular))
+                                            .foregroundColor(p.textPrimary)
+                                            .lineLimit(1)
+                                        if isCached {
+                                            Text("已缓存")
+                                                .font(.caption2)
+                                                .foregroundColor(.green)
+                                                .padding(.horizontal, 5)
+                                                .padding(.vertical, 1)
+                                                .background(Color.green.opacity(0.14))
+                                                .clipShape(Capsule())
+                                        }
+                                    }
+                                    Text("\(item.voice) · \(formatOfflineDuration(item.durationMs)) · \(item.sizeBytes / 1024) KB")
+                                        .font(.caption2)
+                                        .foregroundColor(p.textSecondary)
+                                }
+
+                                Spacer()
+
+                                if let onPlayOfflineChapter {
+                                    Button {
+                                        tts.config.mode = .offlineAudiobook
+                                        dismiss()
+                                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.18) {
+                                            onPlayOfflineChapter(item.chapterId)
+                                        }
+                                    } label: {
+                                        Text("播放")
+                                            .font(.caption.weight(.semibold))
+                                            .foregroundColor(.white)
+                                            .padding(.horizontal, 10)
+                                            .padding(.vertical, 5)
+                                            .background(p.accent)
+                                            .clipShape(Capsule())
+                                    }
+                                    .buttonStyle(.plain)
+                                }
+                            }
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 9)
+                            .background(p.bgElevated)
+                            .clipShape(RoundedRectangle(cornerRadius: 10))
+                        }
+                    }
+
+                    if let onOpenAudiobookConsole {
+                        Button {
+                            dismiss()
+                            DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) {
+                                onOpenAudiobookConsole()
+                            }
+                        } label: {
+                            HStack {
+                                Image(systemName: "waveform.badge.plus")
+                                    .foregroundColor(p.accent)
+                                Text("管理或批量生成更多离线配音")
+                                    .font(.caption.weight(.medium))
+                                    .foregroundColor(p.textPrimary)
+                                Spacer()
+                                Image(systemName: "chevron.right")
+                                    .font(.caption2)
+                                    .foregroundColor(p.textSecondary)
+                            }
+                            .padding(11)
+                            .background(p.bgSurface)
+                            .clipShape(RoundedRectangle(cornerRadius: 10))
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+            } else {
+                Text("请先选择一本小说，再查看该书已生成的离线配音章节。")
+                    .font(.caption)
+                    .foregroundColor(p.textSecondary)
+                    .padding(12)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(p.bgElevated)
+                    .clipShape(RoundedRectangle(cornerRadius: 10))
+            }
+        }
+    }
+
+    private func formatOfflineDuration(_ ms: Int) -> String {
+        let total = max(0, ms / 1000)
+        return String(format: "%d:%02d", total / 60, total % 60)
+    }
+
+    private func refreshOfflineAudiobooks(showFeedback: Bool = false) async {
+        guard let pid = connection.selectedProjectId else {
+            offlineChapters = []
+            return
+        }
+        isLoadingOfflineList = true
+        defer { isLoadingOfflineList = false }
+        do {
+            let st = try await connection.fetchAudiobookStatus(projectId: pid)
+            let orderIndex = Dictionary(uniqueKeysWithValues: connection.chapters.enumerated().map { ($0.element.id, $0.offset) })
+            offlineChapters = st.readyChapters.sorted { a, b in
+                let ia = orderIndex[a.chapterId] ?? Int.max
+                let ib = orderIndex[b.chapterId] ?? Int.max
+                if ia != ib { return ia < ib }
+                return a.chapterTitle < b.chapterTitle
+            }
+            if showFeedback {
+                statusText = "已刷新，当前书籍共有 \(offlineChapters.count) 章已就绪离线配音。"
+                isError = false
+            }
+        } catch {
+            if showFeedback {
+                statusText = "刷新离线配音列表失败：\(error.localizedDescription)"
+                isError = true
+            }
+        }
+    }
+
+    @ViewBuilder
     private func prosodySection(p: AntigravityPalette) -> some View {
         VStack(alignment: .leading, spacing: 12) {
             Text("语音参数")
@@ -368,7 +593,7 @@ struct TTSSettingsView: View {
                     .tint(p.accent)
             }
 
-            if tts.config.mode != .systemOffline {
+            if tts.config.mode == .fishOfficial || tts.config.mode == .fishSelfHosted {
                 HStack {
                     Text("音量 \(Int(tts.config.volume)) dB")
                         .font(.subheadline)

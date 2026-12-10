@@ -158,6 +158,8 @@ struct AudiobookColabConsoleView: View {
     // 音色工坊（上传 MP3 自动炼音色 + 起止秒数裁剪 + 本地/云端试听）
     @StateObject private var samplePlayer = VoiceSampleAudioPlayer()
     @State private var customVoices: [CustomVoiceItem] = []
+    @State private var isRefreshingVoices = false
+    @State private var voiceSearchText: String = ""
     @State private var isVoicePickerPresented = false
     @State private var pickedVoiceURL: URL?
     @State private var pickedVoiceFileName: String = ""
@@ -248,7 +250,7 @@ struct AudiobookColabConsoleView: View {
     private func colabControlCard(p: AntigravityPalette) -> some View {
         VStack(alignment: .leading, spacing: 12) {
             HStack {
-                Label("Colab 云端 GPU（家宽沙盒控制）", systemImage: "cpu")
+                Label("Colab 云端 GPU", systemImage: "cpu")
                     .font(.subheadline.weight(.semibold))
                     .foregroundColor(p.textPrimary)
                 Spacer()
@@ -317,7 +319,7 @@ struct AudiobookColabConsoleView: View {
                         } else {
                             Image(systemName: "power")
                         }
-                        Text(colabStatus?.online == true ? "已开机" : "沙盒开机")
+                        Text(colabStatus?.online == true ? "已开机" : "开机")
                             .font(.subheadline.weight(.semibold))
                     }
                     .foregroundColor(.white)
@@ -438,7 +440,7 @@ struct AudiobookColabConsoleView: View {
                 let quickVoices = mergedQuickVoices()
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 6) {
-                        ForEach(quickVoices.prefix(12), id: \.self) { v in
+                        ForEach(quickVoices, id: \.self) { v in
                             let chosen = (selectedVoice == v)
                             Button {
                                 selectedVoice = v
@@ -458,7 +460,7 @@ struct AudiobookColabConsoleView: View {
             }
 
             Toggle(isOn: $autoStartColab) {
-                Text("Colab 离线时自动由家宽沙盒开机")
+                Text("Colab 离线时自动远程开机")
                     .font(.caption)
                     .foregroundColor(p.textPrimary)
             }
@@ -553,7 +555,7 @@ struct AudiobookColabConsoleView: View {
     @ViewBuilder
     private func voiceCloningStudioCard(p: AntigravityPalette) -> some View {
         VStack(alignment: .leading, spacing: 12) {
-            HStack {
+            HStack(spacing: 8) {
                 Label("音色工坊（上传 MP3 自动炼音色）", systemImage: "waveform.and.mic")
                     .font(.subheadline.weight(.semibold))
                     .foregroundColor(p.textPrimary)
@@ -561,6 +563,27 @@ struct AudiobookColabConsoleView: View {
                 Text("已存 \(customVoices.count) 个")
                     .font(.caption)
                     .foregroundColor(p.accent)
+                Button {
+                    Task { await refreshSandboxVoices(syncFromColab: true) }
+                } label: {
+                    HStack(spacing: 4) {
+                        if isRefreshingVoices {
+                            ProgressView().scaleEffect(0.65)
+                        } else {
+                            Image(systemName: "arrow.clockwise")
+                                .font(.caption2.weight(.semibold))
+                        }
+                        Text("刷新")
+                            .font(.caption2.weight(.semibold))
+                    }
+                    .foregroundColor(p.accent)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 4)
+                    .background(p.accent.opacity(0.14))
+                    .clipShape(Capsule())
+                }
+                .buttonStyle(.plain)
+                .disabled(isRefreshingVoices)
             }
 
             // 1. 选择本地音频 & 试听打点
@@ -727,14 +750,47 @@ struct AudiobookColabConsoleView: View {
             .buttonStyle(.plain)
             .disabled(pickedVoiceURL == nil || cloneVoiceId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || isCloningVoice)
 
-            // 3. 已永久保存的自定义音色列表（支持试听 / 选用 / 删除）
+            // 3. 已永久保存的沙盒全量音色列表（支持搜索 / 试听 / 选用 / 删除）
+            let filteredVoices: [CustomVoiceItem] = {
+                let q = voiceSearchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                guard !q.isEmpty else { return customVoices }
+                return customVoices.filter {
+                    $0.voiceId.lowercased().contains(q)
+                        || $0.effectiveDisplayName.lowercased().contains(q)
+                        || $0.sourceLabel.contains(q)
+                }
+            }()
+
             if !customVoices.isEmpty {
-                VStack(alignment: .leading, spacing: 6) {
-                    Text("沙盒已保存音色（开机自动同步 · 点击可试听原声）")
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("沙盒已保存音色（共 \(customVoices.count) 个 · 点击可试听原声）")
                         .font(.caption2)
                         .foregroundColor(p.textSecondary)
 
-                    ForEach(customVoices) { v in
+                    if customVoices.count > 6 {
+                        HStack(spacing: 6) {
+                            Image(systemName: "magnifyingglass")
+                                .font(.caption2)
+                                .foregroundColor(p.textSecondary)
+                            TextField("搜索音色名 / ID / 分类（如 内置 / 自建）", text: $voiceSearchText)
+                                .font(.caption)
+                                .foregroundColor(p.textPrimary)
+                            if !voiceSearchText.isEmpty {
+                                Button { voiceSearchText = "" } label: {
+                                    Image(systemName: "xmark.circle.fill")
+                                        .font(.caption)
+                                        .foregroundColor(p.textSecondary)
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 7)
+                        .background(p.bgElevated)
+                        .clipShape(RoundedRectangle(cornerRadius: 8))
+                    }
+
+                    ForEach(filteredVoices) { v in
                         let sampleTag = "remote:\(v.voiceId)"
                         let isThisPlaying = (samplePlayer.activeTag == sampleTag && samplePlayer.isPlaying)
                         HStack(spacing: 10) {
@@ -754,12 +810,26 @@ struct AudiobookColabConsoleView: View {
 
                             VStack(alignment: .leading, spacing: 2) {
                                 HStack(spacing: 6) {
-                                    Text(v.voiceId)
+                                    Text(v.effectiveDisplayName)
                                         .font(.caption.weight(.semibold))
                                         .foregroundColor(p.textPrimary)
+                                        .lineLimit(1)
+                                    Text(v.sourceLabel)
+                                        .font(.system(size: 10, weight: .medium))
+                                        .foregroundColor(p.accent)
+                                        .padding(.horizontal, 5)
+                                        .padding(.vertical, 1)
+                                        .background(p.accent.opacity(0.14))
+                                        .clipShape(Capsule())
                                     Text(String(format: "%.1fs", v.durationSec))
                                         .font(.caption2.monospacedDigit())
                                         .foregroundColor(p.textSecondary)
+                                }
+                                if v.effectiveDisplayName != v.voiceId {
+                                    Text(v.voiceId)
+                                        .font(.caption2.monospaced())
+                                        .foregroundColor(p.textSecondary)
+                                        .lineLimit(1)
                                 }
                                 if !v.transcript.isEmpty {
                                     Text(v.transcript)
@@ -845,6 +915,7 @@ struct AudiobookColabConsoleView: View {
 
                 if let curId = currentChapterId, connection.readyAudiobookChapterIds.contains(curId) {
                     Button {
+                        tts.config.mode = .offlineAudiobook
                         dismiss()
                         DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) {
                             onPlayOfflineCurrentChapter()
@@ -1002,12 +1073,29 @@ struct AudiobookColabConsoleView: View {
         isLoadingStatus = true
         defer { isLoadingStatus = false }
         await refreshColabOnly()
-        if let list = try? await connection.fetchCustomVoices() {
-            customVoices = list
-        }
+        await refreshSandboxVoices(syncFromColab: false, silent: true)
         if let pid = connection.selectedProjectId {
             if let ab = try? await connection.fetchAudiobookStatus(projectId: pid) {
                 readyChapters = ab.readyChapters
+            }
+        }
+    }
+
+    private func refreshSandboxVoices(syncFromColab: Bool, silent: Bool = false) async {
+        isRefreshingVoices = true
+        defer { isRefreshingVoices = false }
+        do {
+            let res = try await connection.fetchCustomVoices(sync: syncFromColab)
+            customVoices = res.voices
+            if !silent {
+                let extra = res.syncedFromColab ? "（已从在线 Colab 同步）" : ""
+                voiceStudioFeedback = "已刷新，共获取 \(res.voices.count) 个沙盒保存音色\(extra)"
+                isVoiceStudioError = false
+            }
+        } catch {
+            if !silent {
+                voiceStudioFeedback = "刷新沙盒音色失败：\(error.localizedDescription)"
+                isVoiceStudioError = true
             }
         }
     }

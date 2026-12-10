@@ -34,6 +34,8 @@ from config import (
     ServerConfig,
     load_or_create_token,
     load_pairing_state,
+    load_user_state,
+    merge_save_user_state,
     save_pairing_state,
 )
 from conversation_store import ConversationStore
@@ -81,6 +83,17 @@ class AudiobookGenerateReq(BaseModel):
     overwrite: bool = False
     auto_start_colab: bool = True
     auto_shutdown_colab: bool = True
+
+
+class BatchChaptersReq(BaseModel):
+    chapter_ids: list[str]
+
+
+class UserStatePatchReq(BaseModel):
+    tts_config: dict[str, Any] | None = None
+    reader_theme: dict[str, Any] | None = None
+    reader_progress: dict[str, Any] | None = None
+    bookmarks: dict[str, Any] | None = None
 
 
 class ConnectionHub:
@@ -433,6 +446,7 @@ def create_app(config: ServerConfig | None = None, backend: Any | None = None) -
         loop = asyncio.get_running_loop()
 
         async def on_chapter_changed(project_id: str, chapter_id: str) -> None:
+            store.invalidate_chapter_cache(project_id)
             await hub.broadcast(
                 {
                     "type": "chapter.updated",
@@ -662,6 +676,19 @@ def create_app(config: ServerConfig | None = None, backend: Any | None = None) -
             ]
         }
 
+    @app.get("/api/user_state", dependencies=[Depends(verify_token)])
+    async def get_user_state() -> dict[str, Any]:
+        """读取跨重装/跨设备持久化的朗读预设、自建端口地址、阅读位置、书签与排版偏好。"""
+        state = await asyncio.to_thread(load_user_state, cfg.user_state_file)
+        return {"state": state}
+
+    @app.put("/api/user_state", dependencies=[Depends(verify_token)])
+    async def update_user_state(req: UserStatePatchReq) -> dict[str, Any]:
+        """按时间戳增量合并并持久化客户端用户状态。"""
+        patch = req.model_dump(exclude_none=True)
+        state = await asyncio.to_thread(merge_save_user_state, patch, cfg.user_state_file)
+        return {"state": state}
+
     @app.get("/api/projects/{project_id}/chapters/content", dependencies=[Depends(verify_token)])
     async def read_chapter(project_id: str, chapter_id: str = Query(...)) -> dict[str, Any]:
         try:
@@ -677,6 +704,27 @@ def create_app(config: ServerConfig | None = None, backend: Any | None = None) -
                 "updated_at": info.updated_at,
                 "content": content,
             }
+        }
+
+    @app.post("/api/projects/{project_id}/chapters/batch", dependencies=[Depends(verify_token)])
+    async def read_chapters_batch(project_id: str, req: BatchChaptersReq) -> dict[str, Any]:
+        """单次批量读取多章正文，加速长篇小说预加载与零延迟切章。"""
+        try:
+            items = await asyncio.to_thread(store.read_chapters_batch, project_id, req.chapter_ids)
+        except NovelStoreError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        return {
+            "chapters": [
+                {
+                    "id": info.id,
+                    "title": info.title,
+                    "rel_path": info.rel_path,
+                    "char_count": info.char_count,
+                    "updated_at": info.updated_at,
+                    "content": content,
+                }
+                for info, content in items
+            ]
         }
 
     @app.put("/api/projects/{project_id}/chapters/content", dependencies=[Depends(verify_token)])
@@ -778,9 +826,16 @@ def create_app(config: ServerConfig | None = None, backend: Any | None = None) -
     # MARK: - 音色工坊（上传 MP3/WAV 自动裁剪提纯、离线 ASR 转写、永久保存与试听）
 
     @app.get("/api/colab/voices", dependencies=[Depends(verify_token)])
-    async def colab_list_voices() -> dict[str, Any]:
+    async def colab_list_voices(sync: bool = Query(default=False)) -> dict[str, Any]:
+        synced_from_colab = False
+        if sync:
+            try:
+                if await colab.probe_tts_health(timeout=3.0) is not None:
+                    synced_from_colab = await colab.backup_voice_state_from_colab()
+            except Exception:
+                synced_from_colab = False
         voices = await asyncio.to_thread(colab.list_custom_voices)
-        return {"voices": voices}
+        return {"voices": voices, "synced_from_colab": synced_from_colab}
 
     @app.post("/api/colab/voices/clone", dependencies=[Depends(verify_token)])
     async def colab_clone_voice(

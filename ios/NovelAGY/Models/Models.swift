@@ -259,6 +259,7 @@ enum TTSProviderMode: String, Codable, CaseIterable, Identifiable {
     case systemOffline = "system_offline"
     case fishOfficial = "fish_official"
     case fishSelfHosted = "fish_self_hosted"
+    case offlineAudiobook = "offline_audiobook"
 
     var id: String { rawValue }
 
@@ -267,6 +268,7 @@ enum TTSProviderMode: String, Codable, CaseIterable, Identifiable {
         case .systemOffline: return "系统语音"
         case .fishOfficial: return "Fish 官方"
         case .fishSelfHosted: return "自建接口"
+        case .offlineAudiobook: return "离线配音"
         }
     }
 }
@@ -600,6 +602,8 @@ struct ColabStatusResponse: Codable, Equatable {
 struct CustomVoiceItem: Codable, Identifiable, Equatable, Hashable {
     var id: String { voiceId }
     let voiceId: String
+    let displayName: String?
+    let source: String?
     let filename: String
     let transcript: String
     let durationSec: Double
@@ -607,10 +611,101 @@ struct CustomVoiceItem: Codable, Identifiable, Equatable, Hashable {
     let updatedAt: Double
 
     enum CodingKeys: String, CodingKey {
-        case filename, transcript
+        case filename, transcript, source
         case voiceId = "voice_id"
+        case displayName = "display_name"
         case durationSec = "duration_sec"
         case sizeBytes = "size_bytes"
+        case updatedAt = "updated_at"
+    }
+
+    var effectiveDisplayName: String {
+        let d = (displayName ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        return d.isEmpty ? voiceId : d
+    }
+
+    var sourceLabel: String {
+        switch source ?? "custom" {
+        case "builtin": return "内置"
+        case "public": return "公共"
+        case "private": return "私有"
+        default: return "自建"
+        }
+    }
+}
+
+// MARK: - 跨重装/跨设备云端用户状态同步模型
+
+struct ReaderProgressRecord: Codable, Equatable {
+    let chapterId: String
+    let page: Int
+    let charOffset: Int
+    let updatedAt: Double
+
+    enum CodingKeys: String, CodingKey {
+        case page
+        case chapterId = "chapter_id"
+        case charOffset = "char_offset"
+        case updatedAt = "updated_at"
+    }
+}
+
+struct BookmarkSyncBucket: Codable, Equatable {
+    let items: [BookmarkItem]
+    let updatedAt: Double
+
+    enum CodingKeys: String, CodingKey {
+        case items
+        case updatedAt = "updated_at"
+    }
+}
+
+struct TTSConfigSyncEnvelope: Codable, Equatable {
+    let config: TTSConfig
+    let updatedAt: Double
+
+    enum CodingKeys: String, CodingKey {
+        case config
+        case updatedAt = "updated_at"
+    }
+}
+
+struct ReaderThemeSyncState: Codable, Equatable {
+    let mode: String
+    let fontSize: Double
+    let lineSpacing: Double
+    let paragraphSpacing: Double
+    let firstLineIndent: Bool
+    let horizontalPadding: Double
+    let pageTransition: String
+    let autoPageTurnInterval: Double
+    let updatedAt: Double
+
+    enum CodingKeys: String, CodingKey {
+        case mode
+        case fontSize = "font_size"
+        case lineSpacing = "line_spacing"
+        case paragraphSpacing = "paragraph_spacing"
+        case firstLineIndent = "first_line_indent"
+        case horizontalPadding = "horizontal_padding"
+        case pageTransition = "page_transition"
+        case autoPageTurnInterval = "auto_page_turn_interval"
+        case updatedAt = "updated_at"
+    }
+}
+
+struct RemoteUserState: Codable, Equatable {
+    let ttsConfig: TTSConfigSyncEnvelope?
+    let readerTheme: ReaderThemeSyncState?
+    let readerProgress: [String: ReaderProgressRecord]?
+    let bookmarks: [String: BookmarkSyncBucket]?
+    let updatedAt: Double?
+
+    enum CodingKeys: String, CodingKey {
+        case bookmarks
+        case ttsConfig = "tts_config"
+        case readerTheme = "reader_theme"
+        case readerProgress = "reader_progress"
         case updatedAt = "updated_at"
     }
 }

@@ -77,12 +77,23 @@ final class ConnectionManager: ObservableObject {
     }
     @Published var chapters: [ChapterSummary] = []
     @Published var readyAudiobookChapterIds: Set<String> = []
+    @Published var readyAudiobookChapters: [AudiobookChapterSummary] = []
     @Published var activeAudiobookJob: AudiobookJobProgress?
 
     /// 当电脑端正文文件更新时发布 `(projectId, chapterId)`
     let chapterUpdatedSubject = PassthroughSubject<(String, String), Never>()
     /// 当 IGS 剧本楼层更新时发布 `sessionId`
     let igsUpdatedSubject = PassthroughSubject<String, Never>()
+    /// 当从服务端拉取并合并完成用户状态（阅读位置、书签、朗读配置）时发布，通知阅读器即时刷新
+    let userStateSyncedSubject = PassthroughSubject<Void, Never>()
+
+    private weak var boundTTS: SpeechTTSManager?
+    private weak var boundTheme: ThemeManager?
+    private var progressSyncTask: Task<Void, Never>?
+    private var pendingProgressPatch: [String: ReaderProgressRecord] = [:]
+    private var ttsSyncTask: Task<Void, Never>?
+    private var themeSyncTask: Task<Void, Never>?
+    private let pairingKeychainKey = "novelagy.pairing.json.v1"
 
     private var webSocketTask: URLSessionWebSocketTask?
     private var receiveTask: Task<Void, Never>?
@@ -95,8 +106,21 @@ final class ConnectionManager: ObservableObject {
         cfg.timeoutIntervalForRequest = 15
         self.session = URLSession(configuration: cfg)
 
+        var restoredPairing: ServerPairing?
         if let data = UserDefaults.standard.data(forKey: "novelagy.pairing"),
            let saved = try? JSONDecoder().decode(ServerPairing.self, from: data) {
+            restoredPairing = saved
+        } else {
+            // 删 App 重装时尝试从 Keychain 兜底恢复原主机配对信息
+            let kcRaw = KeychainStore.load(forKey: pairingKeychainKey)
+            if let kcData = kcRaw.data(using: .utf8),
+               let saved = try? JSONDecoder().decode(ServerPairing.self, from: kcData) {
+                restoredPairing = saved
+                UserDefaults.standard.set(kcData, forKey: "novelagy.pairing")
+            }
+        }
+
+        if let saved = restoredPairing {
             self.pairing = saved
             self.selectedIGSSessionId = UserDefaults.standard.string(forKey: "novelagy.selectedIGSSessionId")
             if self.appMode == .igs, let sid = self.selectedIGSSessionId {
@@ -111,6 +135,20 @@ final class ConnectionManager: ObservableObject {
         }
     }
 
+    func bindStateManagers(tts: SpeechTTSManager, theme: ThemeManager) {
+        self.boundTTS = tts
+        self.boundTheme = theme
+        tts.onConfigChanged = { [weak self] cfg, ts in
+            self?.scheduleSyncTTSConfig(cfg, updatedAt: ts)
+        }
+        theme.onThemeChanged = { [weak self] state in
+            self?.scheduleSyncTheme(state)
+        }
+        if isConnected {
+            Task { await pullAndMergeRemoteUserState() }
+        }
+    }
+
     func savePairing(_ newPairing: ServerPairing) async throws {
         let ok = try await verifyHealth(pairing: newPairing)
         guard ok else {
@@ -119,6 +157,9 @@ final class ConnectionManager: ObservableObject {
         self.pairing = newPairing
         if let encoded = try? JSONEncoder().encode(newPairing) {
             UserDefaults.standard.set(encoded, forKey: "novelagy.pairing")
+            if let str = String(data: encoded, encoding: .utf8) {
+                KeychainStore.save(str, forKey: pairingKeychainKey)
+            }
         }
         await connectAndBootstrap()
     }
@@ -134,6 +175,7 @@ final class ConnectionManager: ObservableObject {
         conversations = []
         messages = []
         UserDefaults.standard.removeObject(forKey: "novelagy.pairing")
+        KeychainStore.delete(forKey: pairingKeychainKey)
     }
 
     func connectAndBootstrap() async {
@@ -142,6 +184,7 @@ final class ConnectionManager: ObservableObject {
             let ok = try await verifyHealth(pairing: pairing)
             if ok {
                 connectWebSocket(pairing: pairing)
+                await pullAndMergeRemoteUserState()
                 await refreshProjects()
                 await refreshIGSSessions()
                 await refreshModels(force: false)
@@ -435,6 +478,30 @@ final class ConnectionManager: ObservableObject {
         return detail
     }
 
+    /// 单次 HTTP 请求批量预取多章正文并写入本地缓存（长篇小说秒切章核心加速）
+    func fetchChaptersBatch(projectId: String, chapterIds: [String]) async -> [ChapterDetail] {
+        guard !chapterIds.isEmpty else { return [] }
+        let encodedPid = projectId.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? projectId
+        guard let body = try? JSONSerialization.data(withJSONObject: ["chapter_ids": chapterIds]),
+              let req = try? authorizedRequest(path: "/api/projects/\(encodedPid)/chapters/batch", method: "POST", body: body) else {
+            return []
+        }
+        do {
+            let (data, resp) = try await session.data(for: req)
+            guard (resp as? HTTPURLResponse)?.statusCode == 200 else { return [] }
+            struct Res: Codable { let chapters: [ChapterDetail] }
+            let list = try await Task.detached(priority: .utility) {
+                try JSONDecoder().decode(Res.self, from: data).chapters
+            }.value
+            for item in list {
+                saveCachedChapterDetail(item, projectId: projectId)
+            }
+            return list
+        } catch {
+            return []
+        }
+    }
+
     func replaceExcerpt(projectId: String, chapterId: String, originalText: String, newText: String, offsetHint: Int?) async throws -> ChapterDetail {
         let encodedPid = projectId.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? projectId
         var payload: [String: Any] = [
@@ -608,6 +675,7 @@ final class ConnectionManager: ObservableObject {
         let decoded = try JSONDecoder().decode(AudiobookProjectStatus.self, from: data)
         if projectId == selectedProjectId {
             readyAudiobookChapterIds = Set(decoded.readyChapterIds)
+            readyAudiobookChapters = decoded.readyChapters
             if let j = decoded.job {
                 activeAudiobookJob = j
             }
@@ -736,14 +804,26 @@ final class ConnectionManager: ObservableObject {
 
     // MARK: - Custom Voice Cloning Studio API
 
-    func fetchCustomVoices() async throws -> [CustomVoiceItem] {
-        let req = try authorizedRequest(path: "/api/colab/voices")
+    func fetchCustomVoices(sync: Bool = false) async throws -> (voices: [CustomVoiceItem], syncedFromColab: Bool) {
+        let path = sync ? "/api/colab/voices?sync=true" : "/api/colab/voices"
+        var req = try authorizedRequest(path: path)
+        if sync {
+            req.timeoutInterval = 45
+        }
         let (data, resp) = try await session.data(for: req)
         if let http = resp as? HTTPURLResponse, http.statusCode >= 400 {
             throw NSError(domain: "NovelAGY", code: http.statusCode, userInfo: [NSLocalizedDescriptionKey: extractError(data)])
         }
-        struct Res: Codable { let voices: [CustomVoiceItem] }
-        return try JSONDecoder().decode(Res.self, from: data).voices
+        struct Res: Codable {
+            let voices: [CustomVoiceItem]
+            let syncedFromColab: Bool?
+            enum CodingKeys: String, CodingKey {
+                case voices
+                case syncedFromColab = "synced_from_colab"
+            }
+        }
+        let decoded = try JSONDecoder().decode(Res.self, from: data)
+        return (decoded.voices, decoded.syncedFromColab ?? false)
     }
 
     func cloneCustomVoice(
@@ -818,10 +898,64 @@ final class ConnectionManager: ObservableObject {
         return try JSONDecoder().decode(Res.self, from: data).voices
     }
 
-    // MARK: - Bookmarks Persistence
+    // MARK: - Reading Progress, Bookmarks & Cloud User State Sync
+
+    private func progressChapterKey(_ pid: String) -> String { "novelagy.reader.chapter.\(pid)" }
+    private func progressPageKey(_ pid: String) -> String { "novelagy.reader.page.\(pid)" }
+    private func progressOffsetKey(_ pid: String) -> String { "novelagy.reader.offset.\(pid)" }
+    private func progressUpdatedAtKey(_ pid: String) -> String { "novelagy.reader.updatedAt.\(pid)" }
+    private func bookmarksKey(_ pid: String) -> String { "novelagy.bookmarks.\(pid)" }
+    private func bookmarksUpdatedAtKey(_ pid: String) -> String { "novelagy.bookmarks.updatedAt.\(pid)" }
+
+    func loadReadingProgress(projectId: String) -> ReaderProgressRecord? {
+        guard let chId = UserDefaults.standard.string(forKey: progressChapterKey(projectId)), !chId.isEmpty else {
+            return nil
+        }
+        let page = max(0, UserDefaults.standard.integer(forKey: progressPageKey(projectId)))
+        let offset = max(0, UserDefaults.standard.integer(forKey: progressOffsetKey(projectId)))
+        let ts = UserDefaults.standard.double(forKey: progressUpdatedAtKey(projectId))
+        return ReaderProgressRecord(chapterId: chId, page: page, charOffset: offset, updatedAt: ts)
+    }
+
+    func saveReadingProgress(projectId: String, chapterId: String, page: Int, charOffset: Int, immediate: Bool = false) {
+        let now = Date().timeIntervalSince1970
+        let rec = ReaderProgressRecord(chapterId: chapterId, page: max(0, page), charOffset: max(0, charOffset), updatedAt: now)
+        writeLocalReadingProgress(rec, projectId: projectId)
+        pendingProgressPatch[projectId] = rec
+        progressSyncTask?.cancel()
+        if immediate {
+            let patch = pendingProgressPatch
+            pendingProgressPatch.removeAll()
+            Task { await pushUserStatePatch(["reader_progress": encodeProgressMap(patch)]) }
+        } else {
+            progressSyncTask = Task { [weak self] in
+                try? await Task.sleep(nanoseconds: 1_000_000_000)
+                guard !Task.isCancelled, let self else { return }
+                let patch = self.pendingProgressPatch
+                self.pendingProgressPatch.removeAll()
+                guard !patch.isEmpty else { return }
+                await self.pushUserStatePatch(["reader_progress": self.encodeProgressMap(patch)])
+            }
+        }
+    }
+
+    func flushPendingUserStateSync() {
+        guard !pendingProgressPatch.isEmpty else { return }
+        progressSyncTask?.cancel()
+        let patch = pendingProgressPatch
+        pendingProgressPatch.removeAll()
+        Task { await pushUserStatePatch(["reader_progress": encodeProgressMap(patch)]) }
+    }
+
+    private func writeLocalReadingProgress(_ rec: ReaderProgressRecord, projectId: String) {
+        UserDefaults.standard.set(rec.chapterId, forKey: progressChapterKey(projectId))
+        UserDefaults.standard.set(rec.page, forKey: progressPageKey(projectId))
+        UserDefaults.standard.set(rec.charOffset, forKey: progressOffsetKey(projectId))
+        UserDefaults.standard.set(rec.updatedAt, forKey: progressUpdatedAtKey(projectId))
+    }
 
     func loadBookmarks(projectId: String) -> [BookmarkItem] {
-        guard let data = UserDefaults.standard.data(forKey: "novelagy.bookmarks.\(projectId)"),
+        guard let data = UserDefaults.standard.data(forKey: bookmarksKey(projectId)),
               let items = try? JSONDecoder().decode([BookmarkItem].self, from: data) else {
             return []
         }
@@ -829,8 +963,166 @@ final class ConnectionManager: ObservableObject {
     }
 
     func saveBookmarks(_ items: [BookmarkItem], projectId: String) {
+        let now = Date().timeIntervalSince1970
+        writeLocalBookmarks(items, projectId: projectId, updatedAt: now)
+        let bucket = BookmarkSyncBucket(items: items, updatedAt: now)
+        if let dict = encodeCodableToJSONObject(bucket) {
+            Task { await pushUserStatePatch(["bookmarks": [projectId: dict]]) }
+        }
+    }
+
+    private func writeLocalBookmarks(_ items: [BookmarkItem], projectId: String, updatedAt: Double) {
         if let data = try? JSONEncoder().encode(items) {
-            UserDefaults.standard.set(data, forKey: "novelagy.bookmarks.\(projectId)")
+            UserDefaults.standard.set(data, forKey: bookmarksKey(projectId))
+            UserDefaults.standard.set(updatedAt, forKey: bookmarksUpdatedAtKey(projectId))
+        }
+    }
+
+    private func scheduleSyncTTSConfig(_ config: TTSConfig, updatedAt: Double) {
+        ttsSyncTask?.cancel()
+        ttsSyncTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 500_000_000)
+            guard !Task.isCancelled, let self else { return }
+            let env = TTSConfigSyncEnvelope(config: config, updatedAt: updatedAt)
+            if let dict = self.encodeCodableToJSONObject(env) {
+                await self.pushUserStatePatch(["tts_config": dict])
+            }
+        }
+    }
+
+    private func scheduleSyncTheme(_ state: ReaderThemeSyncState) {
+        themeSyncTask?.cancel()
+        themeSyncTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 600_000_000)
+            guard !Task.isCancelled, let self else { return }
+            if let dict = self.encodeCodableToJSONObject(state) {
+                await self.pushUserStatePatch(["reader_theme": dict])
+            }
+        }
+    }
+
+    private func encodeProgressMap(_ map: [String: ReaderProgressRecord]) -> [String: Any] {
+        var out: [String: Any] = [:]
+        for (pid, rec) in map {
+            if let obj = encodeCodableToJSONObject(rec) {
+                out[pid] = obj
+            }
+        }
+        return out
+    }
+
+    private func encodeCodableToJSONObject<T: Encodable>(_ value: T) -> Any? {
+        guard let data = try? JSONEncoder().encode(value) else { return nil }
+        return try? JSONSerialization.jsonObject(with: data)
+    }
+
+    private func pushUserStatePatch(_ patch: [String: Any]) async {
+        guard pairing != nil, !patch.isEmpty else { return }
+        guard let body = try? JSONSerialization.data(withJSONObject: patch),
+              let req = try? authorizedRequest(path: "/api/user_state", method: "PUT", body: body) else {
+            return
+        }
+        _ = try? await session.data(for: req)
+    }
+
+    /// 连上服务端后双向拉取并合并朗读预设/自建地址、排版设置、阅读进度与书签（删 App 重装后秒恢复）
+    func pullAndMergeRemoteUserState() async {
+        guard pairing != nil,
+              let req = try? authorizedRequest(path: "/api/user_state") else { return }
+        do {
+            let (data, resp) = try await session.data(for: req)
+            guard (resp as? HTTPURLResponse)?.statusCode == 200 else { return }
+            struct Res: Codable { let state: RemoteUserState }
+            let remote = try JSONDecoder().decode(Res.self, from: data).state
+
+            var backPush: [String: Any] = [:]
+            var didRestoreReaderData = false
+
+            // 1. 朗读配置（含自建端口地址、官方/自建预设、当前模式与语速）
+            if let tts = boundTTS {
+                if let rTTS = remote.ttsConfig {
+                    let localIsDefaultEmpty = (tts.config == .default && tts.configUpdatedAt == 0)
+                    if localIsDefaultEmpty || rTTS.updatedAt > tts.configUpdatedAt {
+                        tts.applyRemoteConfig(rTTS.config, updatedAt: rTTS.updatedAt)
+                    } else if tts.configUpdatedAt > rTTS.updatedAt {
+                        let env = TTSConfigSyncEnvelope(config: tts.config, updatedAt: tts.configUpdatedAt)
+                        if let dict = encodeCodableToJSONObject(env) { backPush["tts_config"] = dict }
+                    }
+                } else if tts.config != .default || tts.configUpdatedAt > 0 {
+                    let ts = tts.configUpdatedAt > 0 ? tts.configUpdatedAt : Date().timeIntervalSince1970
+                    let env = TTSConfigSyncEnvelope(config: tts.config, updatedAt: ts)
+                    if let dict = encodeCodableToJSONObject(env) { backPush["tts_config"] = dict }
+                }
+
+                // 若自建接口地址仍为空，顺手用沙盒 Colab 已配置的 Drama 3 地址兜底填上
+                if tts.config.selfHostedBaseURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                   let st = try? await fetchColabStatus(),
+                   !st.config.ttsBaseUrl.isEmpty {
+                    tts.seedSelfHostedBaseURLIfEmpty(st.config.ttsBaseUrl)
+                }
+            }
+
+            // 2. 阅读排版偏好
+            if let theme = boundTheme {
+                if let rTheme = remote.readerTheme {
+                    if theme.updatedAt == 0 || rTheme.updatedAt > theme.updatedAt {
+                        theme.applyRemoteTheme(rTheme)
+                    } else if theme.updatedAt > rTheme.updatedAt {
+                        if let dict = encodeCodableToJSONObject(theme.exportSyncState()) { backPush["reader_theme"] = dict }
+                    }
+                } else if theme.updatedAt > 0 {
+                    if let dict = encodeCodableToJSONObject(theme.exportSyncState()) { backPush["reader_theme"] = dict }
+                }
+            }
+
+            // 3. 阅读进度按书合并
+            if let remoteProg = remote.readerProgress {
+                var pushProg: [String: ReaderProgressRecord] = [:]
+                for (pid, rRec) in remoteProg {
+                    if let localRec = loadReadingProgress(projectId: pid) {
+                        if rRec.updatedAt > localRec.updatedAt {
+                            writeLocalReadingProgress(rRec, projectId: pid)
+                            didRestoreReaderData = true
+                        } else if localRec.updatedAt > rRec.updatedAt {
+                            pushProg[pid] = localRec
+                        }
+                    } else {
+                        writeLocalReadingProgress(rRec, projectId: pid)
+                        didRestoreReaderData = true
+                    }
+                }
+                if !pushProg.isEmpty {
+                    backPush["reader_progress"] = encodeProgressMap(pushProg)
+                }
+            }
+
+            // 4. 书签按书合并
+            if let remoteBms = remote.bookmarks {
+                var pushBms: [String: Any] = [:]
+                for (pid, rBucket) in remoteBms {
+                    let localItems = loadBookmarks(projectId: pid)
+                    let localTs = UserDefaults.standard.double(forKey: bookmarksUpdatedAtKey(pid))
+                    if (localItems.isEmpty && localTs == 0) || rBucket.updatedAt > localTs {
+                        writeLocalBookmarks(rBucket.items, projectId: pid, updatedAt: rBucket.updatedAt)
+                        didRestoreReaderData = true
+                    } else if localTs > rBucket.updatedAt {
+                        let bucket = BookmarkSyncBucket(items: localItems, updatedAt: localTs)
+                        if let dict = encodeCodableToJSONObject(bucket) { pushBms[pid] = dict }
+                    }
+                }
+                if !pushBms.isEmpty {
+                    backPush["bookmarks"] = pushBms
+                }
+            }
+
+            if !backPush.isEmpty {
+                await pushUserStatePatch(backPush)
+            }
+            if didRestoreReaderData {
+                userStateSyncedSubject.send()
+            }
+        } catch {
+            // 兼容旧版服务端尚未提供 /api/user_state 时的静默降级
         }
     }
 

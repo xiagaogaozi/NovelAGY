@@ -85,32 +85,60 @@ struct AntigravityPalette {
 
 @MainActor
 final class ThemeManager: ObservableObject {
+    var onThemeChanged: ((ReaderThemeSyncState) -> Void)?
+    private var isApplyingRemote = false
+    private(set) var updatedAt: Double = UserDefaults.standard.double(forKey: "novelagy.themeUpdatedAt")
+
     @Published var mode: AppColorSchemeMode {
-        didSet { UserDefaults.standard.set(mode.rawValue, forKey: "novelagy.themeMode") }
+        didSet {
+            UserDefaults.standard.set(mode.rawValue, forKey: "novelagy.themeMode")
+            notifyThemeMutation()
+        }
     }
     @Published var fontSize: CGFloat {
-        didSet { UserDefaults.standard.set(Double(fontSize), forKey: "novelagy.fontSize") }
+        didSet {
+            UserDefaults.standard.set(Double(fontSize), forKey: "novelagy.fontSize")
+            notifyThemeMutation()
+        }
     }
     @Published var lineSpacing: CGFloat {
-        didSet { UserDefaults.standard.set(Double(lineSpacing), forKey: "novelagy.lineSpacing") }
+        didSet {
+            UserDefaults.standard.set(Double(lineSpacing), forKey: "novelagy.lineSpacing")
+            notifyThemeMutation()
+        }
     }
     @Published var paragraphSpacing: CGFloat {
-        didSet { UserDefaults.standard.set(Double(paragraphSpacing), forKey: "novelagy.paragraphSpacing") }
+        didSet {
+            UserDefaults.standard.set(Double(paragraphSpacing), forKey: "novelagy.paragraphSpacing")
+            notifyThemeMutation()
+        }
     }
     @Published var firstLineIndent: Bool {
-        didSet { UserDefaults.standard.set(firstLineIndent, forKey: "novelagy.firstLineIndent") }
+        didSet {
+            UserDefaults.standard.set(firstLineIndent, forKey: "novelagy.firstLineIndent")
+            notifyThemeMutation()
+        }
     }
     @Published var horizontalPadding: CGFloat {
-        didSet { UserDefaults.standard.set(Double(horizontalPadding), forKey: "novelagy.hPadding") }
+        didSet {
+            UserDefaults.standard.set(Double(horizontalPadding), forKey: "novelagy.hPadding")
+            notifyThemeMutation()
+        }
     }
     @Published var pageTransition: PageTransitionMode {
-        didSet { UserDefaults.standard.set(pageTransition.rawValue, forKey: "novelagy.pageTransition") }
+        didSet {
+            UserDefaults.standard.set(pageTransition.rawValue, forKey: "novelagy.pageTransition")
+            notifyThemeMutation()
+        }
     }
     @Published var autoPageTurnEnabled: Bool {
         didSet { UserDefaults.standard.set(autoPageTurnEnabled, forKey: "novelagy.autoPageTurnEnabled") }
     }
     @Published var autoPageTurnInterval: Double {
-        didSet { UserDefaults.standard.set(autoPageTurnInterval, forKey: "novelagy.autoPageTurnInterval") }
+        didSet {
+            UserDefaults.standard.set(autoPageTurnInterval, forKey: "novelagy.autoPageTurnInterval")
+            notifyThemeMutation()
+        }
     }
 
     init() {
@@ -156,6 +184,43 @@ final class ThemeManager: ObservableObject {
 
     func toggleMode() {
         mode = (mode == .dark) ? .light : .dark
+    }
+
+    func exportSyncState(timestamp: Double? = nil) -> ReaderThemeSyncState {
+        ReaderThemeSyncState(
+            mode: mode.rawValue,
+            fontSize: Double(fontSize),
+            lineSpacing: Double(lineSpacing),
+            paragraphSpacing: Double(paragraphSpacing),
+            firstLineIndent: firstLineIndent,
+            horizontalPadding: Double(horizontalPadding),
+            pageTransition: pageTransition.rawValue,
+            autoPageTurnInterval: autoPageTurnInterval,
+            updatedAt: timestamp ?? updatedAt
+        )
+    }
+
+    func applyRemoteTheme(_ remote: ReaderThemeSyncState) {
+        isApplyingRemote = true
+        updatedAt = remote.updatedAt
+        UserDefaults.standard.set(remote.updatedAt, forKey: "novelagy.themeUpdatedAt")
+        if let m = AppColorSchemeMode(rawValue: remote.mode) { mode = m }
+        if remote.fontSize >= 14 && remote.fontSize <= 28 { fontSize = CGFloat(remote.fontSize) }
+        if remote.lineSpacing >= 2 && remote.lineSpacing <= 24 { lineSpacing = CGFloat(remote.lineSpacing) }
+        if remote.paragraphSpacing >= 0 && remote.paragraphSpacing <= 36 { paragraphSpacing = CGFloat(remote.paragraphSpacing) }
+        firstLineIndent = remote.firstLineIndent
+        if remote.horizontalPadding >= 12 && remote.horizontalPadding <= 36 { horizontalPadding = CGFloat(remote.horizontalPadding) }
+        if let pt = PageTransitionMode(rawValue: remote.pageTransition) { pageTransition = pt }
+        if remote.autoPageTurnInterval >= 3 && remote.autoPageTurnInterval <= 30 { autoPageTurnInterval = remote.autoPageTurnInterval }
+        isApplyingRemote = false
+    }
+
+    private func notifyThemeMutation() {
+        guard !isApplyingRemote else { return }
+        let now = Date().timeIntervalSince1970
+        updatedAt = now
+        UserDefaults.standard.set(now, forKey: "novelagy.themeUpdatedAt")
+        onThemeChanged?(exportSyncState(timestamp: now))
     }
 }
 

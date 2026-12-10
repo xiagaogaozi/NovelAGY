@@ -922,6 +922,117 @@ def test_agm_account_switch_syncs_agy_cli_token_and_fingerprint(tmp_path: Path, 
     assert fp2 != fp1
 
 
+def test_user_state_sync_batch_chapters_and_full_voice_scan(tmp_path: Path) -> None:
+    """验证跨重装云端状态同步、长篇批量读章接口，以及沙盒全子目录音色扫描与定位。"""
+    import wave
+    from colab_controller import ColabController
+
+    state_file = tmp_path / "user_state.json"
+    cfg = ServerConfig(
+        novels_root=tmp_path / "novels",
+        pairing_token="tok-v133",
+        user_state_file=state_file,
+    )
+    app = create_app(cfg, backend=_MockAgentBackend())
+    client = TestClient(app)
+    hdrs = {"Authorization": "Bearer tok-v133"}
+
+    # 1. 云端用户状态增量合并与防旧时间戳覆盖
+    r0 = client.get("/api/user_state", headers=hdrs)
+    assert r0.status_code == 200
+    assert r0.json()["state"]["reader_progress"] == {}
+
+    p1 = client.put(
+        "/api/user_state",
+        headers=hdrs,
+        json={
+            "tts_config": {
+                "config": {"mode": "fish_self_hosted", "selfHostedBaseURL": "https://tts.nailong.win"},
+                "updated_at": 200.0,
+            },
+            "reader_progress": {
+                "蛊真人": {"chapter_id": "正文/0010_第十章.txt", "page": 3, "char_offset": 420, "updated_at": 200.0}
+            },
+            "bookmarks": {
+                "蛊真人": {
+                    "items": [{"id": "bm1", "chapterId": "正文/0010_第十章.txt", "chapterTitle": "第十章", "charOffset": 420, "excerpt": "测试摘录", "createdAt": 200.0}],
+                    "updated_at": 200.0,
+                }
+            },
+        },
+    )
+    assert p1.status_code == 200
+    assert state_file.is_file()
+
+    # 尝试用更旧的时间戳覆盖，必须被忽略保留新进度
+    p_old = client.put(
+        "/api/user_state",
+        headers=hdrs,
+        json={
+            "reader_progress": {
+                "蛊真人": {"chapter_id": "正文/0001_第一章.txt", "page": 0, "char_offset": 0, "updated_at": 100.0}
+            }
+        },
+    )
+    assert p_old.status_code == 200
+    st = client.get("/api/user_state", headers=hdrs).json()["state"]
+    assert st["reader_progress"]["蛊真人"]["chapter_id"] == "正文/0010_第十章.txt"
+    assert st["tts_config"]["config"]["selfHostedBaseURL"] == "https://tts.nailong.win"
+    assert len(st["bookmarks"]["蛊真人"]["items"]) == 1
+
+    # 2. 长篇批量章节正文接口 + 目录缓存生效与写后自动失效
+    assert client.post("/api/projects", json={"name": "长篇测试"}, headers=hdrs).status_code == 200
+    body_dir = tmp_path / "novels" / "长篇测试" / "正文"
+    for i in range(1, 6):
+        (body_dir / f"{i:04d}_第{i}章.txt").write_text(f"第{i}章\n\n这是第{i}章正文内容。", encoding="utf-8")
+    chs = client.get("/api/projects/长篇测试/chapters", headers=hdrs).json()["chapters"]
+    assert len(chs) == 5
+
+    batch_resp = client.post(
+        "/api/projects/长篇测试/chapters/batch",
+        headers=hdrs,
+        json={"chapter_ids": [chs[0]["id"], chs[2]["id"], chs[4]["id"], "不存在.txt"]},
+    )
+    assert batch_resp.status_code == 200
+    batch_chs = batch_resp.json()["chapters"]
+    assert [c["id"] for c in batch_chs] == [chs[0]["id"], chs[2]["id"], chs[4]["id"]]
+    assert "第3章正文内容" in batch_chs[1]["content"]
+
+    # 3. 沙盒全子目录音色扫描（根目录 + drama3_fast + public_hub + private_voices）
+    ctrl = ColabController(tmp_path / ".colab_config.json")
+    ad = ctrl._assets_dir()
+    for sub in ("", "drama3_fast", "public_hub", "private_voices"):
+        d = (ad / sub) if sub else ad
+        d.mkdir(parents=True, exist_ok=True)
+
+    def _write_wav(path: Path) -> None:
+        with wave.open(str(path), "wb") as wf:
+            wf.setnchannels(1)
+            wf.setsampwidth(2)
+            wf.setframerate(16000)
+            wf.writeframes(b"\x00\x00" * 16000)
+
+    _write_wav(ad / "root_voice.wav")
+    _write_wav(ad / "drama3_fast" / "furina_cn.wav")
+    _write_wav(ad / "public_hub" / "hub_hero.wav")
+    _write_wav(ad / "private_voices" / "my_priv.wav")
+    (ad / "voices_meta.json").write_text(json.dumps({"furina_cn": {"display_name": "芙宁娜"}}, ensure_ascii=False), encoding="utf-8")
+    (ad / "private_voices" / "private_meta.json").write_text(
+        json.dumps({"my_priv": {"display_name": "私人音色"}}, ensure_ascii=False), encoding="utf-8"
+    )
+
+    all_voices = ctrl.list_custom_voices()
+    by_id = {v["voice_id"]: v for v in all_voices}
+    assert set(by_id.keys()) == {"root_voice", "furina_cn", "hub_hero", "my_priv"}
+    assert by_id["furina_cn"]["display_name"] == "芙宁娜"
+    assert by_id["furina_cn"]["source"] == "builtin"
+    assert by_id["my_priv"]["display_name"] == "私人音色"
+    assert by_id["my_priv"]["source"] == "private"
+    assert ctrl.get_custom_voice_audio_path("furina_cn") == ad / "drama3_fast" / "furina_cn.wav"
+    assert ctrl.get_custom_voice_audio_path("my_priv") == ad / "private_voices" / "my_priv.wav"
+
+
+
 
 
 

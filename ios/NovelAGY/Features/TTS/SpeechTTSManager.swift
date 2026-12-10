@@ -59,7 +59,7 @@ enum SpeechTTSError: LocalizedError {
 @MainActor
 final class SpeechTTSManager: NSObject, ObservableObject {
     @Published var config: TTSConfig {
-        didSet { persistConfig() }
+        didSet { persistConfig(markUpdated: !isApplyingRemoteConfig) }
     }
     @Published var isActive: Bool = false
     @Published var isPlaying: Bool = false
@@ -79,10 +79,16 @@ final class SpeechTTSManager: NSObject, ObservableObject {
 
     /// 章节播完时由阅读器提供下一章正文（带可选离线配音），实现锁屏/后台自动切章续播
     var onRequestNextChapter: (() async -> (chapter: ChapterDetail, offline: (AudiobookManifest, URL)?)?)?
+    /// 配置变更回调，供 ConnectionManager 防抖同步至服务端（跨重装不丢）
+    var onConfigChanged: ((TTSConfig, Double) -> Void)?
 
     private let configKey = "novelagy.ttsConfig.v1"
+    private let configUpdatedAtKey = "novelagy.ttsConfig.updatedAt.v1"
+    private let configKeychainKey = "tts.config.json.v1"
     private let officialKeychainKey = "tts.fishOfficialApiKey"
     private let selfHostedKeychainKey = "tts.fishSelfHostedApiKey"
+    private var isApplyingRemoteConfig = false
+    private(set) var configUpdatedAt: Double = 0
 
     private let session: URLSession
     private var segments: [TTSSegment] = []
@@ -125,8 +131,26 @@ final class SpeechTTSManager: NSObject, ObservableObject {
         if let data = UserDefaults.standard.data(forKey: configKey),
            let decoded = try? JSONDecoder().decode(TTSConfig.self, from: data) {
             self.config = decoded
+            self.configUpdatedAt = UserDefaults.standard.double(forKey: configUpdatedAtKey)
         } else {
-            self.config = .default
+            // 删 App 重装后 UserDefaults 会被清空，立即尝试从系统 Keychain 恢复完整朗读预设与自建端口地址
+            let kcRaw = KeychainStore.load(forKey: configKeychainKey)
+            if let kcData = kcRaw.data(using: .utf8),
+               let env = try? JSONDecoder().decode(TTSConfigSyncEnvelope.self, from: kcData) {
+                self.config = env.config
+                self.configUpdatedAt = env.updatedAt
+                if let cfgData = try? JSONEncoder().encode(env.config) {
+                    UserDefaults.standard.set(cfgData, forKey: configKey)
+                    UserDefaults.standard.set(env.updatedAt, forKey: configUpdatedAtKey)
+                }
+            } else if let kcData = kcRaw.data(using: .utf8),
+                      let decoded = try? JSONDecoder().decode(TTSConfig.self, from: kcData) {
+                self.config = decoded
+                self.configUpdatedAt = 0
+            } else {
+                self.config = .default
+                self.configUpdatedAt = 0
+            }
         }
 
         super.init()
@@ -156,10 +180,38 @@ final class SpeechTTSManager: NSObject, ObservableObject {
         config.mode == .fishOfficial ? officialAPIKey : selfHostedAPIKey
     }
 
-    private func persistConfig() {
+    private func persistConfig(markUpdated: Bool) {
+        let ts = markUpdated ? Date().timeIntervalSince1970 : configUpdatedAt
+        if markUpdated {
+            configUpdatedAt = ts
+        }
         if let data = try? JSONEncoder().encode(config) {
             UserDefaults.standard.set(data, forKey: configKey)
+            UserDefaults.standard.set(ts, forKey: configUpdatedAtKey)
         }
+        let env = TTSConfigSyncEnvelope(config: config, updatedAt: ts)
+        if let envData = try? JSONEncoder().encode(env),
+           let envStr = String(data: envData, encoding: .utf8) {
+            KeychainStore.save(envStr, forKey: configKeychainKey)
+        }
+        if markUpdated {
+            onConfigChanged?(config, ts)
+        }
+    }
+
+    func applyRemoteConfig(_ remote: TTSConfig, updatedAt: Double) {
+        isApplyingRemoteConfig = true
+        configUpdatedAt = updatedAt
+        config = remote
+        isApplyingRemoteConfig = false
+    }
+
+    /// 当本地尚未配置自建端口地址、但服务端已配置 Drama 3 地址时自动兜底补全，避免空白
+    func seedSelfHostedBaseURLIfEmpty(_ url: String) {
+        let trimmed = url.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty,
+              config.selfHostedBaseURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+        config.selfHostedBaseURL = trimmed
     }
 
     struct SystemVoiceOption: Identifiable, Hashable, Sendable {
@@ -698,6 +750,9 @@ final class SpeechTTSManager: NSObject, ObservableObject {
                         audioURL: audioURL,
                         startCharOffset: 0
                     )
+                } else if self.config.mode == .offlineAudiobook {
+                    self.stop()
+                    self.lastError = "下一章尚未生成离线配音"
                 } else {
                     self.startReading(
                         projectId: self.currentProjectId,

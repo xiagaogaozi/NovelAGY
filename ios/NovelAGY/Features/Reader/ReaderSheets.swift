@@ -226,6 +226,13 @@ struct ChapterSidebarDrawer: View {
     }
 
     @State private var selectedTab: SidebarTab = .chapters
+    @State private var chapterQuery: String = ""
+
+    private var filteredChapters: [ChapterSummary] {
+        let q = chapterQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !q.isEmpty else { return chapters }
+        return chapters.filter { $0.title.lowercased().contains(q) }
+    }
 
     var body: some View {
         let p = theme.palette
@@ -274,52 +281,84 @@ struct ChapterSidebarDrawer: View {
                 if chapters.isEmpty {
                     emptyLabel("暂无 TXT 章节", p: p)
                 } else {
-                    ScrollViewReader { proxy in
-                        List(chapters) { ch in
-                            let isCurrent = ch.id == currentChapterId
-                            Button {
-                                onSelectChapter(ch)
-                                withAnimation(.easeOut(duration: 0.2)) { isOpen = false }
-                            } label: {
-                                HStack {
-                                    VStack(alignment: .leading, spacing: 3) {
-                                        Text(ch.title)
-                                            .font(.subheadline.weight(isCurrent ? .semibold : .regular))
-                                            .foregroundColor(isCurrent ? p.accent : p.textPrimary)
-                                            .lineLimit(2)
-                                            .multilineTextAlignment(.leading)
-                                        Text("\(ch.charCount) 字")
-                                            .font(.caption2)
+                    VStack(spacing: 0) {
+                        if chapters.count > 20 {
+                            HStack(spacing: 6) {
+                                Image(systemName: "magnifyingglass")
+                                    .font(.caption)
+                                    .foregroundColor(p.textSecondary)
+                                TextField("快速定位章节名或章号...", text: $chapterQuery)
+                                    .font(.caption)
+                                    .foregroundColor(p.textPrimary)
+                                if !chapterQuery.isEmpty {
+                                    Button { chapterQuery = "" } label: {
+                                        Image(systemName: "xmark.circle.fill")
+                                            .font(.caption)
                                             .foregroundColor(p.textSecondary)
                                     }
-                                    Spacer()
-                                    if readyAudiobookIds.contains(ch.id) {
-                                        Image(systemName: "headphones")
-                                            .font(.caption2)
-                                            .foregroundColor(p.accent.opacity(0.85))
-                                            .padding(.trailing, 4)
-                                    }
-                                    if isCurrent {
-                                        Image(systemName: "checkmark")
-                                            .font(.caption.weight(.bold))
-                                            .foregroundColor(p.accent)
+                                    .buttonStyle(.plain)
+                                }
+                            }
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 7)
+                            .background(p.bgElevated)
+                            .clipShape(RoundedRectangle(cornerRadius: 8))
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 8)
+                        }
+
+                        ScrollViewReader { proxy in
+                            ScrollView {
+                                LazyVStack(alignment: .leading, spacing: 0) {
+                                    ForEach(filteredChapters) { ch in
+                                        let isCurrent = ch.id == currentChapterId
+                                        Button {
+                                            onSelectChapter(ch)
+                                            withAnimation(.easeOut(duration: 0.18)) { isOpen = false }
+                                        } label: {
+                                            HStack(spacing: 8) {
+                                                VStack(alignment: .leading, spacing: 3) {
+                                                    Text(ch.title)
+                                                        .font(.subheadline.weight(isCurrent ? .semibold : .regular))
+                                                        .foregroundColor(isCurrent ? p.accent : p.textPrimary)
+                                                        .lineLimit(2)
+                                                        .multilineTextAlignment(.leading)
+                                                    Text("\(ch.charCount) 字")
+                                                        .font(.caption2)
+                                                        .foregroundColor(p.textSecondary)
+                                                }
+                                                Spacer()
+                                                if readyAudiobookIds.contains(ch.id) {
+                                                    Image(systemName: "headphones")
+                                                        .font(.caption2)
+                                                        .foregroundColor(p.accent.opacity(0.85))
+                                                }
+                                                if isCurrent {
+                                                    Image(systemName: "checkmark")
+                                                        .font(.caption.weight(.bold))
+                                                        .foregroundColor(p.accent)
+                                                }
+                                            }
+                                            .padding(.horizontal, 14)
+                                            .padding(.vertical, 10)
+                                            .background(isCurrent ? p.bgElevated : p.bgCanvas)
+                                            .contentShape(Rectangle())
+                                        }
+                                        .buttonStyle(.plain)
+                                        .id(ch.id)
+
+                                        Divider()
+                                            .background(p.borderSubtle.opacity(0.6))
+                                            .padding(.leading, 14)
                                     }
                                 }
-                                .padding(.vertical, 4)
-                                .contentShape(Rectangle())
                             }
-                            .buttonStyle(.plain)
-                            .id(ch.id)
-                            .listRowBackground(isCurrent ? p.bgElevated : p.bgCanvas)
-                            .listRowSeparatorTint(p.borderSubtle)
-                        }
-                        .listStyle(.plain)
-                        .scrollContentBackground(.hidden)
-                        .background(p.bgCanvas)
-                        .onAppear {
-                            if let curId = currentChapterId {
-                                DispatchQueue.main.async {
-                                    proxy.scrollTo(curId, anchor: .center)
+                            .background(p.bgCanvas)
+                            .onAppear {
+                                if chapterQuery.isEmpty, let curId = currentChapterId {
+                                    DispatchQueue.main.async {
+                                        proxy.scrollTo(curId, anchor: .center)
+                                    }
                                 }
                             }
                         }
@@ -596,9 +635,10 @@ struct FullTextSearchSheet: View {
     }
 }
 
-// MARK: - 阅读器专属设置页（朗读引擎、朗读控制、自动翻页）
+// MARK: - 阅读器专属设置页（语音朗读、独立离线配音与 Colab 控制台、自动翻页）
 
 struct ReaderFunctionSettingsSheet: View {
+    @EnvironmentObject var connection: ConnectionManager
     @EnvironmentObject var theme: ThemeManager
     @EnvironmentObject var tts: SpeechTTSManager
     @Environment(\.dismiss) private var dismiss
@@ -607,12 +647,20 @@ struct ReaderFunctionSettingsSheet: View {
     let onOpenEngineConfig: () -> Void
     let onOpenAudiobookConsole: () -> Void
 
+    @State private var colabStatus: ColabStatusResponse?
+    @State private var isLoadingColab = false
+    @State private var isPowerBusy = false
+    @State private var isQuotaBusy = false
+    @State private var colabFeedback: String?
+    @State private var isColabError = false
+
     var body: some View {
         let p = theme.palette
         NavigationStack {
             ScrollView {
                 VStack(alignment: .leading, spacing: 18) {
                     ttsSection(p: p)
+                    colabAndAudiobookSection(p: p)
                     autoPageTurnSection(p: p)
                 }
                 .padding(18)
@@ -623,6 +671,17 @@ struct ReaderFunctionSettingsSheet: View {
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("完成") { dismiss() }
+                }
+            }
+            .task {
+                await refreshColabStatus()
+            }
+            .task(id: colabStatus?.powerState) {
+                guard colabStatus?.powerState == "starting" else { return }
+                while !Task.isCancelled && colabStatus?.powerState == "starting" {
+                    try? await Task.sleep(nanoseconds: 5_000_000_000)
+                    guard !Task.isCancelled else { break }
+                    await refreshColabStatus()
                 }
             }
         }
@@ -757,41 +816,13 @@ struct ReaderFunctionSettingsSheet: View {
             Button {
                 dismiss()
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) {
-                    onOpenAudiobookConsole()
-                }
-            } label: {
-                HStack {
-                    Image(systemName: "cpu")
-                        .foregroundColor(p.accent)
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("离线配音与 Colab 控制台")
-                            .font(.subheadline.weight(.medium))
-                            .foregroundColor(p.textPrimary)
-                        Text("沙盒远程开关机 · 查额度 · 整本/单章批量离线配音与上传")
-                            .font(.caption2)
-                            .foregroundColor(p.textSecondary)
-                    }
-                    Spacer()
-                    Image(systemName: "chevron.right")
-                        .font(.caption)
-                        .foregroundColor(p.textSecondary)
-                }
-                .padding(12)
-                .background(p.bgElevated)
-                .clipShape(RoundedRectangle(cornerRadius: 10))
-            }
-            .buttonStyle(.plain)
-
-            Button {
-                dismiss()
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) {
                     onOpenEngineConfig()
                 }
             } label: {
                 HStack {
                     Image(systemName: "waveform.badge.magnifyingglass")
                         .foregroundColor(p.accent)
-                    Text("配置朗读引擎（系统语音 / Fish Studio / 自建）")
+                    Text("配置朗读引擎（系统 / Fish / 自建 / 离线配音）")
                         .font(.subheadline)
                         .foregroundColor(p.textPrimary)
                     Spacer()
@@ -808,6 +839,247 @@ struct ReaderFunctionSettingsSheet: View {
         .padding(14)
         .background(p.bgSurface)
         .clipShape(RoundedRectangle(cornerRadius: 14))
+    }
+
+    @ViewBuilder
+    private func colabAndAudiobookSection(p: AntigravityPalette) -> some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                Label("Colab 云端 GPU", systemImage: "cpu")
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundColor(p.textPrimary)
+                Spacer()
+                colabStatusBadge(p: p)
+            }
+
+            if let st = colabStatus {
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack(spacing: 10) {
+                        colabMetricChip(title: "计算单元余额", value: colabQuotaDisplay(st), highlight: true, p: p)
+                        colabMetricChip(
+                            title: st.online ? "GPU / 运行时长" : "本次运行时长",
+                            value: st.online
+                                ? "\(st.gpuName.replacingOccurrences(of: "NVIDIA ", with: "").isEmpty ? "L4" : st.gpuName.replacingOccurrences(of: "NVIDIA ", with: "")) · \(formatColabUptime(st.uptimeSec))"
+                                : "未开机",
+                            highlight: false,
+                            p: p
+                        )
+                    }
+                    if !st.powerMessage.isEmpty {
+                        Text(st.powerMessage)
+                            .font(.caption2)
+                            .foregroundColor(st.powerState == "needs_login" || st.powerState == "error" ? p.danger : p.textSecondary)
+                    }
+                }
+            } else if isLoadingColab {
+                HStack(spacing: 8) {
+                    ProgressView().scaleEffect(0.75)
+                    Text("正在探测 Colab 状态...")
+                        .font(.caption)
+                        .foregroundColor(p.textSecondary)
+                }
+            }
+
+            HStack(spacing: 8) {
+                Button {
+                    triggerColabStart()
+                } label: {
+                    HStack(spacing: 5) {
+                        if isPowerBusy || colabStatus?.powerState == "starting" {
+                            ProgressView().scaleEffect(0.7).tint(.white)
+                        } else {
+                            Image(systemName: "power")
+                        }
+                        Text(colabStatus?.online == true ? "已开机" : "开机")
+                            .font(.caption.weight(.semibold))
+                    }
+                    .foregroundColor(.white)
+                    .frame(maxWidth: .infinity)
+                    .frame(height: 36)
+                    .background(colabStatus?.online == true ? Color.green : p.accent)
+                    .clipShape(RoundedRectangle(cornerRadius: 9))
+                }
+                .buttonStyle(.plain)
+                .disabled(isPowerBusy || colabStatus?.online == true)
+
+                Button {
+                    triggerColabShutdown()
+                } label: {
+                    Label("一键关机", systemImage: "power.dotted")
+                        .font(.caption.weight(.semibold))
+                        .foregroundColor(p.danger)
+                        .frame(maxWidth: .infinity)
+                        .frame(height: 36)
+                        .background(p.danger.opacity(0.14))
+                        .clipShape(RoundedRectangle(cornerRadius: 9))
+                }
+                .buttonStyle(.plain)
+                .disabled(isPowerBusy)
+
+                Button {
+                    triggerRefreshQuota()
+                } label: {
+                    HStack(spacing: 4) {
+                        if isQuotaBusy { ProgressView().scaleEffect(0.65) }
+                        else { Image(systemName: "gauge.with.dots.needle.67percent") }
+                        Text("查额度")
+                            .font(.caption.weight(.semibold))
+                    }
+                    .foregroundColor(p.textPrimary)
+                    .padding(.horizontal, 11)
+                    .frame(height: 36)
+                    .background(p.bgElevated)
+                    .clipShape(RoundedRectangle(cornerRadius: 9))
+                }
+                .buttonStyle(.plain)
+                .disabled(isQuotaBusy)
+            }
+
+            if let colabFeedback {
+                Text(colabFeedback)
+                    .font(.caption2)
+                    .foregroundColor(isColabError ? p.danger : .green)
+            }
+
+            Button {
+                dismiss()
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) {
+                    onOpenAudiobookConsole()
+                }
+            } label: {
+                HStack {
+                    Image(systemName: "waveform.badge.plus")
+                        .foregroundColor(p.accent)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("离线配音、音色工坊与高级控制台")
+                            .font(.subheadline.weight(.medium))
+                            .foregroundColor(p.textPrimary)
+                        Text("批量离线配音 · 音色工坊 · 离线配音库与上传")
+                            .font(.caption2)
+                            .foregroundColor(p.textSecondary)
+                    }
+                    Spacer()
+                    Image(systemName: "chevron.right")
+                        .font(.caption)
+                        .foregroundColor(p.textSecondary)
+                }
+                .padding(12)
+                .background(p.bgElevated)
+                .clipShape(RoundedRectangle(cornerRadius: 10))
+            }
+            .buttonStyle(.plain)
+        }
+        .padding(14)
+        .background(p.bgSurface)
+        .clipShape(RoundedRectangle(cornerRadius: 14))
+    }
+
+    @ViewBuilder
+    private func colabStatusBadge(p: AntigravityPalette) -> some View {
+        let online = colabStatus?.online ?? false
+        let state = colabStatus?.powerState ?? "idle"
+        let text: String = online ? "在线" : (state == "starting" ? "开机中" : (state == "needs_login" ? "需登录" : "已关机"))
+        let color: Color = online ? .green : (state == "starting" ? .orange : (state == "needs_login" ? p.danger : p.textSecondary))
+        HStack(spacing: 5) {
+            Circle().fill(color).frame(width: 7, height: 7)
+            Text(text).font(.caption.weight(.semibold)).foregroundColor(color)
+        }
+        .padding(.horizontal, 9)
+        .padding(.vertical, 3)
+        .background(color.opacity(0.14))
+        .clipShape(Capsule())
+    }
+
+    @ViewBuilder
+    private func colabMetricChip(title: String, value: String, highlight: Bool, p: AntigravityPalette) -> some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Text(title)
+                .font(.caption2)
+                .foregroundColor(p.textSecondary)
+            Text(value)
+                .font(.caption.weight(.semibold))
+                .foregroundColor(highlight ? p.accent : p.textPrimary)
+                .lineLimit(1)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(8)
+        .background(p.bgElevated)
+        .clipShape(RoundedRectangle(cornerRadius: 8))
+    }
+
+    private func colabQuotaDisplay(_ st: ColabStatusResponse) -> String {
+        if let rem = st.estimatedRemainingCu {
+            let tier = st.subscriptionTier.isEmpty ? "" : " (\(st.subscriptionTier))"
+            return String(format: "%.1f CU%@", rem, tier)
+        }
+        if let bal = st.cuBalance {
+            return String(format: "%.1f CU", bal)
+        }
+        return "点「查额度」读取"
+    }
+
+    private func formatColabUptime(_ secs: Double) -> String {
+        let total = max(0, Int(secs))
+        let h = total / 3600
+        let m = (total % 3600) / 60
+        return h > 0 ? "\(h)时\(m)分" : "\(m)分钟"
+    }
+
+    private func refreshColabStatus() async {
+        isLoadingColab = true
+        defer { isLoadingColab = false }
+        if let st = try? await connection.fetchColabStatus() {
+            colabStatus = st
+        }
+    }
+
+    private func triggerColabStart() {
+        isPowerBusy = true
+        colabFeedback = nil
+        Task {
+            defer { isPowerBusy = false }
+            do {
+                colabStatus = try await connection.startColabRemote()
+                colabFeedback = "已发送开机指令，约 1~2 分钟上线"
+                isColabError = false
+            } catch {
+                colabFeedback = "开机失败：\(error.localizedDescription)"
+                isColabError = true
+            }
+        }
+    }
+
+    private func triggerColabShutdown() {
+        isPowerBusy = true
+        colabFeedback = nil
+        Task {
+            defer { isPowerBusy = false }
+            do {
+                colabStatus = try await connection.shutdownColabRemote()
+                colabFeedback = "已发送关机指令释放 Colab GPU"
+                isColabError = false
+            } catch {
+                colabFeedback = "关机失败：\(error.localizedDescription)"
+                isColabError = true
+            }
+        }
+    }
+
+    private func triggerRefreshQuota() {
+        isQuotaBusy = true
+        colabFeedback = nil
+        Task {
+            defer { isQuotaBusy = false }
+            do {
+                let res = try await connection.refreshColabQuotaRemote()
+                if let st = res.status { colabStatus = st }
+                colabFeedback = res.ok ? "已刷新 Colab 真实计算单元额度" : (res.message ?? "刷新额度失败")
+                isColabError = !res.ok
+            } catch {
+                colabFeedback = "查询额度失败：\(error.localizedDescription)"
+                isColabError = true
+            }
+        }
     }
 
     @ViewBuilder

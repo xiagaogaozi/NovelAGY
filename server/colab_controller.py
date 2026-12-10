@@ -1484,49 +1484,98 @@ class ColabController:
                 pass
         return 0.0
 
+    def _voice_scan_dirs(self) -> list[tuple[Path, str]]:
+        """返回沙盒所有音色目录及来源标签（优先级：自建根目录 > 公共库 > 内置快库 > 私有库）。"""
+        assets_dir = self._assets_dir()
+        return [
+            (assets_dir, "custom"),
+            (assets_dir / "public_hub", "public"),
+            (assets_dir / "drama3_fast", "builtin"),
+            (assets_dir / "private_voices", "private"),
+        ]
+
+    @staticmethod
+    def _read_json_safe(path: Path) -> dict[str, Any]:
+        if not path.is_file():
+            return {}
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+            return data if isinstance(data, dict) else {}
+        except Exception:
+            return {}
+
     def list_custom_voices(self) -> list[dict[str, Any]]:
-        """列出沙盒 .drama3_assets 中永久保存的所有自定义克隆音色。"""
+        """全量列出沙盒 .drama3_assets（根目录 + public_hub + drama3_fast + private_voices）中保存的全部音色。"""
         assets_dir = self._assets_dir()
         if not assets_dir.is_dir():
             return []
+
+        pub_meta_raw = self._read_json_safe(assets_dir / "voices_meta.json")
+        pub_meta = pub_meta_raw.get("voices") if isinstance(pub_meta_raw.get("voices"), dict) else pub_meta_raw
+        priv_meta = self._read_json_safe(assets_dir / "private_voices" / "private_meta.json")
+
         voices: list[dict[str, Any]] = []
         seen: set[str] = set()
-        for ext in ("*.wav", "*.mp3"):
-            for fp in sorted(assets_dir.glob(ext)):
-                stem = fp.stem
-                if stem in seen:
-                    continue
-                seen.add(stem)
-                tp = assets_dir / f"{stem}_transcript.txt"
-                if not tp.is_file():
-                    tp = assets_dir / f"{stem}.txt"
-                transcript = ""
-                if tp.is_file():
-                    try:
-                        transcript = tp.read_text(encoding="utf-8").strip()
-                    except Exception:
-                        pass
-                st = fp.stat()
-                voices.append(
-                    {
-                        "voice_id": stem,
-                        "filename": fp.name,
-                        "transcript": transcript,
-                        "duration_sec": self._probe_wav_duration_sec(fp),
-                        "size_bytes": st.st_size,
-                        "updated_at": st.st_mtime,
-                    }
-                )
+        for folder, source in self._voice_scan_dirs():
+            if not folder.is_dir():
+                continue
+            for ext in ("*.wav", "*.mp3"):
+                for fp in sorted(folder.glob(ext)):
+                    stem = fp.stem
+                    if stem in seen:
+                        continue
+                    seen.add(stem)
+                    tp = folder / f"{stem}_transcript.txt"
+                    if not tp.is_file():
+                        tp = folder / f"{stem}.txt"
+                    transcript = ""
+                    if tp.is_file():
+                        try:
+                            transcript = tp.read_text(encoding="utf-8", errors="replace").strip()
+                        except Exception:
+                            pass
+
+                    display_name = stem
+                    meta_entry: Any = None
+                    if source == "private" and isinstance(priv_meta, dict):
+                        meta_entry = priv_meta.get(stem)
+                    if meta_entry is None and isinstance(pub_meta, dict):
+                        meta_entry = pub_meta.get(stem) or pub_meta.get(stem.split("_")[0])
+                    if isinstance(meta_entry, dict):
+                        display_name = str(
+                            meta_entry.get("display_name")
+                            or meta_entry.get("title")
+                            or meta_entry.get("name")
+                            or stem
+                        ).strip() or stem
+                    elif isinstance(meta_entry, str) and meta_entry.strip():
+                        display_name = meta_entry.strip()
+
+                    st = fp.stat()
+                    voices.append(
+                        {
+                            "voice_id": stem,
+                            "display_name": display_name,
+                            "source": source,
+                            "filename": fp.name,
+                            "transcript": transcript,
+                            "duration_sec": self._probe_wav_duration_sec(fp),
+                            "size_bytes": st.st_size,
+                            "updated_at": st.st_mtime,
+                        }
+                    )
         voices.sort(key=lambda x: (-float(x["updated_at"]), x["voice_id"]))
         return voices
 
     def get_custom_voice_audio_path(self, voice_id: str) -> Path | None:
         vid = self._validate_voice_id(voice_id)
-        assets_dir = self._assets_dir()
-        for ext in (".wav", ".mp3"):
-            cand = assets_dir / f"{vid}{ext}"
-            if cand.is_file():
-                return cand
+        for folder, _source in self._voice_scan_dirs():
+            if not folder.is_dir():
+                continue
+            for ext in (".wav", ".mp3"):
+                cand = folder / f"{vid}{ext}"
+                if cand.is_file():
+                    return cand
         return None
 
     def _prepare_reference_wav(
@@ -1853,14 +1902,25 @@ class ColabController:
 
     async def delete_custom_voice(self, voice_id: str) -> dict[str, Any]:
         vid = self._validate_voice_id(voice_id)
-        assets_dir = self._assets_dir()
         deleted = False
-        for name in (f"{vid}.wav", f"{vid}.mp3", f"{vid}_transcript.txt", f"{vid}.txt"):
-            fp = assets_dir / name
-            if fp.is_file():
-                fp.unlink()
-                deleted = True
-        hot_reloaded = await self._hot_sync_voice_to_colab(vid, None, None, delete=True) if deleted else False
+        deleted_subdir = ""
+        for folder, source in self._voice_scan_dirs():
+            if not folder.is_dir():
+                continue
+            hit_here = False
+            for name in (f"{vid}.wav", f"{vid}.mp3", f"{vid}_transcript.txt", f"{vid}.txt"):
+                fp = folder / name
+                if fp.is_file():
+                    fp.unlink()
+                    deleted = True
+                    hit_here = True
+            if hit_here and source == "private" and not deleted_subdir:
+                deleted_subdir = "private_voices"
+        hot_reloaded = (
+            await self._hot_sync_voice_to_colab(vid, None, None, delete=True, subdir=deleted_subdir)
+            if deleted
+            else False
+        )
         return {
             "ok": True,
             "deleted": deleted,
