@@ -699,9 +699,17 @@
       }
     },
     openReader() {
-      if (window.IGS && typeof window.IGS.openReader === 'function') {
-        try { window.IGS.openReader(); } catch (_) {}
+      if (window.IGS) {
+        try {
+          if (typeof window.IGS.openLatestAvailable === 'function') {
+            return window.IGS.openLatestAvailable();
+          }
+          if (typeof window.IGS.openReader === 'function') {
+            return window.IGS.openReader();
+          }
+        } catch (_) {}
       }
+      return null;
     },
     openSettings() {
       if (window.IGS && typeof window.IGS.openSettings === 'function') {
@@ -719,25 +727,38 @@
       eventSource.emit(EVENT_TYPES.CHAT_CHANGED, currentSessionId);
     }, 80);
 
-    // 轮询等待官方 igs.bundle.js 完成初始化并自动打开全屏阅读器（最多等待 12 秒）
+    // 轮询等待官方 igs.bundle.js 完成初始化（含其内部 3s 启动保护）后自动打开全屏阅读器
     let tries = 0;
+    let openedOnce = false;
     const autoOpenTimer = setInterval(() => {
       tries += 1;
-      if (window.IGS && typeof window.IGS.openReader === 'function') {
+      const igs = window.IGS;
+      if (igs && (typeof igs.openLatestAvailable === 'function' || typeof igs.openReader === 'function')) {
+        if (!openedOnce && tries >= 16) { // 约 3.2s，避开 IGS 内部 3000ms 启动冷却期
+          openedOnce = true;
+          try {
+            const res = typeof igs.openLatestAvailable === 'function' ? igs.openLatestAvailable() : igs.openReader();
+            if (res && typeof res.then === 'function') {
+              res.catch(() => {});
+            }
+          } catch (err) {
+            console.warn('[NovelAGY IGS Shim] auto openLatestAvailable warning:', err);
+          }
+        }
+        const hasStage = document.querySelectorAll('[class*="igs-"]').length > 10;
+        if (hasStage || tries >= 22) {
+          clearInterval(autoOpenTimer);
+          const splash = document.getElementById('novelagy-igs-splash');
+          if (splash) splash.remove();
+          postNativeMessage('igs_ready', {
+            version: igs.version || cfg.igsVersion || '',
+            sessionId: currentSessionId,
+          });
+        }
+      } else if (tries >= 60) {
         clearInterval(autoOpenTimer);
         const splash = document.getElementById('novelagy-igs-splash');
         if (splash) splash.remove();
-        try {
-          window.IGS.openReader();
-        } catch (err) {
-          console.warn('[NovelAGY IGS Shim] auto openReader warning:', err);
-        }
-        postNativeMessage('igs_ready', {
-          version: (window.IGS && window.IGS.version) || cfg.igsVersion || '',
-          sessionId: currentSessionId,
-        });
-      } else if (tries >= 60) {
-        clearInterval(autoOpenTimer);
       }
     }, 200);
   });
