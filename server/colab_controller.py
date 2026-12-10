@@ -1144,7 +1144,7 @@ class ColabController:
             if len(code_cells) < 4:
                 raise RuntimeError("Drama3 笔记本代码单元数量不足")
 
-            bundle_domain = (os.environ.get("NOVELAGY_PANEL_BUNDLE_URL") or "https://claude.lunemys5.org/tts-panel").rstrip("/")
+            bundle_domain = (os.environ.get("NOVELAGY_PANEL_BUNDLE_URL") or "https://118.89.172.171/tts-panel").rstrip("/")
             bundle_base = f"{bundle_domain}/internal-bundle/{bundle_tok}"
             prep_code = (
                 "import os, shutil, subprocess, tarfile, time, urllib.request\n"
