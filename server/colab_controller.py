@@ -79,7 +79,7 @@ class ColabController:
         self._start_task: asyncio.Task[Any] | None = None
         self._keepalive_task: asyncio.Task[Any] | None = None
         self._backup_task: asyncio.Task[Any] | None = None
-        self._one_time_bundles: dict[str, tuple[float, bytes]] = {}
+        self._one_time_bundles: dict[str, tuple[float, list[bytes]]] = {}
         self._active_endpoint: str = ""
         self._active_kernel_id: str = ""
         self._proxy_url: str = ""
@@ -620,10 +620,9 @@ class ColabController:
         self._proxy_token = ""
         return unassigned
 
-    def create_one_time_assets_bundle(self, assets_dir: Path, ttl_sec: float = 180.0) -> str:
-        """将全部音色与协作目录打包为内存 tar.gz，签发 256-bit 一次性临时下载令牌（供 Colab 高速直拉）。"""
+    def create_one_time_assets_bundle(self, assets_dir: Path, ttl_sec: float = 600.0) -> tuple[str, int]:
+        """将全部音色与协作目录打包为内存 tar.gz 并按 4MB 切片，签发 256-bit 临时下载令牌（彻底规避 Cloudflare 100s 单请求限制）。"""
         now = time.time()
-        # 清理已过期令牌
         for k in [k for k, (exp, _) in self._one_time_bundles.items() if exp < now]:
             self._one_time_bundles.pop(k, None)
         buf = io.BytesIO()
@@ -638,25 +637,34 @@ class ColabController:
                     if rel_root == Path(".") and (fp.suffix.lower() == ".ipynb" or fname == "drama3_config.json"):
                         continue
                     tf.add(fp, arcname=rel_fp.as_posix())
+        raw = buf.getvalue()
+        part_sz = 4 * 1024 * 1024
+        parts = [raw[i : i + part_sz] for i in range(0, len(raw), part_sz)] or [b""]
         tok = secrets.token_urlsafe(32)
-        self._one_time_bundles[tok] = (now + ttl_sec, buf.getvalue())
-        return tok
+        self._one_time_bundles[tok] = (now + ttl_sec, parts)
+        return tok, len(parts)
 
-    def consume_one_time_assets_bundle(self, token: str) -> bytes | None:
+    def get_one_time_bundle_part(self, token: str, part_idx: int) -> bytes | None:
         now = time.time()
-        item = self._one_time_bundles.pop(token, None)
+        item = self._one_time_bundles.get(token)
         if not item:
             return None
-        exp, data = item
+        exp, parts = item
         if exp < now:
+            self._one_time_bundles.pop(token, None)
             return None
+        if not isinstance(parts, list) or part_idx < 0 or part_idx >= len(parts):
+            return None
+        data = parts[part_idx]
+        if part_idx == len(parts) - 1:
+            self._one_time_bundles.pop(token, None)
         return data
 
-    async def _upload_drama3_assets(self, purl: str, phdrs: dict[str, str], assets_dir: Path) -> str:
-        """通过 Jupyter Contents API 仅上传 1KB 配置与私钥，并签发一次性直链供 Colab 10Gbps 高速拉取全部 42+ 音色。"""
+    async def _upload_drama3_assets(self, purl: str, phdrs: dict[str, str], assets_dir: Path) -> tuple[str, int]:
+        """通过 Jupyter Contents API 仅上传 1KB 配置与私钥，并签发 4MB 分片直链供 Colab 高速拉取全部 42+ 音色。"""
         upload_timeout = httpx.Timeout(connect=15.0, read=45.0, write=45.0, pool=15.0)
         upload_limits = httpx.Limits(max_keepalive_connections=0, max_connections=4)
-        bundle_tok = await asyncio.to_thread(self.create_one_time_assets_bundle, assets_dir)
+        bundle_tok, part_count = await asyncio.to_thread(self.create_one_time_assets_bundle, assets_dir)
 
         async with httpx.AsyncClient(timeout=upload_timeout, limits=upload_limits) as client:
             prefix = ""
@@ -706,7 +714,7 @@ class ColabController:
                 runtime_cfg["resolved_tunnel"] = runtime_cfg.get("tunnel_mode")
             cfg_bytes = json.dumps(runtime_cfg, ensure_ascii=False, indent=2).encode("utf-8")
             await _put_small("drama3_runtime_cfg.json", cfg_bytes, "drama3_runtime_cfg.json")
-        return bundle_tok
+        return bundle_tok, part_count
 
     async def _run_jupyter_cell(
         self,
@@ -839,8 +847,8 @@ class ColabController:
                 return
 
             phdrs = {"X-Colab-Runtime-Proxy-Token": ptok, "X-Colab-Client-Agent": "vscode"}
-            self._set_power("starting", "[1/4] L4 已就绪，正在同步配置并准备高速音色包...")
-            bundle_tok = await asyncio.wait_for(self._upload_drama3_assets(purl, phdrs, assets_dir), timeout=90.0)
+            self._set_power("starting", "[1/4] L4 已就绪，正在同步配置并准备分片音色包...")
+            bundle_tok, part_count = await asyncio.wait_for(self._upload_drama3_assets(purl, phdrs, assets_dir), timeout=90.0)
 
             async with httpx.AsyncClient(
                 timeout=httpx.Timeout(connect=15.0, read=35.0, write=35.0, pool=15.0),
@@ -866,9 +874,9 @@ class ColabController:
                 raise RuntimeError("Drama3 笔记本代码单元数量不足")
 
             bundle_domain = (os.environ.get("NOVELAGY_TTS_PUBLIC_DOMAIN") or "https://tts.nailong.win").rstrip("/")
-            bundle_url = f"{bundle_domain}/internal-bundle/{bundle_tok}"
+            bundle_base = f"{bundle_domain}/internal-bundle/{bundle_tok}"
             prep_code = (
-                "import os, shutil, subprocess, tarfile, urllib.request\n"
+                "import os, shutil, subprocess, tarfile, time, urllib.request\n"
                 "os.makedirs('/content/drama3_voices', exist_ok=True)\n"
                 "for sub in ('drama3_fast', 'private_voices', 'pending_voices', 'public_hub'):\n"
                 "    os.makedirs(os.path.join('/content/drama3_voices', sub), exist_ok=True)\n"
@@ -878,19 +886,31 @@ class ColabController:
                 "for cand in ('/drama3_runtime_cfg.json', os.path.join(os.getcwd(), 'drama3_runtime_cfg.json')):\n"
                 "    if cand != '/content/drama3_runtime_cfg.json' and os.path.isfile(cand) and not os.path.isfile('/content/drama3_runtime_cfg.json'):\n"
                 "        shutil.copy2(cand, '/content/drama3_runtime_cfg.json')\n"
-                f"req = urllib.request.Request({bundle_url!r}, headers={{'User-Agent': 'Drama3-Bootstrap/1.0'}})\n"
                 "bundle_path = '/tmp/drama3_assets_bundle.tar.gz'\n"
-                "with urllib.request.urlopen(req, timeout=90) as resp, open(bundle_path, 'wb') as out_f:\n"
-                "    shutil.copyfileobj(resp, out_f)\n"
+                f"n_parts = {part_count}\n"
+                "with open(bundle_path, 'wb') as out_f:\n"
+                "    for i in range(n_parts):\n"
+                f"        u = f'{bundle_base}/{{i}}'\n"
+                "        for att in range(3):\n"
+                "            try:\n"
+                "                req = urllib.request.Request(u, headers={'User-Agent': 'Drama3-Bootstrap/1.0'})\n"
+                "                with urllib.request.urlopen(req, timeout=60) as resp:\n"
+                "                    chunk = resp.read()\n"
+                "                out_f.write(chunk)\n"
+                "                print(f'同步音色分片 {i+1}/{n_parts} ({len(chunk)//1024} KB)', flush=True)\n"
+                "                break\n"
+                "            except Exception as exc:\n"
+                "                if att == 2: raise\n"
+                "                time.sleep(2)\n"
                 "with tarfile.open(bundle_path, 'r:gz') as tf:\n"
                 "    tf.extractall('/content/drama3_voices')\n"
                 "os.remove(bundle_path)\n"
                 "if os.path.isfile('/content/drama3_voices/id_ed25519'):\n"
                 "    os.chmod('/content/drama3_voices/id_ed25519', 0o600)\n"
-                "print('VOICE_SYNC_OK', len(os.listdir('/content/drama3_voices/drama3_fast')), 'fast files')\n"
-                "print('GPU:', subprocess.check_output(['nvidia-smi','--query-gpu=name,memory.total','--format=csv,noheader'], text=True).strip())\n"
+                "print('VOICE_SYNC_OK', len(os.listdir('/content/drama3_voices/drama3_fast')), 'fast files', flush=True)\n"
+                "print('GPU:', subprocess.check_output(['nvidia-smi','--query-gpu=name,memory.total','--format=csv,noheader'], text=True).strip(), flush=True)\n"
             )
-            await self._run_jupyter_cell(purl, ptok, kernel_id, prep_code, "[1/4] 高速拉取 42 音色包并校验 GPU", timeout_sec=120.0)
+            await self._run_jupyter_cell(purl, ptok, kernel_id, prep_code, "[1/4] 拉取 42 音色包并校验 GPU", timeout_sec=360.0)
 
             cell2_code = code_cells[1]
             cell3_code = code_cells[2]

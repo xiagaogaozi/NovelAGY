@@ -1408,12 +1408,12 @@ def create_tts_studio_app(colab_ctrl: ColabController, user_store: StudioUserSto
 
     # ---------- Colab 开机一次性签名音色包高速直拉（256-bit 随机令牌、阅后即焚） ----------
 
-    @studio.get("/internal-bundle/{token}")
-    async def download_one_time_bundle(token: str) -> Response:
-        data = colab_ctrl.consume_one_time_assets_bundle(token) if hasattr(colab_ctrl, "consume_one_time_assets_bundle") else None
+    @studio.get("/internal-bundle/{token}/{part_idx}")
+    async def download_one_time_bundle_part(token: str, part_idx: int) -> Response:
+        data = colab_ctrl.get_one_time_bundle_part(token, part_idx) if hasattr(colab_ctrl, "get_one_time_bundle_part") else None
         if data is None:
             raise HTTPException(status_code=404, detail="Not Found")
-        return Response(content=data, media_type="application/gzip")
+        return Response(content=data, media_type="application/octet-stream")
 
     # ---------- 门户首页与认证 ----------
 
