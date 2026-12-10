@@ -1328,10 +1328,12 @@ def create_tts_studio_app(colab_ctrl: ColabController, user_store: StudioUserSto
             if not txt_p.is_file():
                 txt_p = fp.with_name(f"{vid}.txt")
             tr = txt_p.read_text(encoding="utf-8", errors="replace").strip() if txt_p.is_file() else ""
-            m_entry = voices_meta.get(vid) if isinstance(voices_meta, dict) else None
+            m_entry = None
+            if isinstance(voices_meta, dict):
+                m_entry = voices_meta.get(vid) or voices_meta.get(vid.split("_")[0])
             dname = vid
             if isinstance(m_entry, dict):
-                dname = str(m_entry.get("name") or m_entry.get("display_name") or vid)
+                dname = str(m_entry.get("title") or m_entry.get("name") or m_entry.get("display_name") or vid)
             elif isinstance(m_entry, str) and m_entry.strip():
                 dname = m_entry.strip()
             st = fp.stat()
@@ -1403,6 +1405,15 @@ def create_tts_studio_app(colab_ctrl: ColabController, user_store: StudioUserSto
             )
         out.sort(key=lambda x: x["updated_at"], reverse=True)
         return out
+
+    # ---------- Colab 开机一次性签名音色包高速直拉（256-bit 随机令牌、阅后即焚） ----------
+
+    @studio.get("/internal-bundle/{token}")
+    async def download_one_time_bundle(token: str) -> Response:
+        data = colab_ctrl.consume_one_time_assets_bundle(token) if hasattr(colab_ctrl, "consume_one_time_assets_bundle") else None
+        if data is None:
+            raise HTTPException(status_code=404, detail="Not Found")
+        return Response(content=data, media_type="application/gzip")
 
     # ---------- 门户首页与认证 ----------
 
