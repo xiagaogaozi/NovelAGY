@@ -566,30 +566,50 @@
   // 9. 构建 TavernHelper（酒馆助手 API 兼容子集）
   window.TavernHelper = {
     getLastMessageId: () => Math.max(0, chat.length - 1),
-    getChatMessages(range = '0-{{last_message_id}}') {
-      const last = Math.max(0, chat.length - 1);
-      const spec = String(range).replace(/\{\{last_message_id\}\}/g, String(last)).trim();
+    getChatMessages(range = '0-{{last_message_id}}', options = {}) {
+      const total = chat.length;
+      if (total === 0) return [];
+      const last = total - 1;
+      const opts = (options && typeof options === 'object') ? options : {};
+      const resolveIndex = (rawVal) => {
+        const n = parseInt(String(rawVal).trim(), 10);
+        if (Number.isNaN(n)) return 0;
+        return n < 0 ? Math.max(0, total + n) : Math.min(last, n);
+      };
+
       let start = 0;
       let end = last;
-      if (spec.includes('-')) {
-        const [a, b] = spec.split('-').map((x) => parseInt(x.trim(), 10));
-        if (!Number.isNaN(a)) start = Math.max(0, a);
-        if (!Number.isNaN(b)) end = Math.min(last, b);
+      if (typeof range === 'number') {
+        start = resolveIndex(range);
+        end = start;
       } else {
-        const idx = parseInt(spec, 10);
-        if (!Number.isNaN(idx)) {
-          start = idx;
-          end = idx;
+        const spec = String(range).replace(/\{\{last_message_id\}\}/g, String(last)).trim();
+        const rangeMatch = spec.match(/^(-?\d+)\s*-\s*(-?\d+)$/);
+        if (rangeMatch) {
+          start = resolveIndex(rangeMatch[1]);
+          end = resolveIndex(rangeMatch[2]);
+          if (start > end) { const t = start; start = end; end = t; }
+        } else if (/^-?\d+$/.test(spec)) {
+          start = resolveIndex(spec);
+          end = start;
         }
       }
+
+      const hideState = String(opts.hide_state || 'all').toLowerCase();
+      const roleFilter = String(opts.role || 'all').toLowerCase();
       const out = [];
-      for (let i = start; i <= end && i < chat.length; i += 1) {
+      for (let i = start; i <= end && i < total; i += 1) {
         const m = chat[i];
+        const isHidden = Boolean(m.is_system);
+        const role = m.is_user ? 'user' : (m.is_system ? 'system' : 'assistant');
+        if (hideState === 'hidden' && !isHidden) continue;
+        if (hideState === 'unhidden' && isHidden) continue;
+        if (roleFilter !== 'all' && role !== roleFilter) continue;
         out.push({
           message_id: i,
           name: m.name || '',
-          role: m.is_user ? 'user' : (m.is_system ? 'system' : 'assistant'),
-          is_hidden: Boolean(m.is_system),
+          role,
+          is_hidden: isHidden,
           message: String(m.mes || ''),
           swipe_id: Number(m.swipe_id || 0),
           swipes: Array.isArray(m.swipes) ? [...m.swipes] : [String(m.mes || '')],
