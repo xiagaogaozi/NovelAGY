@@ -629,51 +629,83 @@ def test_acp_large_json_line_and_reader_recovery(tmp_path: Path) -> None:
 
 
 def test_tts_studio_web_auth_isolation_and_delete_excerpt(tmp_path: Path) -> None:
-    """验证独立 TTS 音色工坊网关的口令拦截、只读 Colab 状态、禁用管理/开关机路由，以及正文一键删除收敛空行。"""
+    """验证 CPA 风格账号密码分权门户（管理员开号、普通用户自助建 Key 且强隔离）、高危运维口 403，以及正文一键删除收敛空行。"""
     from colab_controller import ColabController
+    from studio_auth import StudioUserStore
     from tts_studio_web import create_tts_studio_app
 
     cfg_path = tmp_path / ".colab_config.json"
     ctrl = ColabController(config_path=cfg_path)
-    ctrl.update_config({"tts_api_key": "secret-studio-key", "tts_base_url": "http://127.0.0.1:19999"})
+    ctrl.update_config({"tts_api_key": "internal-admin-secret", "tts_base_url": "http://127.0.0.1:19999"})
 
-    studio_app = create_tts_studio_app(ctrl)
+    user_store = StudioUserStore(tmp_path / ".studio_users.json")
+    _, admin_pw = user_store.ensure_admin("admin", "AdminPass123!")
+    assert admin_pw == "AdminPass123!"
+
+    studio_app = create_tts_studio_app(ctrl, user_store=user_store)
     client = TestClient(studio_app)
 
-    # 1. 网页入口可达
+    # 1. 门户首页展示 Fish & OpenAI 兼容入口，且未登录访问接口严格 401
     home = client.get("/")
     assert home.status_code == 200
-    assert "Drama 3 音色工坊" in home.text
+    assert "Drama 3 TTS 门户" in home.text
+    assert "/v1/tts" in home.text and "/v1/audio/speech" in home.text
+    assert client.get("/portal-api/me").status_code == 401
+    assert client.get("/portal-api/keys").status_code == 401
+    assert client.post("/portal-api/register").status_code == 404  # 禁止自助注册
 
-    # 2. 未鉴权/错口令严格 401
-    assert client.get("/studio-api/status").status_code == 401
-    assert client.get("/studio-api/status", headers={"X-Studio-Key": "wrong"}).status_code == 401
-    assert client.get("/studio-api/voices").status_code == 401
+    # 2. 管理员账号登录（与底层 TTS API Key 彻底分离）
+    assert client.post("/portal-api/login", json={"username": "admin", "password": "wrong"}).status_code == 401
+    admin_login = client.post("/portal-api/login", json={"username": "admin", "password": "AdminPass123!"})
+    assert admin_login.status_code == 200
+    admin_hdrs = {"Authorization": f"Bearer {admin_login.json()['token']}"}
 
-    # 3. 正确口令只读查看状态与音色列表
-    hdrs = {"X-Studio-Key": "secret-studio-key"}
-    st = client.get("/studio-api/status", headers=hdrs)
-    assert st.status_code == 200
-    body = st.json()
-    assert body["online"] is False
-    assert "saved_voices_count" in body
-    assert client.get("/studio-api/voices", headers=hdrs).status_code == 200
+    # 管理员给普通用户 alice 开号
+    cu = client.post(
+        "/portal-api/admin/users",
+        headers=admin_hdrs,
+        json={"username": "alice", "password": "AlicePass999", "display_name": "朋友A", "max_keys": 2},
+    )
+    assert cu.status_code == 200
+    assert cu.json()["user"]["role"] == "user"
 
-    # 4. 严格隔离高危宿主机运维与小说主服务接口（同时放开 /admin、/v1/auth/me、/v1/admin/keys 等业务路由到上游）
-    assert client.post("/v1/admin/shutdown", headers=hdrs).status_code == 403
-    assert client.post("/v1/admin/reload-server", headers=hdrs).status_code == 403
-    assert client.get("/v1/admin/logs", headers=hdrs).status_code == 403
-    assert client.post("/v1/admin/config", headers=hdrs).status_code == 403
-    assert client.post("/v1/admin/queue/clear", headers=hdrs).status_code == 403
-    assert client.post("/v1/admin/cache/clear", headers=hdrs).status_code == 403
-    assert client.get("/v1/admin/status", headers=hdrs).status_code == 403
-    # 业务路由在 Colab 未连上时应由反代返回 503（而非 403 禁用）
-    assert client.get("/admin").status_code == 503
-    assert client.get("/v1/auth/me", headers=hdrs).status_code == 503
-    assert client.get("/v1/admin/keys", headers=hdrs).status_code == 503
-    assert client.get("/v1/voices/library", headers=hdrs).status_code == 503
-    assert client.post("/api/colab/start", headers=hdrs).status_code == 404
-    assert client.get("/api/projects", headers=hdrs).status_code == 404
+    # 管理员建一个自己的 Key
+    ak = client.post("/portal-api/keys", headers=admin_hdrs, json={"name": "管理员自用", "role": "voice_upload"})
+    assert ak.status_code == 200
+    admin_key_id = ak.json()["key"]["id"]
+
+    # 3. 普通用户 alice 登录：只能看到用户页与自己的 Key，绝不能越权
+    alice_login = client.post("/portal-api/login", json={"username": "alice", "password": "AlicePass999"})
+    assert alice_login.status_code == 200
+    alice_hdrs = {"Authorization": f"Bearer {alice_login.json()['token']}"}
+
+    # 普通用户访问管理员用户管理接口必须 403
+    assert client.get("/portal-api/admin/users", headers=alice_hdrs).status_code == 403
+    assert client.post("/portal-api/admin/users", headers=alice_hdrs, json={"username": "bob", "password": "BobPass123"}).status_code == 403
+
+    # 普通用户看不到管理员的 Key
+    assert client.get("/portal-api/keys", headers=alice_hdrs).json()["keys"] == []
+
+    # 普通用户自助创建个人 Key：就算伪造传 role=admin，也必须被强制锁死为 tts_only
+    uk = client.post("/portal-api/keys", headers=alice_hdrs, json={"name": "我的手机", "role": "admin"})
+    assert uk.status_code == 200
+    assert uk.json()["key"]["role"] == "tts_only"
+    alice_key_id = uk.json()["key"]["id"]
+
+    # 普通用户不能删除管理员的 Key（403），但可以删除自己的 Key（200）
+    assert client.delete(f"/portal-api/keys/{admin_key_id}", headers=alice_hdrs).status_code == 403
+    assert client.delete(f"/portal-api/keys/{alice_key_id}", headers=alice_hdrs).status_code == 200
+
+    # 4. 严格隔离高危宿主机运维与小说主服务接口
+    assert client.post("/v1/admin/shutdown", headers=admin_hdrs).status_code == 403
+    assert client.post("/v1/admin/reload-server", headers=admin_hdrs).status_code == 403
+    assert client.get("/v1/admin/logs", headers=admin_hdrs).status_code == 403
+    assert client.post("/v1/admin/config", headers=admin_hdrs).status_code == 403
+    assert client.post("/v1/admin/queue/clear", headers=admin_hdrs).status_code == 403
+    assert client.post("/v1/admin/cache/clear", headers=admin_hdrs).status_code == 403
+    assert client.get("/v1/admin/status", headers=admin_hdrs).status_code == 403
+    assert client.post("/api/colab/start", headers=admin_hdrs).status_code == 404
+    assert client.get("/api/projects", headers=admin_hdrs).status_code == 404
 
     # 5. 一键删除整段正文应正确清理衔接处多余空行
     novels_root = tmp_path / "novels"
