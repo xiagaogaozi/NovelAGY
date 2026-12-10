@@ -466,6 +466,9 @@ def create_app(config: ServerConfig | None = None, backend: Any | None = None) -
         studio_server: uvicorn.Server | None = None
         studio_task: asyncio.Task[None] | None = None
         studio_port_raw = (os.environ.get("NOVELAGY_TTS_STUDIO_PORT") or "").strip()
+        if not studio_port_raw and not os.environ.get("PYTEST_CURRENT_TEST"):
+            if (Path(__file__).resolve().parent / ".drama3_assets" / "drama3_config.json").is_file():
+                studio_port_raw = "18080"
         if studio_port_raw.isdigit() and int(studio_port_raw) > 0:
             studio_port = int(studio_port_raw)
             studio_app = create_tts_studio_app(colab)

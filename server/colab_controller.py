@@ -654,13 +654,17 @@ class ColabController:
             self._one_time_bundles.pop(k, None)
         buf = io.BytesIO()
         with tarfile.open(fileobj=buf, mode="w:gz", compresslevel=1) as tf:
-            for root, _dirs, files in os.walk(assets_dir):
+            for root, dirs, files in os.walk(assets_dir):
                 rel_root = Path(root).relative_to(assets_dir)
-                if any(part.startswith(".") for part in rel_root.parts):
+                # 排除隐藏目录（如 .refine_cache）与沙盒本地 CPU 模型目录（如 models/Kim_Vocal_2.onnx）
+                dirs[:] = [d for d in dirs if not d.startswith(".") and d != "models"]
+                if any(part.startswith(".") or part == "models" for part in rel_root.parts):
                     continue
                 for fname in sorted(files):
                     fp = Path(root) / fname
                     rel_fp = fp.relative_to(assets_dir)
+                    if fp.suffix.lower() == ".onnx":
+                        continue
                     if rel_root == Path(".") and (fp.suffix.lower() == ".ipynb" or fname == "drama3_config.json"):
                         continue
                     tf.add(fp, arcname=rel_fp.as_posix())
@@ -1172,7 +1176,9 @@ class ColabController:
                 raise RuntimeError("Drama3 笔记本代码单元数量不足")
 
             bundle_domain = (os.environ.get("NOVELAGY_PANEL_BUNDLE_URL") or "https://claude.lunemys5.org/tts-panel").rstrip("/")
-            bundle_base = f"{bundle_domain}/internal-bundle/{bundle_tok}"
+            bundle_bases = [f"{bundle_domain}/internal-bundle/{bundle_tok}"]
+            if "118.89.172.171" not in bundle_domain:
+                bundle_bases.append(f"https://118.89.172.171/tts-panel/internal-bundle/{bundle_tok}")
             prep_code = (
                 "import os, shutil, subprocess, tarfile, time, urllib.request\n"
                 "os.makedirs('/content/drama3_voices', exist_ok=True)\n"
@@ -1189,21 +1195,27 @@ class ColabController:
                 "    urllib.request.urlretrieve('https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64', '/usr/local/bin/cloudflared')\n"
                 "    os.chmod('/usr/local/bin/cloudflared', 0o755)\n"
                 "bundle_path = '/tmp/drama3_assets_bundle.tar.gz'\n"
+                f"bundle_bases = {bundle_bases!r}\n"
                 f"n_parts = {part_count}\n"
                 "with open(bundle_path, 'wb') as out_f:\n"
                 "    for i in range(n_parts):\n"
-                f"        u = f'{bundle_base}/{{i}}'\n"
-                "        for att in range(3):\n"
+                "        last_err = None\n"
+                "        for att in range(4):\n"
+                "            base_u = bundle_bases[att % len(bundle_bases)]\n"
+                "            u = f'{base_u}/{i}'\n"
                 "            try:\n"
-                "                req = urllib.request.Request(u, headers={'User-Agent': 'Drama3-Bootstrap/1.0'})\n"
+                "                req = urllib.request.Request(u, headers={'User-Agent': 'Mozilla/5.0 (X11; Linux x86_64) Drama3Bootstrap/1.0'})\n"
                 "                with urllib.request.urlopen(req, timeout=60) as resp:\n"
                 "                    chunk = resp.read()\n"
                 "                out_f.write(chunk)\n"
                 "                print(f'同步音色分片 {i+1}/{n_parts} ({len(chunk)//1024} KB)', flush=True)\n"
+                "                last_err = None\n"
                 "                break\n"
                 "            except Exception as exc:\n"
-                "                if att == 2: raise\n"
+                "                last_err = exc\n"
                 "                time.sleep(2)\n"
+                "        if last_err is not None:\n"
+                "            raise last_err\n"
                 "with tarfile.open(bundle_path, 'r:gz') as tf:\n"
                 "    tf.extractall('/content/drama3_voices')\n"
                 "os.remove(bundle_path)\n"
