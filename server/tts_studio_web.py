@@ -477,12 +477,29 @@ PORTAL_HTML = """<!DOCTYPE html>
     <div id="ttsPreviewCard" class="card hidden">
       <div class="card-title">
         <span>Colab 在线实时合成试听</span>
-        <span class="hint">点击下方任意音色的「在线试听」立即合成</span>
+        <span class="hint">可直接选音色点「立即合成试听」，或点下方卡片「在线试听」</span>
       </div>
-      <div class="field" style="margin-bottom:8px;">
-        <input id="ttsSampleText" type="text" value="你好，这是使用当前音色实时合成的试听效果。" />
+      <div class="grid2" style="margin-bottom:8px;">
+        <div class="field" style="margin-bottom:0;">
+          <label>选择试听音色</label>
+          <select id="ttsPreviewVoice"></select>
+        </div>
+        <div class="field" style="margin-bottom:0;">
+          <label>语速</label>
+          <select id="ttsPreviewSpeed">
+            <option value="0.85">0.85x（偏慢）</option>
+            <option value="1.0" selected>1.0x（标准）</option>
+            <option value="1.1">1.1x（稍快）</option>
+            <option value="1.2">1.2x（较快）</option>
+          </select>
+        </div>
       </div>
-      <div id="ttsPlayerWrap" class="hidden">
+      <div class="row" style="gap:8px; align-items:stretch; margin-bottom:8px;">
+        <input id="ttsSampleText" type="text" style="flex:1; min-width:200px;" value="你好，这是使用当前音色实时合成的试听效果。" placeholder="输入要实时合成试听的台词（最多 200 字）" />
+        <button id="ttsPreviewBtn" class="btn" type="button" onclick="runSelectedTtsPreview()">立即合成试听</button>
+      </div>
+      <div id="ttsPreviewMsg" class="msg"></div>
+      <div id="ttsPlayerWrap" class="hidden" style="margin-top:8px;">
         <div id="ttsPlayerLabel" class="hint" style="margin-bottom:4px;"></div>
         <audio id="ttsPlayer" controls></audio>
       </div>
@@ -736,6 +753,7 @@ async function loadStatus() {
     const r = await apiFetch("/portal-api/status");
     if (!r.ok) return;
     const st = await r.json();
+    const prevOnline = isColabOnline;
     isColabOnline = !!st.online;
     const badge = document.getElementById("statusBadge");
     if (st.online) {
@@ -754,6 +772,9 @@ async function loadStatus() {
     document.getElementById("statVoiceCount").textContent = `${st.online ? (st.online_voices_count || 0) : (st.public_voices_count || 0)} 个`;
     document.getElementById("colabMetaHint").textContent = st.online ? "当前推理在线，可直接调用或试听" : "当前推理未开机，仍可管理 Key 与上传音色";
     document.getElementById("ttsPreviewCard").classList.toggle("hidden", !st.online);
+    if (prevOnline !== isColabOnline && ((cachedVoices.public || []).length || (cachedVoices.private || []).length)) {
+      renderVoiceLists();
+    }
   } catch (_) {}
 }
 
@@ -852,17 +873,40 @@ function renderPublicVoices() {
   box.innerHTML = list.length ? list.map(v => voiceCardHtml(v, "public")).join("") : '<div class="hint">没有匹配的公共音色</div>';
 }
 
-async function loadVoices() {
-  const r = await apiFetch("/portal-api/voices");
-  cachedVoices = await r.json();
+function populatePreviewVoiceSelect() {
+  const sel = document.getElementById("ttsPreviewVoice");
+  if (!sel) return;
+  const prev = sel.value;
+  const priv = cachedVoices.private || [];
+  const pub = cachedVoices.public || [];
+  let html = "";
+  const fmt = (v) => {
+    const id = esc(v.voice_id);
+    const dn = v.display_name && v.display_name !== v.voice_id ? `${esc(v.display_name)} (${id})` : id;
+    return `<option value="${id}">${dn}</option>`;
+  };
+  if (priv.length) {
+    html += `<optgroup label="私有声音库 (${priv.length})">${priv.map(fmt).join("")}</optgroup>`;
+  }
+  if (pub.length) {
+    html += `<optgroup label="公共声音库 (${pub.length})">${pub.map(fmt).join("")}</optgroup>`;
+  }
+  sel.innerHTML = html || '<option value="">暂无可用音色</option>';
+  if (prev && Array.from(sel.options).some(o => o.value === prev)) {
+    sel.value = prev;
+  }
+}
+
+function renderVoiceLists() {
   const priv = cachedVoices.private || [];
   document.getElementById("privateVoicesCount").textContent = `共 ${priv.length} 个`;
   document.getElementById("privateVoiceList").innerHTML = priv.length
     ? priv.map(v => voiceCardHtml(v, "private")).join("")
     : '<div class="hint">暂无私有音色，你可以在上方上传 MP3 炼制专属音色。</div>';
   renderPublicVoices();
+  populatePreviewVoiceSelect();
 
-  if (currentUser.role === "admin") {
+  if (currentUser && currentUser.role === "admin") {
     const pend = cachedVoices.pending || [];
     document.getElementById("pendingCountTag").textContent = pend.length ? `(${pend.length})` : "";
     document.getElementById("pendingVoiceList").innerHTML = pend.length
@@ -871,30 +915,60 @@ async function loadVoices() {
   }
 }
 
+async function loadVoices() {
+  const r = await apiFetch("/portal-api/voices");
+  cachedVoices = await r.json();
+  renderVoiceLists();
+}
+
+async function runSelectedTtsPreview() {
+  const sel = document.getElementById("ttsPreviewVoice");
+  const vid = sel ? sel.value : "";
+  if (!vid) return showMsg("ttsPreviewMsg", "请先选择一个音色", true);
+  await runTtsPreview(vid, document.getElementById("ttsPreviewBtn"));
+}
+
 async function runTtsPreview(vid, btn) {
+  clearMsg("ttsPreviewMsg");
   const text = (document.getElementById("ttsSampleText").value || "").trim();
-  if (!text) return alert("请输入试听文本");
-  const old = btn.textContent;
-  btn.disabled = true; btn.textContent = "合成中...";
+  if (!text) return showMsg("ttsPreviewMsg", "请输入试听文本", true);
+  const sel = document.getElementById("ttsPreviewVoice");
+  if (sel && Array.from(sel.options).some(o => o.value === vid)) {
+    sel.value = vid;
+  }
+  const speedEl = document.getElementById("ttsPreviewSpeed");
+  const speed = speedEl ? parseFloat(speedEl.value || "1.0") : 1.0;
+  const card = document.getElementById("ttsPreviewCard");
+  if (card && !card.classList.contains("hidden")) {
+    card.scrollIntoView({ behavior: "smooth", block: "nearest" });
+  }
+  const synthBtn = document.getElementById("ttsPreviewBtn");
+  const targets = [btn, synthBtn].filter((el, i, arr) => el && arr.indexOf(el) === i);
+  const savedLabels = targets.map(el => el.textContent);
+  targets.forEach(el => { el.disabled = true; el.textContent = "合成中..."; });
+  showMsg("ttsPreviewMsg", `正在使用「${vid}」实时合成，请稍候...`);
   try {
+    const t0 = performance.now();
     const r = await apiFetch("/portal-api/tts-preview", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ voice_id: vid, text }),
+      body: JSON.stringify({ voice_id: vid, text, speed }),
     });
     if (!r.ok) throw new Error((await r.text()).slice(0, 200));
     const blob = await r.blob();
+    const sec = ((performance.now() - t0) / 1000).toFixed(1);
     if (ttsBlobUrl) URL.revokeObjectURL(ttsBlobUrl);
     ttsBlobUrl = URL.createObjectURL(blob);
-    document.getElementById("ttsPlayerLabel").textContent = `当前实时合成音色：${vid}`;
+    document.getElementById("ttsPlayerLabel").textContent = `当前实时合成音色：${vid}（语速 ${speed}x，耗时 ${sec}s）`;
     document.getElementById("ttsPlayerWrap").classList.remove("hidden");
     const p = document.getElementById("ttsPlayer");
     p.src = ttsBlobUrl;
     p.play().catch(() => {});
+    showMsg("ttsPreviewMsg", `合成完成（${sec}s），已开始播放`);
   } catch (e) {
-    alert("在线试听失败：" + e.message);
+    showMsg("ttsPreviewMsg", "在线试听失败：" + e.message, true);
   } finally {
-    btn.disabled = false; btn.textContent = old;
+    targets.forEach((el, i) => { el.disabled = false; el.textContent = savedLabels[i]; });
   }
 }
 
