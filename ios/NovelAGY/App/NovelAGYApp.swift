@@ -57,6 +57,7 @@ private struct RootContainerView: View {
     @State private var isImportingExternalBook = false
     @State private var externalImportStatus: String?
     @State private var externalImportIsError = false
+    @State private var cachedSafeInsets: UIEdgeInsets = .zero
 
     enum ActiveScreen: String {
         case chat
@@ -73,14 +74,25 @@ private struct RootContainerView: View {
             && !isChapterDrawerOpen
     }
 
+    /// 读取真实硬件屏幕安全区（即使外层视图完全忽略容器安全区，也能拿到精准的灵动岛/底部条高度）
+    private var hardwareSafeArea: UIEdgeInsets {
+        let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+        let keyWindow = scenes.flatMap { $0.windows }.first(where: { $0.isKeyWindow }) ?? scenes.first?.windows.first
+        return keyWindow?.safeAreaInsets ?? .zero
+    }
+
     var body: some View {
         let p = theme.palette
+        let liveInsets = hardwareSafeArea
+        let safeTop = liveInsets.top > 0 ? liveInsets.top : cachedSafeInsets.top
+        let safeBottom = liveInsets.bottom > 0 ? liveInsets.bottom : cachedSafeInsets.bottom
+
         ZStack(alignment: .leading) {
             if connection.pairing == nil {
                 QRScannerView()
             } else {
                 ZStack(alignment: .leading) {
-                    threeLayerDrawerContainer(p: p)
+                    threeLayerDrawerContainer(p: p, safeTop: safeTop, safeBottom: safeBottom)
 
                     // 阅读页悬浮上下栏放在裁切容器外层并直铺整屏，确保顶栏与底栏整块实心铺满状态栏/底部安全区不镂空
                     if connection.appMode == .novel && activeScreen == .reader && showReaderOverlay {
@@ -88,11 +100,11 @@ private struct RootContainerView: View {
                             readerOverlayView(
                                 p: p,
                                 screenWidth: max(overlayGeo.size.width, 1),
-                                safeTop: overlayGeo.safeAreaInsets.top,
-                                safeBottom: overlayGeo.safeAreaInsets.bottom
+                                safeTop: max(overlayGeo.safeAreaInsets.top, safeTop),
+                                safeBottom: max(overlayGeo.safeAreaInsets.bottom, safeBottom)
                             )
-                            .ignoresSafeArea()
                         }
+                        .ignoresSafeArea(.container, edges: .all)
                         .offset(x: readerReturnDrag)
                         .transition(.opacity)
                         .zIndex(12)
@@ -186,14 +198,27 @@ private struct RootContainerView: View {
         .onOpenURL { url in
             handleIncomingBookURL(url)
         }
+        .onAppear {
+            let live = hardwareSafeArea
+            if live.top > 0 || live.bottom > 0 {
+                cachedSafeInsets = live
+            } else {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) {
+                    let retry = hardwareSafeArea
+                    if retry.top > 0 || retry.bottom > 0 {
+                        cachedSafeInsets = retry
+                    }
+                }
+            }
+        }
         .statusBarHidden(shouldHideStatusBar)
         .animation(.easeInOut(duration: 0.18), value: shouldHideStatusBar)
     }
 
-    // MARK: - 三层常驻推拉式抽屉架构（左：项目抽屉 | 中：AGY 对话 | 右：小说阅读页）
+    // MARK: - 三层常驻推拉式抽屉架构（左：项目抽屉 | 中：AGY 对话 | 右：小说阅读页 / IGS 舞台）
 
     @ViewBuilder
-    private func threeLayerDrawerContainer(p: AntigravityPalette) -> some View {
+    private func threeLayerDrawerContainer(p: AntigravityPalette, safeTop: CGFloat, safeBottom: CGFloat) -> some View {
         GeometryReader { geo in
             let w = max(geo.size.width, 1)
             let drawerWidth = min(w * 0.80, 315)
@@ -228,7 +253,7 @@ private struct RootContainerView: View {
 
             ZStack(alignment: .leading) {
                 // 1. 底层左侧：项目与对话抽屉
-                ProjectConversationDrawer(isOpen: $isProjectDrawerOpen)
+                ProjectConversationDrawer(isOpen: $isProjectDrawerOpen, safeTop: safeTop, safeBottom: safeBottom)
                     .frame(width: drawerWidth)
                     .opacity(leftDrawerProgress > 0.01 ? 1 : 0)
                     .allowsHitTesting(activeScreen == .chat && isProjectDrawerOpen)
@@ -237,6 +262,8 @@ private struct RootContainerView: View {
                 ZStack {
                     AGYChatRootView(
                         pendingRewrite: $pendingRewrite,
+                        safeTop: safeTop,
+                        safeBottom: safeBottom,
                         onJumpToReader: { chapterHint in
                             targetChapterHint = chapterHint
                             openReaderWithDrawerAnimation()
@@ -354,6 +381,8 @@ private struct RootContainerView: View {
                             activeSearchIndex: $activeSearchIndex,
                             searchOriginPosition: $searchOriginPosition,
                             startTTSRequestToken: $startTTSRequestToken,
+                            safeTop: safeTop,
+                            safeBottom: safeBottom,
                             isReaderVisible: activeScreen == .reader,
                             isOverlayShowing: showReaderOverlay,
                             onSendRewriteToAGY: { draft in
@@ -398,6 +427,8 @@ private struct RootContainerView: View {
             .clipped()
             .background((leftDrawerProgress > 0.01 ? p.bgSurface : p.bgCanvas).ignoresSafeArea())
         }
+        // 让三层抽屉画布（左抽屉、中 AGY、右阅读器/IGS）铺满整块物理屏幕，彻底移除上下原生黑边，同时保留 .keyboard 安全区
+        .ignoresSafeArea(.container, edges: .all)
     }
 
     private func openReaderWithDrawerAnimation() {

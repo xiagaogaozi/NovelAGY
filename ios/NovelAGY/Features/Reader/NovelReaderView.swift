@@ -28,6 +28,8 @@ struct NovelReaderView: View {
     @Binding var searchOriginPosition: SavedReadingPosition?
     @Binding var startTTSRequestToken: Int
 
+    let safeTop: CGFloat
+    let safeBottom: CGFloat
     let isReaderVisible: Bool
     let isOverlayShowing: Bool
     let onSendRewriteToAGY: (RewriteDraft) -> Void
@@ -195,9 +197,11 @@ struct NovelReaderView: View {
 
     @ViewBuilder
     private func readerContentLayer(p: AntigravityPalette) -> some View {
+        let topInset = max(safeTop * 0.72, 12)
+        let bottomInset = max(safeBottom * 0.45, 10)
         GeometryReader { geo in
             let pageWidth = max(100, geo.size.width - theme.horizontalPadding * 2)
-            let pageHeight = max(160, geo.size.height - 56)
+            let pageHeight = max(160, geo.size.height - topInset - bottomInset - 56)
             let size = CGSize(width: pageWidth, height: pageHeight)
 
             Group {
@@ -219,6 +223,8 @@ struct NovelReaderView: View {
                             currentPage: $currentPage,
                             transitionMode: theme.pageTransition,
                             horizontalPadding: theme.horizontalPadding,
+                            topSafeInset: topInset,
+                            bottomSafeInset: bottomInset,
                             palette: p,
                             styleSignature: theme.typographySignature,
                             isDark: theme.mode == .dark,
@@ -288,6 +294,7 @@ struct NovelReaderView: View {
                 }
             }
         }
+        .ignoresSafeArea(.container, edges: .all)
         .ignoresSafeArea(.keyboard, edges: .bottom)
     }
 
@@ -304,7 +311,7 @@ struct NovelReaderView: View {
                     .background(p.bgElevated.opacity(0.95))
                     .overlay(Capsule().stroke(p.borderSubtle, lineWidth: 0.8))
                     .clipShape(Capsule())
-                    .padding(.top, 14)
+                    .padding(.top, max(safeTop, 14) + 8)
                 Spacer()
             }
             .transition(.opacity)
@@ -316,16 +323,19 @@ struct NovelReaderView: View {
             Spacer()
             if let crossRange = crossPageSelectionRange, let detail = chapterDetail {
                 crossPageSelectionBar(range: crossRange, detail: detail, p: p)
+                    .padding(.bottom, max(safeBottom * 0.5, 6))
                     .transition(.move(edge: .bottom).combined(with: .opacity))
             } else if !activeSearchHits.isEmpty {
                 searchNavigationBar(p: p)
+                    .padding(.bottom, max(safeBottom * 0.5, 6))
                     .transition(.move(edge: .bottom).combined(with: .opacity))
             } else if tts.isActive && !isOverlayShowing {
                 ttsFloatingBar(p: p)
+                    .padding(.bottom, max(safeBottom * 0.5, 6))
                     .transition(.move(edge: .bottom).combined(with: .opacity))
             } else if theme.autoPageTurnEnabled && !isOverlayShowing && !chapters.isEmpty {
                 autoTurnCapsule(p: p)
-                    .padding(.bottom, 18)
+                    .padding(.bottom, max(safeBottom * 0.5, 10) + 8)
                     .transition(.opacity)
             }
         }

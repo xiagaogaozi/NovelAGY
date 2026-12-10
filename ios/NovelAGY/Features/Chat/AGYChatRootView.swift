@@ -6,6 +6,8 @@ struct AGYChatRootView: View {
     @EnvironmentObject var theme: ThemeManager
 
     @Binding var pendingRewrite: RewriteDraft?
+    let safeTop: CGFloat
+    let safeBottom: CGFloat
     let onJumpToReader: (String) -> Void
 
     @State private var selectedEffort = "medium"
@@ -14,6 +16,7 @@ struct AGYChatRootView: View {
 
     var body: some View {
         let p = theme.palette
+        let topPad = max(safeTop, 10)
         ZStack(alignment: .top) {
             VStack(spacing: 0) {
                 MessageListView(
@@ -22,17 +25,16 @@ struct AGYChatRootView: View {
                         isComposerFocused = false
                     }
                 )
-                .padding(.top, connection.currentSubagents.isEmpty ? 4 : 42)
+                .padding(.top, topPad + (connection.currentSubagents.isEmpty ? 4 : 42))
 
                 ChatComposerView(
                     selectedEffort: $selectedEffort,
                     pendingRewrite: $pendingRewrite,
                     isInputFocused: $isComposerFocused
                 )
+                .padding(.bottom, isComposerFocused ? 0 : max(safeBottom - 16, 4))
             }
-            .background(p.bgCanvas)
-            // 顶部留出安全区隔离，避免首条消息滚动时撞进状态栏区域
-            .clipped()
+            .background(p.bgCanvas.ignoresSafeArea())
 
             if !connection.currentSubagents.isEmpty {
                 SubagentFloatingCapsule(
@@ -40,7 +42,7 @@ struct AGYChatRootView: View {
                     isExpanded: $isSubagentExpanded,
                     palette: p
                 )
-                .padding(.top, 6)
+                .padding(.top, topPad + 6)
                 .padding(.horizontal, 14)
             }
         }
@@ -151,6 +153,8 @@ struct ProjectConversationDrawer: View {
     @EnvironmentObject var theme: ThemeManager
 
     @Binding var isOpen: Bool
+    let safeTop: CGFloat
+    let safeBottom: CGFloat
     @State private var isNewProjectSheetOpen = false
     @State private var isNewIGSSheetOpen = false
     @State private var isImportingIGSCard = false
@@ -210,7 +214,8 @@ struct ProjectConversationDrawer: View {
                 .buttonStyle(.plain)
             }
             .padding(.horizontal, 16)
-            .padding(.vertical, 14)
+            .padding(.top, max(safeTop, 12) + 8)
+            .padding(.bottom, 14)
             .background(p.bgSurface.ignoresSafeArea(edges: .top))
 
             Divider().background(p.borderSubtle)

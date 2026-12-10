@@ -94,6 +94,7 @@ struct IGSRuntimesView: View {
             Color.clear
                 .frame(width: 22)
                 .frame(maxHeight: .infinity)
+                .ignoresSafeArea()
                 .contentShape(Rectangle())
                 .gesture(
                     DragGesture(minimumDistance: 10, coordinateSpace: .global)
@@ -152,9 +153,10 @@ private struct IGSWebViewContainer: UIViewRepresentable {
         webView.navigationDelegate = context.coordinator
         webView.uiDelegate = context.coordinator
         webView.isOpaque = false
-        webView.backgroundColor = .black
-        webView.scrollView.backgroundColor = .black
+        webView.backgroundColor = .clear
+        webView.scrollView.backgroundColor = .clear
         webView.scrollView.contentInsetAdjustmentBehavior = .never
+        webView.scrollView.bounces = false
         webView.allowsBackForwardNavigationGestures = false
 
         context.coordinator.lastLoadedURL = url

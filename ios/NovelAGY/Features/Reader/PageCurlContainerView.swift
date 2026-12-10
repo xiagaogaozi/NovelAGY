@@ -14,6 +14,8 @@ struct PageCurlContainerView: UIViewControllerRepresentable {
     @Binding var currentPage: Int
     let transitionMode: PageTransitionMode
     let horizontalPadding: CGFloat
+    let topSafeInset: CGFloat
+    let bottomSafeInset: CGFloat
     let palette: AntigravityPalette
     let styleSignature: String
     let isDark: Bool
@@ -196,6 +198,8 @@ struct PageCurlContainerView: UIViewControllerRepresentable {
                 chapterTitle: parent.chapterTitle,
                 totalPages: parent.slices.count,
                 horizontalPadding: parent.horizontalPadding,
+                topSafeInset: parent.topSafeInset,
+                bottomSafeInset: parent.bottomSafeInset,
                 palette: parent.palette,
                 isBookmarked: parent.isCurrentPageBookmarked(index),
                 highlightGlobalRange: parent.highlightGlobalRange,
@@ -217,6 +221,8 @@ struct PageCurlContainerView: UIViewControllerRepresentable {
                 chapterTitle: preload.detail.title,
                 totalPages: preload.slices.count,
                 horizontalPadding: parent.horizontalPadding,
+                topSafeInset: parent.topSafeInset,
+                bottomSafeInset: parent.bottomSafeInset,
                 palette: parent.palette,
                 isBookmarked: false,
                 highlightGlobalRange: nil,

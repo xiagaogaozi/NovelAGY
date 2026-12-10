@@ -17,6 +17,8 @@ final class NovelPageViewController: UIViewController, UITextViewDelegate, UIGes
     private let chapterTitle: String
     private let totalPages: Int
     private let horizontalPadding: CGFloat
+    private let topSafeInset: CGFloat
+    private let bottomSafeInset: CGFloat
     private let isBookmarked: Bool
     private let highlightGlobalRange: NSRange?
     private let ttsHighlightGlobalRange: NSRange?
@@ -58,6 +60,8 @@ final class NovelPageViewController: UIViewController, UITextViewDelegate, UIGes
         chapterTitle: String,
         totalPages: Int,
         horizontalPadding: CGFloat,
+        topSafeInset: CGFloat = 12,
+        bottomSafeInset: CGFloat = 10,
         palette: AntigravityPalette,
         isBookmarked: Bool = false,
         highlightGlobalRange: NSRange? = nil,
@@ -72,6 +76,8 @@ final class NovelPageViewController: UIViewController, UITextViewDelegate, UIGes
         self.chapterTitle = chapterTitle
         self.totalPages = totalPages
         self.horizontalPadding = horizontalPadding
+        self.topSafeInset = topSafeInset
+        self.bottomSafeInset = bottomSafeInset
         self.palette = palette
         self.isBookmarked = isBookmarked
         self.highlightGlobalRange = highlightGlobalRange
@@ -157,7 +163,7 @@ final class NovelPageViewController: UIViewController, UITextViewDelegate, UIGes
         view.addSubview(footerLabel)
 
         NSLayoutConstraint.activate([
-            headerLabel.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor, constant: 4),
+            headerLabel.topAnchor.constraint(equalTo: view.topAnchor, constant: topSafeInset + 4),
             headerLabel.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: horizontalPadding),
             headerLabel.trailingAnchor.constraint(equalTo: bookmarkIcon.leadingAnchor, constant: -8),
             headerLabel.heightAnchor.constraint(equalToConstant: 18),
@@ -167,7 +173,7 @@ final class NovelPageViewController: UIViewController, UITextViewDelegate, UIGes
             bookmarkIcon.widthAnchor.constraint(equalToConstant: 16),
             bookmarkIcon.heightAnchor.constraint(equalToConstant: 16),
 
-            footerLabel.bottomAnchor.constraint(equalTo: view.safeAreaLayoutGuide.bottomAnchor, constant: -4),
+            footerLabel.bottomAnchor.constraint(equalTo: view.bottomAnchor, constant: -(bottomSafeInset + 4)),
             footerLabel.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: horizontalPadding),
             footerLabel.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -horizontalPadding),
             footerLabel.heightAnchor.constraint(equalToConstant: 18),
