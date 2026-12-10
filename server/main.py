@@ -24,6 +24,9 @@ from pydantic import BaseModel
 from agent_backend import AgyAcpBackend, build_history_recovery_prompt, build_novel_prompt
 from audiobook_manager import AudiobookManager
 from colab_controller import ColabController
+from igs_host_api import register_igs_routes
+from igs_store import IGSStore, IGSStoreError
+from igs_updater import IGSUpdater
 from tts_studio_web import create_tts_studio_app
 from config import ServerConfig, load_or_create_token
 from conversation_store import ConversationStore
@@ -261,6 +264,8 @@ def print_pairing_qr(config: ServerConfig, advertise_ip: str | None = None) -> N
 def create_app(config: ServerConfig | None = None, backend: Any | None = None) -> FastAPI:
     cfg = config or ServerConfig()
     store = NovelStore(cfg.novels_root, cfg.ignored_dirs)
+    igs_store = IGSStore(cfg.igs_root)
+    igs_updater = IGSUpdater(cfg.igs_root, cfg.igs_upstream_repo)
     agent = backend or AgyAcpBackend(cfg.agy_bin, default_cwd=cfg.novels_root)
     hub = ConnectionHub()
     colab_cfg_path = Path(__file__).resolve().parent / ".colab_config.json"
@@ -703,9 +708,22 @@ def create_app(config: ServerConfig | None = None, backend: Any | None = None) -
         deleted = await asyncio.to_thread(audiobooks.delete_chapter_audio, project_id, chapter_id)
         return {"deleted": deleted}
 
+    def _resolve_workspace_dirs(project_id: str) -> tuple[Path, Path]:
+        """统一解析小说项目或 IGS 存档目录（igs:<session_id> 指向独立 igs/ 目录，与 novels/ 完全隔离）。"""
+        if project_id.startswith("igs:"):
+            sid = project_id[4:]
+            try:
+                sdir = igs_store.session_dir(sid)
+            except IGSStoreError as exc:
+                raise NovelStoreError(str(exc)) from exc
+            meta_dir = sdir / ".novelagy"
+            meta_dir.mkdir(parents=True, exist_ok=True)
+            return sdir, meta_dir
+        return store.get_project_dir(project_id), store.ensure_meta_dir(project_id)
+
     def _conv_store(project_id: str) -> ConversationStore:
         try:
-            meta_dir = store.ensure_meta_dir(project_id)
+            _, meta_dir = _resolve_workspace_dirs(project_id)
         except NovelStoreError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         return ConversationStore(meta_dir)
@@ -761,7 +779,16 @@ def create_app(config: ServerConfig | None = None, backend: Any | None = None) -
         if len(data) > 50 * 1024 * 1024:
             raise HTTPException(status_code=413, detail="单个附件不能超过 50MB")
         try:
-            saved_path, extracted_files = store.save_attachment(project_id, filename, data)
+            if project_id.startswith("igs:"):
+                _, meta_dir = _resolve_workspace_dirs(project_id)
+                att_dir = meta_dir / "attachments"
+                att_dir.mkdir(parents=True, exist_ok=True)
+                safe_name = f"{int(time.time())}_{Path(filename).name}"
+                saved_path = att_dir / safe_name
+                saved_path.write_bytes(data)
+                extracted_files = []
+            else:
+                saved_path, extracted_files = store.save_attachment(project_id, filename, data)
         except NovelStoreError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         extracted_paths = [str(p) for p in extracted_files[:30]]
@@ -785,8 +812,8 @@ def create_app(config: ServerConfig | None = None, backend: Any | None = None) -
         attachment_paths = msg.get("attachment_paths") or []
 
         try:
-            project_dir = store.get_project_dir(project_id)
-            cs = ConversationStore(store.ensure_meta_dir(project_id))
+            project_dir, meta_dir = _resolve_workspace_dirs(project_id)
+            cs = ConversationStore(meta_dir)
         except NovelStoreError as exc:
             await hub.send_json(
                 ws,
@@ -822,14 +849,26 @@ def create_app(config: ServerConfig | None = None, backend: Any | None = None) -
         is_first_turn = len(prior_messages) == 0
         cs.append_message(conv_id, user_msg_record)
 
-        prompt = build_novel_prompt(
-            user_text=user_text,
-            project_name=project_id,
-            project_dir=project_dir,
-            is_first_turn=is_first_turn,
-            excerpt_context=excerpt_context,
-            attachment_paths=attachment_paths,
-        )
+        if project_id.startswith("igs:"):
+            igs_sid = project_id[4:]
+            prompt = (
+                f"你当前处于 NovelAGY 的 **IGS 沉浸式 Galgame 模式**，工作目录为独立剧本目录 `{project_dir}`（剧本名：《{igs_sid}》）。\n"
+                f"- 世界观与角色设定存放在 `world/*.md`，历史演出楼层存放在 `story/*.md`。\n"
+                f"- 如果用户要求推进剧情或撰写新一楼，请直接输出符合 IGS 标签规范的 Galgame 演出正文（如 `[location:]`、`[time:]`、`[speaker:]`、`[emotion:]` 等）；"
+                f"如果用户在讨论设定或要求修改世界书，可按要求读写 `world/` 下的 Markdown 文件。\n\n"
+                f"用户指令：\n{user_text}"
+            )
+            if attachment_paths:
+                prompt += "\n\n附带参考文件：\n" + "\n".join(f"- {p}" for p in attachment_paths)
+        else:
+            prompt = build_novel_prompt(
+                user_text=user_text,
+                project_name=project_id,
+                project_dir=project_dir,
+                is_first_turn=is_first_turn,
+                excerpt_context=excerpt_context,
+                attachment_paths=attachment_paths,
+            )
         recovery_prompt = (
             build_history_recovery_prompt(prompt, project_id, project_dir, prior_messages)
             if prior_messages
@@ -987,6 +1026,16 @@ def create_app(config: ServerConfig | None = None, backend: Any | None = None) -
             pass
         finally:
             await hub.remove(ws)
+
+    register_igs_routes(
+        app,
+        igs_store=igs_store,
+        igs_updater=igs_updater,
+        agent=agent,
+        pairing_token=cfg.pairing_token,
+        default_model=cfg.default_model,
+        broadcast=hub.broadcast,
+    )
 
     return app
 

@@ -629,3 +629,67 @@ struct CloneVoiceResponse: Codable {
         case hotReloaded = "hot_reloaded"
     }
 }
+
+// MARK: - IGS（Immersive Galgame System）独立模式模型
+
+enum AppRunMode: String, Codable, CaseIterable, Identifiable {
+    case novel = "novel"
+    case igs = "igs"
+
+    var id: String { rawValue }
+
+    var displayName: String {
+        switch self {
+        case .novel: return "小说创作模式"
+        case .igs: return "IGS 沉浸式 Galgame"
+        }
+    }
+
+    var shortName: String {
+        switch self {
+        case .novel: return "小说模式"
+        case .igs: return "IGS 模式"
+        }
+    }
+}
+
+struct IGSSessionSummary: Codable, Identifiable, Equatable, Hashable {
+    let id: String
+    let name: String
+    let characterName: String
+    let userName: String
+    let messageCount: Int
+    let worldCount: Int
+    let updatedAt: Double
+    let preview: String
+    let avatarUrl: String
+
+    enum CodingKeys: String, CodingKey {
+        case id, name, preview
+        case characterName = "character_name"
+        case userName = "user_name"
+        case messageCount = "message_count"
+        case worldCount = "world_count"
+        case updatedAt = "updated_at"
+        case avatarUrl = "avatar_url"
+    }
+}
+
+struct IGSVersionStatus: Codable, Equatable {
+    let installed: Bool
+    let version: String
+    let name: String
+    let entry: String
+    let style: String
+    let upstreamRepo: String
+    let syncing: Bool
+    let lastSyncedAt: Double
+    let lastError: String
+
+    enum CodingKeys: String, CodingKey {
+        case installed, version, name, entry, style, syncing
+        case upstreamRepo = "upstream_repo"
+        case lastSyncedAt = "last_synced_at"
+        case lastError = "last_error"
+    }
+}

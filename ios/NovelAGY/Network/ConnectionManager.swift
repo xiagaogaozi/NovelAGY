@@ -3,6 +3,25 @@ import Combine
 
 @MainActor
 final class ConnectionManager: ObservableObject {
+    @Published var appMode: AppRunMode = {
+        let raw = UserDefaults.standard.string(forKey: "novelagy.appRunMode") ?? AppRunMode.novel.rawValue
+        return AppRunMode(rawValue: raw) ?? .novel
+    }() {
+        didSet {
+            UserDefaults.standard.set(appMode.rawValue, forKey: "novelagy.appRunMode")
+        }
+    }
+    @Published var igsSessions: [IGSSessionSummary] = []
+    @Published var selectedIGSSessionId: String? {
+        didSet {
+            if let sid = selectedIGSSessionId {
+                UserDefaults.standard.set(sid, forKey: "novelagy.selectedIGSSessionId")
+            }
+        }
+    }
+    @Published var igsVersionStatus: IGSVersionStatus?
+    @Published var isSyncingIGS: Bool = false
+
     @Published var pairing: ServerPairing?
     @Published var isConnected: Bool = false
     @Published var serverHostName: String = ""
@@ -60,6 +79,8 @@ final class ConnectionManager: ObservableObject {
 
     /// 当电脑端正文文件更新时发布 `(projectId, chapterId)`
     let chapterUpdatedSubject = PassthroughSubject<(String, String), Never>()
+    /// 当 IGS 剧本楼层更新时发布 `sessionId`
+    let igsUpdatedSubject = PassthroughSubject<String, Never>()
 
     private var webSocketTask: URLSessionWebSocketTask?
     private var receiveTask: Task<Void, Never>?
@@ -75,7 +96,12 @@ final class ConnectionManager: ObservableObject {
         if let data = UserDefaults.standard.data(forKey: "novelagy.pairing"),
            let saved = try? JSONDecoder().decode(ServerPairing.self, from: data) {
             self.pairing = saved
-            self.selectedProjectId = UserDefaults.standard.string(forKey: "novelagy.selectedProjectId")
+            self.selectedIGSSessionId = UserDefaults.standard.string(forKey: "novelagy.selectedIGSSessionId")
+            if self.appMode == .igs, let sid = self.selectedIGSSessionId {
+                self.selectedProjectId = "igs:\(sid)"
+            } else {
+                self.selectedProjectId = UserDefaults.standard.string(forKey: "novelagy.selectedProjectId")
+            }
             if let pid = self.selectedProjectId {
                 self.activeConversationId = UserDefaults.standard.string(forKey: "novelagy.lastConv.\(pid)")
             }
@@ -112,7 +138,12 @@ final class ConnectionManager: ObservableObject {
             if ok {
                 connectWebSocket(pairing: pairing)
                 await refreshProjects()
+                await refreshIGSSessions()
                 await refreshModels(force: false)
+                if appMode == .igs, let sid = selectedIGSSessionId {
+                    selectedProjectId = "igs:\(sid)"
+                    await refreshConversations(projectId: "igs:\(sid)")
+                }
             }
         } catch {
             lastError = error.localizedDescription
@@ -1096,6 +1127,14 @@ final class ConnectionManager: ObservableObject {
             return
         }
 
+        if mtype == "igs.updated" {
+            if let sid = json["session_id"] as? String {
+                igsUpdatedSubject.send(sid)
+                Task { await refreshIGSSessions() }
+            }
+            return
+        }
+
         if mtype == "chapter.updated" {
             if let pid = json["project_id"] as? String,
                let cid = json["chapter_id"] as? String {
@@ -1438,6 +1477,205 @@ final class ConnectionManager: ObservableObject {
             method: "DELETE"
         ) else { return }
         _ = try? await session.data(for: req)
+    }
+
+    // MARK: - IGS 沉浸式 Galgame 模式 API
+
+    func switchAppMode(to newMode: AppRunMode) async {
+        guard appMode != newMode else { return }
+        if appMode == .novel, let pid = selectedProjectId, !pid.hasPrefix("igs:") {
+            UserDefaults.standard.set(pid, forKey: "novelagy.lastNovelProjectId")
+        }
+        appMode = newMode
+        if newMode == .igs {
+            await refreshIGSSessions()
+            if let sid = selectedIGSSessionId ?? igsSessions.first?.id {
+                selectedIGSSessionId = sid
+                selectedProjectId = "igs:\(sid)"
+                await refreshConversations(projectId: "igs:\(sid)")
+            } else {
+                selectedProjectId = nil
+                conversations = []
+                messages = []
+            }
+        } else {
+            let savedNovel = UserDefaults.standard.string(forKey: "novelagy.lastNovelProjectId")
+            if let pid = savedNovel, projects.contains(where: { $0.id == pid }) {
+                selectedProjectId = pid
+            } else {
+                selectedProjectId = projects.first?.id
+            }
+            if let pid = selectedProjectId {
+                await refreshConversations(projectId: pid)
+                await refreshChapters(projectId: pid)
+            } else {
+                conversations = []
+                messages = []
+            }
+        }
+    }
+
+    func selectIGSSession(_ sid: String) async {
+        selectedIGSSessionId = sid
+        let pid = "igs:\(sid)"
+        selectedProjectId = pid
+        await refreshConversations(projectId: pid)
+        igsUpdatedSubject.send(sid)
+    }
+
+    func buildIGSHostURL(sessionId: String?) -> URL? {
+        guard let pairing else { return nil }
+        let baseStr = pairing.baseURLString
+        // 提取反代路径前缀（如 https://118.89.172.171/novelagy -> /novelagy；局域网直连 -> ""）
+        var basePrefix = ""
+        if let parsed = URL(string: baseStr) {
+            let p = parsed.path
+            if !p.isEmpty && p != "/" {
+                basePrefix = p.hasSuffix("/") ? String(p.dropLast()) : p
+            }
+        }
+        var comps = URLComponents(string: "\(baseStr)/igs-host/index.html")
+        var items: [URLQueryItem] = [
+            URLQueryItem(name: "token", value: pairing.token),
+            URLQueryItem(name: "model", value: selectedModel),
+        ]
+        if !basePrefix.isEmpty {
+            items.append(URLQueryItem(name: "base", value: basePrefix))
+        }
+        if let sid = sessionId, !sid.isEmpty {
+            items.append(URLQueryItem(name: "session", value: sid))
+        }
+        comps?.queryItems = items
+        return comps?.url
+    }
+
+    func refreshIGSSessions() async {
+        guard let req = try? authorizedRequest(path: "/api/igs/sessions") else { return }
+        do {
+            let (data, resp) = try await session.data(for: req)
+            guard (resp as? HTTPURLResponse)?.statusCode == 200 else { return }
+            struct Res: Codable {
+                let sessions: [IGSSessionSummary]
+                let igsStatus: IGSVersionStatus?
+                enum CodingKeys: String, CodingKey {
+                    case sessions
+                    case igsStatus = "igs_status"
+                }
+            }
+            let decoded = try JSONDecoder().decode(Res.self, from: data)
+            self.igsSessions = decoded.sessions
+            self.igsVersionStatus = decoded.igsStatus
+            if selectedIGSSessionId == nil || !decoded.sessions.contains(where: { $0.id == selectedIGSSessionId }) {
+                selectedIGSSessionId = decoded.sessions.first?.id
+            }
+        } catch {
+            // 静默忽略旧版服务端未升级时的 404
+        }
+    }
+
+    func createIGSSession(name: String, characterName: String = "", firstMessage: String = "", description: String = "") async throws -> IGSSessionSummary {
+        let payload: [String: Any] = [
+            "name": name,
+            "character_name": characterName,
+            "first_message": firstMessage,
+            "description": description,
+        ]
+        let body = try JSONSerialization.data(withJSONObject: payload)
+        let req = try authorizedRequest(path: "/api/igs/sessions", method: "POST", body: body)
+        let (data, resp) = try await session.data(for: req)
+        guard let http = resp as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
+            throw NSError(domain: "NovelAGY", code: 400, userInfo: [NSLocalizedDescriptionKey: extractError(data)])
+        }
+        struct Res: Codable { let session: IGSSessionSummary }
+        let created = try JSONDecoder().decode(Res.self, from: data).session
+        await refreshIGSSessions()
+        await selectIGSSession(created.id)
+        return created
+    }
+
+    func importIGSCharacterCard(fileName: String, data fileData: Data) async throws -> IGSSessionSummary {
+        guard let pairing else {
+            throw NSError(domain: "NovelAGY", code: 401, userInfo: [NSLocalizedDescriptionKey: "尚未连接主机"])
+        }
+        guard let url = URL(string: "\(pairing.baseURLString)/api/igs/sessions/import_card") else {
+            throw NSError(domain: "NovelAGY", code: -1, userInfo: [NSLocalizedDescriptionKey: "无效导入地址"])
+        }
+        let boundary = "Boundary-\(UUID().uuidString)"
+        var body = Data()
+        body.append("--\(boundary)\r\n".data(using: .utf8)!)
+        body.append("Content-Disposition: form-data; name=\"file\"; filename=\"\(fileName)\"\r\n".data(using: .utf8)!)
+        body.append("Content-Type: application/octet-stream\r\n\r\n".data(using: .utf8)!)
+        body.append(fileData)
+        body.append("\r\n--\(boundary)--\r\n".data(using: .utf8)!)
+
+        var req = URLRequest(url: url)
+        req.httpMethod = "POST"
+        req.timeoutInterval = 60
+        req.setValue("Bearer \(pairing.token)", forHTTPHeaderField: "Authorization")
+        req.setValue("multipart/form-data; boundary=\(boundary)", forHTTPHeaderField: "Content-Type")
+        req.httpBody = body
+
+        let (respData, resp) = try await session.data(for: req)
+        guard let http = resp as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
+            throw NSError(domain: "NovelAGY", code: 400, userInfo: [NSLocalizedDescriptionKey: extractError(respData)])
+        }
+        struct Res: Codable { let session: IGSSessionSummary }
+        let imported = try JSONDecoder().decode(Res.self, from: respData).session
+        await refreshIGSSessions()
+        await selectIGSSession(imported.id)
+        return imported
+    }
+
+    func deleteIGSSession(sessionId: String) async throws {
+        let enc = sessionId.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? sessionId
+        let req = try authorizedRequest(path: "/api/igs/sessions/\(enc)", method: "DELETE")
+        let (data, resp) = try await session.data(for: req)
+        guard let http = resp as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
+            throw NSError(domain: "NovelAGY", code: 400, userInfo: [NSLocalizedDescriptionKey: extractError(data)])
+        }
+        await refreshIGSSessions()
+        if selectedIGSSessionId == sessionId {
+            if let next = igsSessions.first?.id {
+                await selectIGSSession(next)
+            } else {
+                selectedIGSSessionId = nil
+                selectedProjectId = nil
+                conversations = []
+                messages = []
+            }
+        }
+    }
+
+    func syncIGSUpstream(ref: String = "main") async throws -> String {
+        isSyncingIGS = true
+        defer { isSyncingIGS = false }
+        let body = try JSONSerialization.data(withJSONObject: ["ref": ref])
+        var req = try authorizedRequest(path: "/api/igs/sync", method: "POST", body: body)
+        req.timeoutInterval = 240
+        let (data, resp) = try await session.data(for: req)
+        guard let http = resp as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
+            throw NSError(domain: "NovelAGY", code: 500, userInfo: [NSLocalizedDescriptionKey: extractError(data)])
+        }
+        await refreshIGSSessions()
+        if let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+           let msg = obj["message"] as? String {
+            return msg
+        }
+        return "已同步作者最新版 IGS"
+    }
+
+    func appendIGSTurn(sessionId: String, userText: String, assistantText: String) async throws {
+        let enc = sessionId.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? sessionId
+        let body = try JSONSerialization.data(withJSONObject: [
+            "user_text": userText,
+            "assistant_text": assistantText,
+        ])
+        let req = try authorizedRequest(path: "/api/igs/sessions/\(enc)/append_turn", method: "POST", body: body)
+        let (data, resp) = try await session.data(for: req)
+        guard let http = resp as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
+            throw NSError(domain: "NovelAGY", code: 400, userInfo: [NSLocalizedDescriptionKey: extractError(data)])
+        }
+        igsUpdatedSubject.send(sessionId)
     }
 
     private func extractError(_ data: Data) -> String {

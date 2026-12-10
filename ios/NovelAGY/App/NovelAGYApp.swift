@@ -83,7 +83,7 @@ private struct RootContainerView: View {
                     threeLayerDrawerContainer(p: p)
 
                     // 阅读页悬浮上下栏放在裁切容器外层并直铺整屏，确保顶栏与底栏整块实心铺满状态栏/底部安全区不镂空
-                    if activeScreen == .reader && showReaderOverlay {
+                    if connection.appMode == .novel && activeScreen == .reader && showReaderOverlay {
                         GeometryReader { overlayGeo in
                             readerOverlayView(
                                 p: p,
@@ -321,43 +321,64 @@ private struct RootContainerView: View {
                         }
                 )
 
-                // 3. 顶层右侧：小说阅读页（与左侧抽屉完全一致的弹簧推拉动画）
+                // 3. 顶层右侧：小说阅读页 / IGS 沉浸式 Galgame 全屏舞台（与左侧抽屉完全一致的弹簧推拉动画）
                 ZStack {
-                    NovelReaderView(
-                        targetChapterHint: $targetChapterHint,
-                        readerBridge: $readerBridge,
-                        requestedPage: $requestedPage,
-                        requestedChapterIndex: $requestedChapterIndex,
-                        bookmarks: $bookmarks,
-                        requestedJumpLocation: $requestedJumpLocation,
-                        activeSearchHits: $activeSearchHits,
-                        activeSearchIndex: $activeSearchIndex,
-                        searchOriginPosition: $searchOriginPosition,
-                        startTTSRequestToken: $startTTSRequestToken,
-                        isReaderVisible: activeScreen == .reader,
-                        isOverlayShowing: showReaderOverlay,
-                        onSendRewriteToAGY: { draft in
-                            pendingRewrite = draft
-                            returnToChatWithDrawerAnimation()
-                            Task {
-                                await connection.ensureLatestNonEmptyConversation(projectId: draft.projectId)
+                    if connection.appMode == .igs {
+                        IGSRuntimesView(
+                            isVisible: activeScreen == .reader,
+                            onDragEdgeBack: { dx in
+                                readerReturnDrag = dx
+                            },
+                            onEndDragEdgeBack: { dx, predictedDx in
+                                if dx > w * 0.22 || predictedDx > w * 0.42 {
+                                    returnToChatWithDrawerAnimation()
+                                } else {
+                                    withAnimation(drawerSpring) {
+                                        readerReturnDrag = 0
+                                    }
+                                }
+                            },
+                            onReturnToChat: {
+                                returnToChatWithDrawerAnimation()
                             }
-                        },
-                        onSwitchToChat: {
-                            returnToChatWithDrawerAnimation()
-                        },
-                        onToggleOverlay: {
-                            withAnimation(.easeInOut(duration: 0.2)) {
-                                showReaderOverlay.toggle()
+                        )
+                    } else {
+                        NovelReaderView(
+                            targetChapterHint: $targetChapterHint,
+                            readerBridge: $readerBridge,
+                            requestedPage: $requestedPage,
+                            requestedChapterIndex: $requestedChapterIndex,
+                            bookmarks: $bookmarks,
+                            requestedJumpLocation: $requestedJumpLocation,
+                            activeSearchHits: $activeSearchHits,
+                            activeSearchIndex: $activeSearchIndex,
+                            searchOriginPosition: $searchOriginPosition,
+                            startTTSRequestToken: $startTTSRequestToken,
+                            isReaderVisible: activeScreen == .reader,
+                            isOverlayShowing: showReaderOverlay,
+                            onSendRewriteToAGY: { draft in
+                                pendingRewrite = draft
+                                returnToChatWithDrawerAnimation()
+                                Task {
+                                    await connection.ensureLatestNonEmptyConversation(projectId: draft.projectId)
+                                }
+                            },
+                            onSwitchToChat: {
+                                returnToChatWithDrawerAnimation()
+                            },
+                            onToggleOverlay: {
+                                withAnimation(.easeInOut(duration: 0.2)) {
+                                    showReaderOverlay.toggle()
+                                }
+                            },
+                            onOpenBookshelf: {
+                                isBookshelfOpen = true
+                            },
+                            onOpenTTSSettings: {
+                                isTTSEngineSettingsOpen = true
                             }
-                        },
-                        onOpenBookshelf: {
-                            isBookshelfOpen = true
-                        },
-                        onOpenTTSSettings: {
-                            isTTSEngineSettingsOpen = true
-                        }
-                    )
+                        )
+                    }
                 }
                 .background(p.bgCanvas.ignoresSafeArea())
                 .clipShape(RoundedRectangle(cornerRadius: readerCornerRadius, style: .continuous))

@@ -11,6 +11,8 @@ from pydantic import BaseModel
 BASE_DIR = Path(__file__).resolve().parent
 TOKEN_FILE = BASE_DIR / ".pairing_token"
 DEFAULT_NOVELS_ROOT = BASE_DIR.parent / "novels"
+DEFAULT_IGS_ROOT = BASE_DIR.parent / "igs"
+DEFAULT_IGS_REPO = "https://github.com/Anyno001/Immersive-Galgame-System-AnyNo001.git"
 
 
 def load_or_create_token(reset: bool = False) -> str:
@@ -28,6 +30,8 @@ class ServerConfig(BaseModel):
     """Bridge 服务运行时配置。"""
 
     novels_root: Path = Path(os.environ.get("NOVELAGY_ROOT", str(DEFAULT_NOVELS_ROOT)))
+    igs_root: Path = Path(os.environ.get("NOVELAGY_IGS_ROOT", str(DEFAULT_IGS_ROOT)))
+    igs_upstream_repo: str = os.environ.get("NOVELAGY_IGS_REPO", DEFAULT_IGS_REPO)
     ignored_dirs: set[str] = {
         "NovelAGY",
         ".agent-presets",

@@ -7,6 +7,8 @@ server/.drama3_assets/
 server/.venv/
 novels/*
 !novels/.gitkeep
+igs/*
+!igs/.gitkeep
 ios/NovelAGY.xcodeproj/
 ios/build/
 ios/ipa_stage/

@@ -189,6 +189,7 @@ struct MessageListView: View {
 }
 
 private struct MessageBubbleView: View {
+    @EnvironmentObject var connection: ConnectionManager
     @EnvironmentObject var theme: ThemeManager
     let message: ChatMessageItem
     let onJumpToReader: (String) -> Void
@@ -196,6 +197,7 @@ private struct MessageBubbleView: View {
     let onRecall: () -> Void
 
     @State private var isThoughtExpanded = false
+    @State private var isPushingToIGS = false
 
     var body: some View {
         let p = theme.palette
@@ -339,7 +341,39 @@ private struct MessageBubbleView: View {
                         }
                 }
 
-                if !message.isStreaming, let modifiedChapter = detectModifiedChapter(from: message.toolCalls) {
+                if !message.isStreaming, connection.appMode == .igs, !message.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    Button {
+                        guard let sid = connection.selectedIGSSessionId else {
+                            onJumpToReader("")
+                            return
+                        }
+                        isPushingToIGS = true
+                        // 若紧邻上一条是用户消息，一并带入本回合落盘，再左滑进入右侧 IGS 全屏舞台
+                        var prevUser = ""
+                        if let idx = connection.messages.firstIndex(where: { $0.id == message.id }), idx > 0 {
+                            let prev = connection.messages[idx - 1]
+                            if prev.role == "user" { prevUser = prev.text }
+                        }
+                        Task {
+                            defer { isPushingToIGS = false }
+                            try? await connection.appendIGSTurn(sessionId: sid, userText: prevUser, assistantText: message.text)
+                            onJumpToReader("")
+                        }
+                    } label: {
+                        HStack(spacing: 5) {
+                            if isPushingToIGS { ProgressView().scaleEffect(0.7) }
+                            Label(isPushingToIGS ? "正在同步到 IGS..." : "在 IGS 舞台演出此楼", systemImage: "sparkles.tv")
+                                .font(.caption.weight(.medium))
+                        }
+                        .foregroundColor(p.accent)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 7)
+                        .background(p.bgElevated)
+                        .clipShape(Capsule())
+                    }
+                    .disabled(isPushingToIGS)
+                    .padding(.top, 2)
+                } else if !message.isStreaming, let modifiedChapter = detectModifiedChapter(from: message.toolCalls) {
                     Button {
                         onJumpToReader(modifiedChapter)
                     } label: {

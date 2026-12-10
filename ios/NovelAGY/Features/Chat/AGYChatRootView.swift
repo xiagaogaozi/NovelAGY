@@ -1,4 +1,5 @@
 import SwiftUI
+import UniformTypeIdentifiers
 
 struct AGYChatRootView: View {
     @EnvironmentObject var connection: ConnectionManager
@@ -151,16 +152,23 @@ struct ProjectConversationDrawer: View {
 
     @Binding var isOpen: Bool
     @State private var isNewProjectSheetOpen = false
+    @State private var isNewIGSSheetOpen = false
+    @State private var isImportingIGSCard = false
+    @State private var igsImportMessage: String?
     @State private var isAGYSettingsOpen = false
     @State private var newProjectName = ""
+    @State private var newIGSName = ""
+    @State private var newIGSCharName = ""
+    @State private var newIGSOpening = ""
     @State private var projectPendingDelete: NovelProject?
+    @State private var igsSessionPendingDelete: IGSSessionSummary?
     @State private var convPendingDelete: ConversationSummary?
 
     var body: some View {
         let p = theme.palette
         VStack(alignment: .leading, spacing: 0) {
             HStack(spacing: 12) {
-                Text("NovelAGY")
+                Text(connection.appMode == .igs ? "IGS 模式" : "NovelAGY")
                     .font(.title3.weight(.bold))
                     .foregroundColor(p.textPrimary)
                 Spacer()
@@ -187,9 +195,13 @@ struct ProjectConversationDrawer: View {
                 .buttonStyle(.plain)
 
                 Button {
-                    isNewProjectSheetOpen = true
+                    if connection.appMode == .igs {
+                        isNewIGSSheetOpen = true
+                    } else {
+                        isNewProjectSheetOpen = true
+                    }
                 } label: {
-                    Image(systemName: "folder.badge.plus")
+                    Image(systemName: connection.appMode == .igs ? "plus.rectangle.on.folder" : "folder.badge.plus")
                         .font(.system(size: 16, weight: .medium))
                         .foregroundColor(p.accent)
                         .frame(width: 30, height: 30)
@@ -205,58 +217,128 @@ struct ProjectConversationDrawer: View {
 
             ScrollView {
                 VStack(alignment: .leading, spacing: 14) {
-                    Text("小说项目（一本一项目）")
-                        .font(.caption.weight(.semibold))
-                        .foregroundColor(p.textSecondary)
+                    if connection.appMode == .igs {
+                        HStack {
+                            Text("IGS 剧本（独立 igs/ 目录）")
+                                .font(.caption.weight(.semibold))
+                                .foregroundColor(p.textSecondary)
+                            Spacer()
+                            Button("导入角色卡") {
+                                isImportingIGSCard = true
+                            }
+                            .font(.caption.weight(.semibold))
+                            .foregroundColor(p.accent)
+                        }
                         .padding(.horizontal, 16)
                         .padding(.top, 12)
 
-                    ForEach(connection.projects) { proj in
-                        HStack(spacing: 4) {
-                            Button {
-                                connection.selectedProjectId = proj.id
-                                Task {
-                                    await connection.refreshConversations(projectId: proj.id)
-                                    await connection.refreshChapters(projectId: proj.id)
-                                }
-                            } label: {
-                                HStack {
-                                    Image(systemName: connection.selectedProjectId == proj.id ? "folder.fill" : "folder")
-                                        .foregroundColor(connection.selectedProjectId == proj.id ? p.accent : p.textSecondary)
-                                    VStack(alignment: .leading, spacing: 2) {
-                                        Text(proj.name)
-                                            .font(.subheadline.weight(.medium))
-                                            .foregroundColor(p.textPrimary)
-                                            .lineLimit(1)
-                                        Text("\(proj.chapterCount) 章")
-                                            .font(.caption2)
-                                            .foregroundColor(p.textSecondary)
+                        if let igsImportMessage {
+                            Text(igsImportMessage)
+                                .font(.caption2)
+                                .foregroundColor(p.accent)
+                                .padding(.horizontal, 16)
+                        }
+
+                        if connection.igsSessions.isEmpty {
+                            Text("暂无 IGS 剧本，点右上角新建或点击「导入角色卡」导入 PNG/JSON。")
+                                .font(.caption)
+                                .foregroundColor(p.textSecondary)
+                                .padding(.horizontal, 16)
+                        }
+
+                        ForEach(connection.igsSessions) { sess in
+                            let isSelected = (connection.selectedIGSSessionId == sess.id)
+                            HStack(spacing: 4) {
+                                Button {
+                                    Task {
+                                        await connection.selectIGSSession(sess.id)
                                     }
-                                    Spacer()
+                                } label: {
+                                    HStack {
+                                        Image(systemName: isSelected ? "sparkles.tv.fill" : "sparkles.tv")
+                                            .foregroundColor(isSelected ? p.accent : p.textSecondary)
+                                        VStack(alignment: .leading, spacing: 2) {
+                                            Text(sess.name)
+                                                .font(.subheadline.weight(.medium))
+                                                .foregroundColor(p.textPrimary)
+                                                .lineLimit(1)
+                                            Text("\(sess.messageCount) 楼 · \(sess.worldCount) 设定")
+                                                .font(.caption2)
+                                                .foregroundColor(p.textSecondary)
+                                        }
+                                        Spacer()
+                                    }
+                                }
+                                Button {
+                                    igsSessionPendingDelete = sess
+                                } label: {
+                                    Image(systemName: "trash")
+                                        .font(.caption)
+                                        .foregroundColor(p.textSecondary.opacity(0.75))
+                                        .padding(6)
                                 }
                             }
-                            Button {
-                                projectPendingDelete = proj
-                            } label: {
-                                Image(systemName: "trash")
-                                    .font(.caption)
-                                    .foregroundColor(p.textSecondary.opacity(0.75))
-                                    .padding(6)
-                            }
+                            .padding(.leading, 14)
+                            .padding(.trailing, 6)
+                            .padding(.vertical, 6)
+                            .background(isSelected ? p.bgElevated : Color.clear)
+                            .clipShape(RoundedRectangle(cornerRadius: 10))
+                            .padding(.horizontal, 8)
                         }
-                        .padding(.leading, 14)
-                        .padding(.trailing, 6)
-                        .padding(.vertical, 6)
-                        .background(connection.selectedProjectId == proj.id ? p.bgElevated : Color.clear)
-                        .clipShape(RoundedRectangle(cornerRadius: 10))
-                        .contextMenu {
-                            Button(role: .destructive) {
-                                projectPendingDelete = proj
-                            } label: {
-                                Label("删除小说项目", systemImage: "trash")
+                    } else {
+                        Text("小说项目（一本一项目）")
+                            .font(.caption.weight(.semibold))
+                            .foregroundColor(p.textSecondary)
+                            .padding(.horizontal, 16)
+                            .padding(.top, 12)
+
+                        ForEach(connection.projects) { proj in
+                            HStack(spacing: 4) {
+                                Button {
+                                    connection.selectedProjectId = proj.id
+                                    Task {
+                                        await connection.refreshConversations(projectId: proj.id)
+                                        await connection.refreshChapters(projectId: proj.id)
+                                    }
+                                } label: {
+                                    HStack {
+                                        Image(systemName: connection.selectedProjectId == proj.id ? "folder.fill" : "folder")
+                                            .foregroundColor(connection.selectedProjectId == proj.id ? p.accent : p.textSecondary)
+                                        VStack(alignment: .leading, spacing: 2) {
+                                            Text(proj.name)
+                                                .font(.subheadline.weight(.medium))
+                                                .foregroundColor(p.textPrimary)
+                                                .lineLimit(1)
+                                            Text("\(proj.chapterCount) 章")
+                                                .font(.caption2)
+                                                .foregroundColor(p.textSecondary)
+                                        }
+                                        Spacer()
+                                    }
+                                }
+                                Button {
+                                    projectPendingDelete = proj
+                                } label: {
+                                    Image(systemName: "trash")
+                                        .font(.caption)
+                                        .foregroundColor(p.textSecondary.opacity(0.75))
+                                        .padding(6)
+                                }
                             }
+                            .padding(.leading, 14)
+                            .padding(.trailing, 6)
+                            .padding(.vertical, 6)
+                            .background(connection.selectedProjectId == proj.id ? p.bgElevated : Color.clear)
+                            .clipShape(RoundedRectangle(cornerRadius: 10))
+                            .contextMenu {
+                                Button(role: .destructive) {
+                                    projectPendingDelete = proj
+                                } label: {
+                                    Label("删除小说项目", systemImage: "trash")
+                                }
+                            }
+                            .padding(.horizontal, 8)
                         }
-                        .padding(.horizontal, 8)
                     }
 
                     Divider().background(p.borderSubtle).padding(.vertical, 4)
@@ -371,6 +453,82 @@ struct ProjectConversationDrawer: View {
         } message: { proj in
             Text("确定永久删除《\(proj.name)》及其本地目录中的所有章节、设定与历史对话吗？此操作不可撤销。")
         }
+        .sheet(isPresented: $isNewIGSSheetOpen) {
+            NavigationStack {
+                Form {
+                    Section("剧本名称（存放在独立 igs/ 目录）") {
+                        TextField("例如：冬日车站", text: $newIGSName)
+                        TextField("主角色名（可选，默认同剧本名）", text: $newIGSCharName)
+                    }
+                    Section("开场白（支持 Markdown 与 IGS 标签，可选）") {
+                        TextEditor(text: $newIGSOpening)
+                            .frame(minHeight: 90)
+                    }
+                }
+                .navigationTitle("新建 IGS 剧本")
+                .toolbar {
+                    ToolbarItem(placement: .cancellationAction) {
+                        Button("取消") { isNewIGSSheetOpen = false }
+                    }
+                    ToolbarItem(placement: .confirmationAction) {
+                        Button("创建") {
+                            let name = newIGSName.trimmingCharacters(in: .whitespacesAndNewlines)
+                            let ch = newIGSCharName.trimmingCharacters(in: .whitespacesAndNewlines)
+                            let op = newIGSOpening.trimmingCharacters(in: .whitespacesAndNewlines)
+                            newIGSName = ""
+                            newIGSCharName = ""
+                            newIGSOpening = ""
+                            isNewIGSSheetOpen = false
+                            Task {
+                                _ = try? await connection.createIGSSession(name: name, characterName: ch, firstMessage: op)
+                            }
+                        }
+                        .disabled(newIGSName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    }
+                }
+            }
+        }
+        .fileImporter(
+            isPresented: $isImportingIGSCard,
+            allowedContentTypes: [.png, .json],
+            allowsMultipleSelection: false
+        ) { result in
+            switch result {
+            case .success(let urls):
+                guard let url = urls.first else { return }
+                let accessed = url.startAccessingSecurityScopedResource()
+                defer { if accessed { url.stopAccessingSecurityScopedResource() } }
+                guard let data = try? Data(contentsOf: url) else {
+                    igsImportMessage = "读取角色卡文件失败"
+                    return
+                }
+                let fname = url.lastPathComponent
+                igsImportMessage = "正在导入 \(fname)..."
+                Task {
+                    do {
+                        let imported = try await connection.importIGSCharacterCard(fileName: fname, data: data)
+                        igsImportMessage = "已导入《\(imported.name)》"
+                    } catch {
+                        igsImportMessage = "导入失败：\(error.localizedDescription)"
+                    }
+                }
+            case .failure(let err):
+                igsImportMessage = "选择文件失败：\(err.localizedDescription)"
+            }
+        }
+        .alert("删除 IGS 剧本", isPresented: Binding(
+            get: { igsSessionPendingDelete != nil },
+            set: { if !$0 { igsSessionPendingDelete = nil } }
+        ), presenting: igsSessionPendingDelete) { sess in
+            Button("取消", role: .cancel) { igsSessionPendingDelete = nil }
+            Button("确认删除", role: .destructive) {
+                let sid = sess.id
+                igsSessionPendingDelete = nil
+                Task { try? await connection.deleteIGSSession(sessionId: sid) }
+            }
+        } message: { sess in
+            Text("确定永久删除 IGS 剧本《\(sess.name)》及其 story/、world/ 与存档状态吗？此操作不可撤销。")
+        }
         .alert("删除历史对话", isPresented: Binding(
             get: { convPendingDelete != nil },
             set: { if !$0 { convPendingDelete = nil } }
@@ -398,6 +556,8 @@ struct AGYAppSettingsSheet: View {
     @ObservedObject private var keepAlive = BackgroundKeepAliveManager.shared
     @State private var isRefreshing = false
     @State private var refreshHint: String?
+    @State private var igsSyncHint: String?
+    @State private var igsSyncIsError = false
 
     let onDidDisconnect: () -> Void
 
@@ -406,6 +566,94 @@ struct AGYAppSettingsSheet: View {
         NavigationStack {
             ScrollView {
                 VStack(alignment: .leading, spacing: 18) {
+                    // 运行模式切换区（小说创作模式 ⇄ IGS 沉浸式 Galgame 模式）
+                    VStack(alignment: .leading, spacing: 12) {
+                        Label("运行模式切换", systemImage: "rectangle.2.swap")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundColor(p.textPrimary)
+
+                        HStack(spacing: 4) {
+                            ForEach(AppRunMode.allCases) { mode in
+                                let active = (connection.appMode == mode)
+                                Button {
+                                    Task { await connection.switchAppMode(to: mode) }
+                                } label: {
+                                    Text(mode.shortName)
+                                        .font(.subheadline.weight(active ? .semibold : .regular))
+                                        .foregroundColor(active ? (theme.mode == .dark ? .black : .white) : p.textSecondary)
+                                        .frame(maxWidth: .infinity)
+                                        .frame(height: 36)
+                                        .background(active ? p.textPrimary : Color.clear)
+                                        .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
+                        .padding(3)
+                        .background(p.bgElevated)
+                        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+
+                        Text(connection.appMode == .igs
+                             ? "当前为 IGS 模式：数据独立保存在 igs/ 目录（.md 剧情 + .json 状态），最右侧为原版 IGS 全屏舞台，与中间 AGY 对话双向同步。"
+                             : "当前为小说创作模式：数据保存在 novels/ 目录，最右侧为纯文本仿真翻页小说阅读器。")
+                            .font(.caption2)
+                            .foregroundColor(p.textSecondary)
+
+                        HStack {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("IGS 官方引擎版本")
+                                    .font(.caption.weight(.medium))
+                                    .foregroundColor(p.textPrimary)
+                                if let st = connection.igsVersionStatus, st.installed {
+                                    Text("已安装 v\(st.version)（稀疏同步自作者仓库）")
+                                        .font(.caption2)
+                                        .foregroundColor(.green)
+                                } else {
+                                    Text("尚未同步，点击右侧按钮拉取作者最新版")
+                                        .font(.caption2)
+                                        .foregroundColor(.orange)
+                                }
+                            }
+                            Spacer()
+                            Button {
+                                igsSyncHint = nil
+                                igsSyncIsError = false
+                                Task {
+                                    do {
+                                        igsSyncHint = try await connection.syncIGSUpstream()
+                                    } catch {
+                                        igsSyncIsError = true
+                                        igsSyncHint = error.localizedDescription
+                                    }
+                                }
+                            } label: {
+                                HStack(spacing: 4) {
+                                    if connection.isSyncingIGS { ProgressView().scaleEffect(0.7) }
+                                    Text(connection.isSyncingIGS ? "同步中..." : "同步作者更新")
+                                        .font(.caption.weight(.semibold))
+                                }
+                                .foregroundColor(.white)
+                                .padding(.horizontal, 12)
+                                .padding(.vertical, 8)
+                                .background(p.accent)
+                                .clipShape(RoundedRectangle(cornerRadius: 8))
+                            }
+                            .disabled(connection.isSyncingIGS)
+                        }
+                        .padding(10)
+                        .background(p.bgElevated)
+                        .clipShape(RoundedRectangle(cornerRadius: 10))
+
+                        if let igsSyncHint {
+                            Text(igsSyncHint)
+                                .font(.caption2)
+                                .foregroundColor(igsSyncIsError ? p.danger : .green)
+                        }
+                    }
+                    .padding(14)
+                    .background(p.bgSurface)
+                    .clipShape(RoundedRectangle(cornerRadius: 14))
+
                     // 后台保活区
                     VStack(alignment: .leading, spacing: 10) {
                         Label("后台运行与锁屏保活", systemImage: "bolt.shield")
