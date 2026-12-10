@@ -759,15 +759,29 @@ class ColabController:
         output_tail: list[str] = []
         deadline = time.time() + timeout_sec
 
-        async with websockets.connect(
-            ws_url,
-            additional_headers=headers,
-            origin="https://colab.research.google.com",
-            open_timeout=35,
-            close_timeout=10,
-            max_size=8 * 1024 * 1024,
-            ping_interval=25,
-        ) as ws:
+        ws = None
+        last_conn_exc: Exception | None = None
+        for attempt in range(1, 4):
+            try:
+                ws = await websockets.connect(
+                    ws_url,
+                    additional_headers=headers,
+                    origin="https://colab.research.google.com",
+                    open_timeout=45,
+                    close_timeout=10,
+                    max_size=8 * 1024 * 1024,
+                    ping_interval=25,
+                )
+                break
+            except Exception as exc:
+                last_conn_exc = exc
+                if attempt < 3:
+                    self._set_power("starting", f"{stage_label} | 通道握手波动，正在重试 ({attempt + 1}/3)...")
+                    await asyncio.sleep(2.0 * attempt)
+        if ws is None:
+            raise RuntimeError(f"{stage_label} 通道握手失败（已重试 3 次）: {last_conn_exc}")
+
+        try:
             await ws.send(json.dumps(exec_msg))
             while True:
                 if self.power.state == "stopping":
@@ -807,6 +821,11 @@ class ColabController:
                     raise RuntimeError(f"{stage_label} 报错: {ename}: {evalue}")
                 elif mtype == "status" and content.get("execution_state") == "idle":
                     break
+        finally:
+            try:
+                await ws.close()
+            except Exception:
+                pass
         return "\n".join(output_tail[-12:])
 
     async def _keepalive_loop(self, purl: str, ptok: str, kernel_id: str) -> None:
