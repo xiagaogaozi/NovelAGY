@@ -1367,17 +1367,22 @@ def create_tts_studio_app(colab_ctrl: ColabController, user_store: StudioUserSto
         if ssec:
             headers["X-Sync-Secret"] = ssec
         payload = {"keys": _serialize_sync_keys(items), "allow_empty": allow_empty}
-        try:
-            async with httpx.AsyncClient(
-                timeout=httpx.Timeout(connect=3.0, read=5.0, write=5.0, pool=3.0),
-                limits=httpx.Limits(max_keepalive_connections=0),
-            ) as client:
-                r = await client.post(f"{base}/v1/admin/keys/sync", headers=headers, json=payload)
-                if r.status_code == 200:
-                    return True
-                print(f"[TTSPortal] Key push returned HTTP {r.status_code} (will rely on Colab periodic pull)", flush=True)
-        except Exception as exc:
-            print(f"[TTSPortal] Key push skipped/failed (Colab may be offline): {exc}", flush=True)
+        for attempt in range(2):
+            try:
+                async with httpx.AsyncClient(
+                    timeout=httpx.Timeout(connect=5.0, read=5.0, write=5.0, pool=5.0),
+                    limits=httpx.Limits(max_keepalive_connections=0),
+                ) as client:
+                    r = await client.post(f"{base}/v1/admin/keys/sync", headers=headers, json=payload)
+                    if r.status_code == 200:
+                        return True
+                    print(f"[TTSPortal] Key push returned HTTP {r.status_code} (will rely on Colab periodic pull)", flush=True)
+                    return False
+            except Exception as exc:
+                if attempt == 0:
+                    await asyncio.sleep(0.3)
+                    continue
+                print(f"[TTSPortal] Key push skipped/failed (Colab may be offline): {type(exc).__name__}: {exc}", flush=True)
         return False
 
     async def _upstream_admin_call(method: str, path: str, json_body: dict[str, Any] | None = None, timeout: float = 30.0) -> httpx.Response | None:
