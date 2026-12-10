@@ -2,7 +2,7 @@
   "name": "NovelAGY Official Source",
   "subtitle": "Antigravity 手机伴侣 · 小说创作 / 有声听书 / IGS Galgame 模式",
   "description": "NovelAGY 官方自动更新软件源，支持 Feather、SideStore、AltStore、ESign 手机端一键覆盖升级。",
-  "iconURL": "https://raw.githubusercontent.com/xiagaogaozi/NovelAGY/main/assets/app-icon.png?v=1.3.2",
+  "iconURL": "https://raw.githubusercontent.com/xiagaogaozi/NovelAGY/main/assets/app-icon.png?v=1.3.3",
   "website": "https://github.com/xiagaogaozi/NovelAGY",
   "tintColor": "#3B82F6",
   "featuredApps": [
@@ -15,11 +15,20 @@
       "developerName": "xiagaogaozi",
       "subtitle": "Antigravity 远程小说创作、听书与 IGS 舞台伴侣",
       "localizedDescription": "NovelAGY 是 Antigravity 的 iOS 伴侣客户端，支持远程控制本机/VPS Antigravity 创作小说、本地 TXT/EPUB 导入与仿真翻页阅读、在线/离线 AI 语音朗读，以及原版 Immersive Galgame System（IGS）沉浸式舞台模式。",
-      "iconURL": "https://raw.githubusercontent.com/xiagaogaozi/NovelAGY/main/assets/app-icon.png?v=1.3.2",
+      "iconURL": "https://raw.githubusercontent.com/xiagaogaozi/NovelAGY/main/assets/app-icon.png?v=1.3.3",
       "tintColor": "#3B82F6",
       "category": "books",
       "screenshots": [],
       "versions": [
+        {
+          "version": "1.3.3",
+          "buildVersion": "1",
+          "date": "2026-12-10T14:00:23Z",
+          "localizedDescription": "fix(tts): pause and skip punctuation-only paragraphs instead of sending to TTS",
+          "downloadURL": "https://github.com/xiagaogaozi/NovelAGY/releases/download/v1.3.3/NovelAGY-unsigned.ipa",
+          "size": 4590996,
+          "minOSVersion": "16.0"
+        },
         {
           "version": "1.3.2",
           "buildVersion": "1",
@@ -57,11 +66,11 @@
           "NSLocationAlwaysAndWhenInUseUsageDescription": "可选防杀后台保活，用于在锁屏与后台同步写作进度"
         }
       },
-      "version": "1.3.2",
-      "versionDate": "2026-12-10T11:06:46Z",
-      "versionDescription": "feat: custom app icon, app/server version display, remote server self-update, and permanent QR/token persistence (v1.3.2)",
-      "downloadURL": "https://github.com/xiagaogaozi/NovelAGY/releases/download/v1.3.2/NovelAGY-unsigned.ipa",
-      "size": 4400453
+      "version": "1.3.3",
+      "versionDate": "2026-12-10T14:00:23Z",
+      "versionDescription": "fix(tts): pause and skip punctuation-only paragraphs instead of sending to TTS",
+      "downloadURL": "https://github.com/xiagaogaozi/NovelAGY/releases/download/v1.3.3/NovelAGY-unsigned.ipa",
+      "size": 4590996
     }
   ],
   "news": [],
