@@ -99,17 +99,20 @@ class IGSUpdater:
                     if rc != 0:
                         raise RuntimeError(f"克隆作者 IGS 仓库失败：{out[-300:]}")
                     rc2, out2 = await self._run_git(
-                        ["sparse-checkout", "set", "--no-cone", "/app/dist/"],
+                        ["sparse-checkout", "set", "--no-cone", "/app/dist/", "!/app/dist/igs.bundle.debug.js"],
                         cwd=self.repo_cache_dir,
-                        timeout=300.0,
+                        timeout=600.0,
                     )
                     if rc2 != 0:
                         raise RuntimeError(f"设置 sparse-checkout 失败：{out2[-300:]}")
                 else:
+                    # 清理上次异常中断可能残留的 git 锁文件
+                    for lock_rel in (".git/index.lock", ".git/info/sparse-checkout.lock", ".git/shallow.lock"):
+                        (self.repo_cache_dir / lock_rel).unlink(missing_ok=True)
                     rc_f, out_f = await self._run_git(
                         ["fetch", "--depth", "1", "origin", clean_ref],
                         cwd=self.repo_cache_dir,
-                        timeout=240.0,
+                        timeout=300.0,
                     )
                     if rc_f != 0:
                         raise RuntimeError(f"拉取作者更新失败：{out_f[-300:]}")
