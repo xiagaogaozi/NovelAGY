@@ -659,9 +659,19 @@ def test_tts_studio_web_auth_isolation_and_delete_excerpt(tmp_path: Path) -> Non
     assert "saved_voices_count" in body
     assert client.get("/studio-api/voices", headers=hdrs).status_code == 200
 
-    # 4. 严格隔离管理接口、关机接口与小说主服务接口
+    # 4. 严格隔离高危宿主机运维与小说主服务接口（同时放开 /admin、/v1/auth/me、/v1/admin/keys 等业务路由到上游）
     assert client.post("/v1/admin/shutdown", headers=hdrs).status_code == 403
-    assert client.get("/admin", headers=hdrs).status_code == 403
+    assert client.post("/v1/admin/reload-server", headers=hdrs).status_code == 403
+    assert client.get("/v1/admin/logs", headers=hdrs).status_code == 403
+    assert client.post("/v1/admin/config", headers=hdrs).status_code == 403
+    assert client.post("/v1/admin/queue/clear", headers=hdrs).status_code == 403
+    assert client.post("/v1/admin/cache/clear", headers=hdrs).status_code == 403
+    assert client.get("/v1/admin/status", headers=hdrs).status_code == 403
+    # 业务路由在 Colab 未连上时应由反代返回 503（而非 403 禁用）
+    assert client.get("/admin").status_code == 503
+    assert client.get("/v1/auth/me", headers=hdrs).status_code == 503
+    assert client.get("/v1/admin/keys", headers=hdrs).status_code == 503
+    assert client.get("/v1/voices/library", headers=hdrs).status_code == 503
     assert client.post("/api/colab/start", headers=hdrs).status_code == 404
     assert client.get("/api/projects", headers=hdrs).status_code == 404
 

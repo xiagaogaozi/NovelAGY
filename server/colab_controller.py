@@ -5,11 +5,13 @@ from __future__ import annotations
 import asyncio
 import base64
 import hashlib
+import io
 import json
 import os
 import re
 import shutil
 import subprocess
+import tarfile
 import tempfile
 import time
 import uuid
@@ -75,6 +77,7 @@ class ColabController:
         self._op_lock = asyncio.Lock()
         self._start_task: asyncio.Task[Any] | None = None
         self._keepalive_task: asyncio.Task[Any] | None = None
+        self._backup_task: asyncio.Task[Any] | None = None
         self._active_endpoint: str = ""
         self._active_kernel_id: str = ""
         self._proxy_url: str = ""
@@ -616,10 +619,28 @@ class ColabController:
         return unassigned
 
     async def _upload_drama3_assets(self, purl: str, phdrs: dict[str, str], assets_dir: Path) -> None:
-        """通过 Jupyter Contents API 将私有配置、SSH 隧道密钥与自定义音色上传至 Colab /content/ 目录。"""
+        """通过 Jupyter Contents API 将私有配置、SSH 隧道密钥、多 Key 配置与三层音色库分片打包上传至 Colab /content/。"""
         # 关闭 keep-alive 复用连接，彻底杜绝透明代理环境下半关闭 CLOSE-WAIT 导致上传永久卡死
-        upload_timeout = httpx.Timeout(connect=15.0, read=45.0, write=45.0, pool=15.0)
+        upload_timeout = httpx.Timeout(connect=15.0, read=60.0, write=60.0, pool=15.0)
         upload_limits = httpx.Limits(max_keepalive_connections=0, max_connections=4)
+
+        # 将除 .ipynb / drama3_config.json 外的全部文件与协作子目录打包为 tar.gz，并按 3MB 分片上传（兼容 42+ 音色）
+        buf = io.BytesIO()
+        with tarfile.open(fileobj=buf, mode="w:gz", compresslevel=4) as tf:
+            for root, _dirs, files in os.walk(assets_dir):
+                rel_root = Path(root).relative_to(assets_dir)
+                if any(part.startswith(".") for part in rel_root.parts):
+                    continue
+                for fname in sorted(files):
+                    fp = Path(root) / fname
+                    rel_fp = fp.relative_to(assets_dir)
+                    if rel_root == Path(".") and (fp.suffix.lower() == ".ipynb" or fname == "drama3_config.json"):
+                        continue
+                    tf.add(fp, arcname=rel_fp.as_posix())
+        bundle_bytes = buf.getvalue()
+        chunk_size = 3 * 1024 * 1024
+        chunks = [bundle_bytes[i : i + chunk_size] for i in range(0, len(bundle_bytes), chunk_size)] or [b""]
+
         async with httpx.AsyncClient(timeout=upload_timeout, limits=upload_limits) as client:
             prefix = ""
             try:
@@ -632,12 +653,7 @@ class ColabController:
                 pass
 
             await client.put(f"{purl}/api/contents/{prefix}drama3_voices", headers=phdrs, json={"type": "directory"})
-
-            files_to_upload = [
-                fp for fp in sorted(assets_dir.iterdir())
-                if fp.is_file() and fp.suffix.lower() != ".ipynb" and fp.name != "drama3_config.json"
-            ]
-            total_files = len(files_to_upload) + 1
+            total_steps = len(chunks) + 1
 
             async def _put_file_with_retry(rel_path: str, payload_bytes: bytes, label: str, idx: int) -> None:
                 b64 = base64.b64encode(payload_bytes).decode("ascii")
@@ -645,7 +661,7 @@ class ColabController:
                 for attempt in range(1, 4):
                     self._set_power(
                         "starting",
-                        f"[1/4] 正在同步 {label} ({idx}/{total_files})" + (f" [重试 {attempt}/3]" if attempt > 1 else "") + "...",
+                        f"[1/4] 正在同步 {label} ({idx}/{total_steps})" + (f" [重试 {attempt}/3]" if attempt > 1 else "") + "...",
                     )
                     try:
                         resp = await client.put(
@@ -661,8 +677,9 @@ class ColabController:
                     await asyncio.sleep(1.5 * attempt)
                 raise RuntimeError(f"上传资产 {label} 失败（已重试 3 次）: {last_exc}")
 
-            for i, fp in enumerate(files_to_upload, start=1):
-                await _put_file_with_retry(f"drama3_voices/{fp.name}", fp.read_bytes(), fp.name, i)
+            for i, chunk in enumerate(chunks, start=1):
+                part_name = f"drama3_assets_bundle.tar.gz.part{i - 1:03d}"
+                await _put_file_with_retry(part_name, chunk, f"音色资产分片 {i}/{len(chunks)}", i)
 
             # 生成并上传 /content/drama3_runtime_cfg.json（免 Drive 弹窗模式，本地盘运行）
             cfg = json.loads((assets_dir / "drama3_config.json").read_text(encoding="utf-8"))
@@ -676,7 +693,7 @@ class ColabController:
             else:
                 runtime_cfg["resolved_tunnel"] = runtime_cfg.get("tunnel_mode")
             cfg_bytes = json.dumps(runtime_cfg, ensure_ascii=False, indent=2).encode("utf-8")
-            await _put_file_with_retry("drama3_runtime_cfg.json", cfg_bytes, "drama3_runtime_cfg.json", total_files)
+            await _put_file_with_retry("drama3_runtime_cfg.json", cfg_bytes, "drama3_runtime_cfg.json", total_steps)
 
     async def _run_jupyter_cell(
         self,
@@ -836,14 +853,34 @@ class ColabController:
                 raise RuntimeError("Drama3 笔记本代码单元数量不足")
 
             prep_code = (
-                "import os, shutil, subprocess\n"
-                "for cand in ('/drama3_voices', os.path.join(os.getcwd(), 'drama3_voices')):\n"
-                "    if cand != '/content/drama3_voices' and os.path.isdir(cand) and not os.path.exists('/content/drama3_voices/id_ed25519'):\n"
-                "        shutil.copytree(cand, '/content/drama3_voices', dirs_exist_ok=True)\n"
+                "import glob, os, shutil, subprocess, tarfile\n"
+                "os.makedirs('/content/drama3_voices', exist_ok=True)\n"
+                "for sub in ('drama3_fast', 'private_voices', 'pending_voices', 'public_hub'):\n"
+                "    os.makedirs(os.path.join('/content/drama3_voices', sub), exist_ok=True)\n"
+                "for base_dir in ('/content', '/', os.getcwd()):\n"
+                "    parts = sorted(glob.glob(os.path.join(base_dir, 'drama3_assets_bundle.tar.gz.part*')))\n"
+                "    if parts:\n"
+                "        bundle = '/tmp/drama3_assets_bundle.tar.gz'\n"
+                "        with open(bundle, 'wb') as out_f:\n"
+                "            for pt in parts:\n"
+                "                with open(pt, 'rb') as in_f:\n"
+                "                    shutil.copyfileobj(in_f, out_f)\n"
+                "                try:\n"
+                "                    os.remove(pt)\n"
+                "                except Exception:\n"
+                "                    pass\n"
+                "        with tarfile.open(bundle, 'r:gz') as tf:\n"
+                "            tf.extractall('/content/drama3_voices')\n"
+                "        try:\n"
+                "            os.remove(bundle)\n"
+                "        except Exception:\n"
+                "            pass\n"
+                "        break\n"
                 "for cand in ('/drama3_runtime_cfg.json', os.path.join(os.getcwd(), 'drama3_runtime_cfg.json')):\n"
                 "    if cand != '/content/drama3_runtime_cfg.json' and os.path.isfile(cand) and not os.path.isfile('/content/drama3_runtime_cfg.json'):\n"
                 "        shutil.copy2(cand, '/content/drama3_runtime_cfg.json')\n"
-                "os.chmod('/content/drama3_voices/id_ed25519', 0o600)\n"
+                "if os.path.isfile('/content/drama3_voices/id_ed25519'):\n"
+                "    os.chmod('/content/drama3_voices/id_ed25519', 0o600)\n"
                 "print('GPU:', subprocess.check_output(['nvidia-smi','--query-gpu=name,memory.total','--format=csv,noheader'], text=True).strip())\n"
             )
             await self._run_jupyter_cell(purl, ptok, kernel_id, prep_code, "[1/4] 校验 L4 硬件", timeout_sec=60.0)
@@ -1492,3 +1529,76 @@ class ColabController:
             "hot_reloaded": hot_reloaded,
             "voices": self.list_custom_voices(),
         }
+
+    def schedule_backup_from_colab(self) -> None:
+        """异步防抖回写：将 Colab 内修改的 api_keys.json 与三层声音库持久化回沙盒，避免重启丢失。"""
+        if self._backup_task and not self._backup_task.done():
+            return
+        self._backup_task = asyncio.create_task(self.backup_voice_state_from_colab())
+
+    async def backup_voice_state_from_colab(self) -> bool:
+        """从在线 Colab 反向拉取 api_keys.json / voices_meta.json 与协作声音目录到沙盒持久化目录。"""
+        proxy = await self._find_active_proxy()
+        if proxy is None:
+            return False
+        purl, ptok = proxy
+        phdrs = {"X-Colab-Runtime-Proxy-Token": ptok, "X-Colab-Client-Agent": "vscode"}
+        assets_dir = self._assets_dir()
+        assets_dir.mkdir(parents=True, exist_ok=True)
+        try:
+            async with httpx.AsyncClient(
+                timeout=httpx.Timeout(connect=15.0, read=45.0, write=30.0, pool=15.0),
+                limits=httpx.Limits(max_keepalive_connections=0, max_connections=4),
+            ) as client:
+                prefix = ""
+                r_root = await client.get(f"{purl}/api/contents", headers=phdrs)
+                if r_root.status_code == 200:
+                    names = {item.get("name") for item in (r_root.json().get("content") or []) if isinstance(item, dict)}
+                    if "content" in names:
+                        prefix = "content/"
+
+                async def _download_file(remote_rel: str, local_dst: Path) -> None:
+                    r = await client.get(f"{purl}/api/contents/{prefix}drama3_voices/{remote_rel}", headers=phdrs)
+                    if r.status_code != 200:
+                        return
+                    obj = r.json()
+                    content = obj.get("content")
+                    fmt = obj.get("format")
+                    if content is None:
+                        return
+                    local_dst.parent.mkdir(parents=True, exist_ok=True)
+                    if fmt == "base64":
+                        local_dst.write_bytes(base64.b64decode(content))
+                    elif isinstance(content, str):
+                        local_dst.write_text(content, encoding="utf-8")
+
+                for top_file in ("api_keys.json", "voices_meta.json"):
+                    await _download_file(top_file, assets_dir / top_file)
+
+                for sub in ("private_voices", "pending_voices", "drama3_fast", "public_hub"):
+                    r_dir = await client.get(f"{purl}/api/contents/{prefix}drama3_voices/{sub}", headers=phdrs)
+                    if r_dir.status_code != 200:
+                        continue
+                    items = r_dir.json().get("content") or []
+                    local_sub = assets_dir / sub
+                    local_sub.mkdir(parents=True, exist_ok=True)
+                    remote_names: set[str] = set()
+                    for item in items:
+                        if not isinstance(item, dict) or item.get("type") != "file":
+                            continue
+                        fname = str(item.get("name") or "")
+                        if not fname:
+                            continue
+                        remote_names.add(fname)
+                        dst = local_sub / fname
+                        remote_size = item.get("size")
+                        if dst.is_file() and isinstance(remote_size, int) and dst.stat().st_size == remote_size:
+                            continue
+                        await _download_file(f"{sub}/{fname}", dst)
+                    if sub in ("private_voices", "pending_voices"):
+                        for local_fp in list(local_sub.iterdir()):
+                            if local_fp.is_file() and local_fp.name not in remote_names:
+                                local_fp.unlink(missing_ok=True)
+            return True
+        except Exception:
+            return False

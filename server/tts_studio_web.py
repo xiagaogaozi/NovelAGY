@@ -10,6 +10,7 @@
 """
 from __future__ import annotations
 
+import asyncio
 import hmac
 from typing import Any
 
@@ -231,6 +232,7 @@ STUDIO_HTML = """<!DOCTYPE html>
       </div>
     </div>
     <div class="row">
+      <a class="btn btn-ghost" href="/admin" style="text-decoration:none;">多 Key / 声音库后台</a>
       <button class="btn btn-ghost" type="button" onclick="refreshAll()">刷新状态</button>
       <button class="btn btn-ghost" type="button" onclick="logout()">锁定退出</button>
     </div>
@@ -736,15 +738,26 @@ def create_tts_studio_app(colab_ctrl: ColabController) -> FastAPI:
             raise HTTPException(status_code=r.status_code, detail=r.text[:240])
         return Response(content=r.content, media_type=r.headers.get("content-type", "audio/mpeg"))
 
-    # 明确拦截 Drama 3 管理端与关机接口，公网域名绝不暴露控制权限
-    @studio.api_route("/admin", methods=["GET", "POST", "PUT", "DELETE", "PATCH"])
-    @studio.api_route("/admin/{rest:path}", methods=["GET", "POST", "PUT", "DELETE", "PATCH"])
-    @studio.api_route("/v1/admin/{rest:path}", methods=["GET", "POST", "PUT", "DELETE", "PATCH"])
-    async def block_admin_routes(rest: str = "") -> JSONResponse:
-        del rest
-        return JSONResponse(status_code=403, content={"detail": "管理与开关机接口已禁用"})
+    # 明确拦截高危宿主机运维与关机接口，公网域名永远返回 403
+    @studio.api_route("/v1/admin/reload-server", methods=["GET", "POST", "PUT", "DELETE", "PATCH"])
+    @studio.api_route("/v1/admin/logs", methods=["GET", "POST", "PUT", "DELETE", "PATCH"])
+    @studio.api_route("/v1/admin/config", methods=["GET", "POST", "PUT", "DELETE", "PATCH"])
+    @studio.api_route("/v1/admin/queue/clear", methods=["GET", "POST", "PUT", "DELETE", "PATCH"])
+    @studio.api_route("/v1/admin/cache/clear", methods=["GET", "POST", "PUT", "DELETE", "PATCH"])
+    @studio.api_route("/v1/admin/cache/warmup", methods=["GET", "POST", "PUT", "DELETE", "PATCH"])
+    @studio.api_route("/v1/admin/status", methods=["GET", "POST", "PUT", "DELETE", "PATCH"])
+    @studio.api_route("/v1/admin/shutdown", methods=["GET", "POST", "PUT", "DELETE", "PATCH"])
+    @studio.api_route("/v1/admin/voices/reload", methods=["GET", "POST", "PUT", "DELETE", "PATCH"])
+    async def block_high_risk_admin_routes() -> JSONResponse:
+        return JSONResponse(status_code=403, content={"detail": "高危宿主机运维与关机接口已禁用"})
 
-    async def _proxy_to_drama3(request: Request, upstream_path: str) -> Response:
+    async def _proxy_to_drama3(
+        request: Request,
+        upstream_path: str,
+        *,
+        trigger_backup_on_success: bool = False,
+        read_timeout: float = 120.0,
+    ) -> Response:
         """白名单透明反代至沙盒内网 Drama 3（127.0.0.1:18090），强制剥离全部访客 IP 请求头。"""
         base = colab_ctrl.tts_base_url
         if not base:
@@ -759,7 +772,7 @@ def create_tts_studio_app(colab_ctrl: ColabController) -> FastAPI:
         body = await request.body()
         try:
             async with httpx.AsyncClient(
-                timeout=httpx.Timeout(connect=10.0, read=120.0, write=30.0, pool=10.0),
+                timeout=httpx.Timeout(connect=10.0, read=read_timeout, write=60.0, pool=10.0),
                 limits=httpx.Limits(max_keepalive_connections=0),
             ) as client:
                 upstream = await client.request(
@@ -774,6 +787,10 @@ def create_tts_studio_app(colab_ctrl: ColabController) -> FastAPI:
                 content={"detail": "Colab TTS 当前未开机，请稍后再试"},
             )
 
+        if trigger_backup_on_success and 200 <= upstream.status_code < 300:
+            if hasattr(colab_ctrl, "schedule_backup_from_colab"):
+                colab_ctrl.schedule_backup_from_colab()
+
         resp_headers = {
             k: v for k, v in upstream.headers.items() if k.lower() not in _STRIP_RESPONSE_HEADERS
         }
@@ -782,6 +799,69 @@ def create_tts_studio_app(colab_ctrl: ColabController) -> FastAPI:
             status_code=upstream.status_code,
             headers=resp_headers,
             media_type=upstream.headers.get("content-type"),
+        )
+
+    # 放开 /admin 控制台网页（内部前端已适配 403 隐藏监控与日志页）
+    @studio.get("/admin")
+    @studio.get("/admin/")
+    async def proxy_admin_console(request: Request) -> Response:
+        return await _proxy_to_drama3(request, request.url.path)
+
+    # 放开多用户 API Key 管理与角色自检接口
+    @studio.get("/v1/auth/me")
+    @studio.api_route("/v1/admin/keys", methods=["GET", "POST"])
+    async def proxy_auth_and_keys(request: Request) -> Response:
+        return await _proxy_to_drama3(
+            request,
+            request.url.path,
+            trigger_backup_on_success=(request.method != "GET"),
+        )
+
+    @studio.api_route("/v1/admin/keys/{key_id}", methods=["PATCH", "DELETE"])
+    async def proxy_key_item(request: Request, key_id: str) -> Response:
+        del key_id
+        return await _proxy_to_drama3(request, request.url.path, trigger_backup_on_success=True)
+
+    # 放开三层声音库与纯内存克隆业务接口（仅限 voice_dir 数据目录读写）
+    @studio.get("/v1/voices/library")
+    @studio.get("/v1/admin/voices/temp")
+    async def proxy_voice_library_read(request: Request) -> Response:
+        return await _proxy_to_drama3(request, request.url.path)
+
+    @studio.post("/v1/voices/private")
+    @studio.post("/v1/voices/submit-public")
+    @studio.post("/v1/voices/sync-public")
+    async def proxy_voice_library_write(request: Request) -> Response:
+        return await _proxy_to_drama3(
+            request,
+            request.url.path,
+            trigger_backup_on_success=True,
+            read_timeout=240.0,
+        )
+
+    @studio.delete("/v1/voices/private/{voice_id}")
+    async def proxy_voice_private_delete(request: Request, voice_id: str) -> Response:
+        del voice_id
+        return await _proxy_to_drama3(request, request.url.path, trigger_backup_on_success=True)
+
+    @studio.post("/v1/admin/voices/clone-temp")
+    async def proxy_voice_temp_clone(request: Request) -> Response:
+        return await _proxy_to_drama3(request, request.url.path, read_timeout=180.0)
+
+    @studio.delete("/v1/admin/voices/temp/{voice_id}")
+    async def proxy_voice_temp_delete(request: Request, voice_id: str) -> Response:
+        del voice_id
+        return await _proxy_to_drama3(request, request.url.path)
+
+    @studio.post("/v1/admin/voices/pending/{voice_id}/approve")
+    @studio.delete("/v1/admin/voices/pending/{voice_id}")
+    async def proxy_voice_pending_review(request: Request, voice_id: str) -> Response:
+        del voice_id
+        return await _proxy_to_drama3(
+            request,
+            request.url.path,
+            trigger_backup_on_success=True,
+            read_timeout=180.0,
         )
 
     # 推理接口白名单反代（兼容 Fish Studio / OpenAI / 酒馆 / NovelAGY App 自建接口）
