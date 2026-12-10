@@ -18,7 +18,7 @@
   let currentModel = String(cfg.model || '');
 
   // 1. 透明改写相对路径请求（兼容 /novelagy 反向代理前缀与鉴权头）
-  const REWRITE_PREFIXES = ['/api/', '/user/', '/proxy/', '/igs-dist/', '/igs-host/'];
+  const REWRITE_PREFIXES = ['/api/', '/user/', '/proxy/', '/igs-dist/', '/igs-host/', '/characters/'];
   function rewriteUrl(rawUrl) {
     if (typeof rawUrl !== 'string') return rawUrl;
     if (BASE && REWRITE_PREFIXES.some((p) => rawUrl.startsWith(p))) {

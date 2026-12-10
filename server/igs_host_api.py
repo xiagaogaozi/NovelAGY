@@ -602,6 +602,22 @@ html, body {{ margin:0; padding:0; width:100%; height:100%; background:#0f0f11; 
             raise HTTPException(status_code=404, detail="图片不存在")
         return FileResponse(str(fp), headers={"Cache-Control": "public, max-age=86400"})
 
+    _TRANSPARENT_1X1_PNG = base64.b64decode(
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII="
+    )
+
+    @app.get("/characters/{avatar_name}", dependencies=[Depends(verify_igs_auth)])
+    async def st_compat_character_avatar(avatar_name: str) -> Response:
+        """兼容 SillyTavern /characters/<session>.png 角色头像加载。"""
+        sid = Path(avatar_name).stem
+        try:
+            avatar_path = igs_store.session_dir(sid) / "media" / "avatar.png"
+            if avatar_path.is_file():
+                return FileResponse(str(avatar_path), media_type="image/png", headers={"Cache-Control": "public, max-age=3600"})
+        except IGSStoreError:
+            pass
+        return Response(content=_TRANSPARENT_1X1_PNG, media_type="image/png", headers={"Cache-Control": "public, max-age=300"})
+
     @app.api_route("/proxy/{target_url:path}", methods=["GET", "POST", "PUT", "DELETE", "PATCH"], dependencies=[Depends(verify_igs_auth)])
     async def st_compat_cors_proxy(request: Request, target_url: str) -> Response:
         """兼容 IGS tavern-cors-proxy.js：安全代理外部生图/TTS/备用模型请求，规避 WKWebView 跨域限制。"""

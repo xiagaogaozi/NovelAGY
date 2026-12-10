@@ -173,3 +173,12 @@ def test_igs_store_isolation_dual_view_and_png_import(tmp_path: Path) -> None:
     )
     assert gen.status_code == 200
     assert "text_delta" in gen.text and "铃音" in gen.text
+
+    # 9. 内部目录过滤（如 _repo_sparse）与角色头像路由兼容
+    (igs_root / "_repo_sparse").mkdir(parents=True, exist_ok=True)
+    listed_ids = [item["id"] for item in client.get("/api/igs/sessions", headers=hdrs).json()["sessions"]]
+    assert "_repo_sparse" not in listed_ids
+    av_resp = client.get(f"/characters/{imp_data['session']['id']}.png", headers=hdrs)
+    assert av_resp.status_code == 200 and av_resp.headers["content-type"].startswith("image/png")
+    fallback_av = client.get(f"/characters/{sid}.png", headers=hdrs)
+    assert fallback_av.status_code == 200 and fallback_av.headers["content-type"].startswith("image/png")

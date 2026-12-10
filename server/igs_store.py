@@ -161,7 +161,7 @@ class IGSStore:
 
     def _safe_session_dir(self, session_id: str, must_exist: bool = True) -> Path:
         sid = (session_id or "").strip()
-        if not sid or sid in _RESERVED_NAMES or "/" in sid or "\\" in sid or ".." in sid:
+        if not sid or sid.startswith(".") or sid.startswith("_") or sid in _RESERVED_NAMES or "/" in sid or "\\" in sid or ".." in sid:
             raise IGSStoreError("非法的 IGS 存档名")
         target = (self.root / sid).resolve()
         if target.parent != self.root:
@@ -192,7 +192,7 @@ class IGSStore:
         for entry in self.root.iterdir():
             if not entry.is_dir():
                 continue
-            if entry.name.startswith(".") or entry.name in _RESERVED_NAMES:
+            if entry.name.startswith(".") or entry.name.startswith("_") or entry.name in _RESERVED_NAMES:
                 continue
             try:
                 results.append(self._summarize_session(entry))
