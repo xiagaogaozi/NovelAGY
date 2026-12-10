@@ -750,7 +750,7 @@ struct AudiobookColabConsoleView: View {
             .buttonStyle(.plain)
             .disabled(pickedVoiceURL == nil || cloneVoiceId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || isCloningVoice)
 
-            // 3. 已永久保存的沙盒全量音色列表（支持搜索 / 试听 / 选用 / 删除）
+            // 3. 已永久保存的沙盒全量音色列表（最大 5 块高度 + 滚动条，独立视图防点击选用回顶）
             let filteredVoices: [CustomVoiceItem] = {
                 let q = voiceSearchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
                 guard !q.isEmpty else { return customVoices }
@@ -763,11 +763,19 @@ struct AudiobookColabConsoleView: View {
 
             if !customVoices.isEmpty {
                 VStack(alignment: .leading, spacing: 8) {
-                    Text("沙盒已保存音色（共 \(customVoices.count) 个 · 点击可试听原声）")
-                        .font(.caption2)
-                        .foregroundColor(p.textSecondary)
+                    HStack {
+                        Text("沙盒已保存音色（共 \(customVoices.count) 个 · 点击可试听原声）")
+                            .font(.caption2)
+                            .foregroundColor(p.textSecondary)
+                        Spacer()
+                        if filteredVoices.count > 5 {
+                            Text("上下滑动查看更多")
+                                .font(.system(size: 10))
+                                .foregroundColor(p.textSecondary.opacity(0.8))
+                        }
+                    }
 
-                    if customVoices.count > 6 {
+                    if customVoices.count > 5 {
                         HStack(spacing: 6) {
                             Image(systemName: "magnifyingglass")
                                 .font(.caption2)
@@ -790,87 +798,24 @@ struct AudiobookColabConsoleView: View {
                         .clipShape(RoundedRectangle(cornerRadius: 8))
                     }
 
-                    ForEach(filteredVoices) { v in
-                        let sampleTag = "remote:\(v.voiceId)"
-                        let isThisPlaying = (samplePlayer.activeTag == sampleTag && samplePlayer.isPlaying)
-                        HStack(spacing: 10) {
-                            Button {
-                                togglePlayRemoteVoice(v.voiceId)
-                            } label: {
-                                if loadingSampleVoiceId == v.voiceId {
-                                    ProgressView().scaleEffect(0.7).frame(width: 28, height: 28)
-                                } else {
-                                    Image(systemName: isThisPlaying ? "pause.circle.fill" : "play.circle.fill")
-                                        .font(.title3)
-                                        .foregroundColor(p.accent)
-                                        .frame(width: 28, height: 28)
-                                }
-                            }
-                            .buttonStyle(.plain)
-
-                            VStack(alignment: .leading, spacing: 2) {
-                                HStack(spacing: 6) {
-                                    Text(v.effectiveDisplayName)
-                                        .font(.caption.weight(.semibold))
-                                        .foregroundColor(p.textPrimary)
-                                        .lineLimit(1)
-                                    Text(v.sourceLabel)
-                                        .font(.system(size: 10, weight: .medium))
-                                        .foregroundColor(p.accent)
-                                        .padding(.horizontal, 5)
-                                        .padding(.vertical, 1)
-                                        .background(p.accent.opacity(0.14))
-                                        .clipShape(Capsule())
-                                    Text(String(format: "%.1fs", v.durationSec))
-                                        .font(.caption2.monospacedDigit())
-                                        .foregroundColor(p.textSecondary)
-                                }
-                                if v.effectiveDisplayName != v.voiceId {
-                                    Text(v.voiceId)
-                                        .font(.caption2.monospaced())
-                                        .foregroundColor(p.textSecondary)
-                                        .lineLimit(1)
-                                }
-                                if !v.transcript.isEmpty {
-                                    Text(v.transcript)
-                                        .font(.caption2)
-                                        .foregroundColor(p.textSecondary)
-                                        .lineLimit(1)
-                                }
-                            }
-
-                            Spacer()
-
-                            Button {
-                                selectedVoice = v.voiceId
-                                voiceStudioFeedback = "已选择音色「\(v.voiceId)」用于配音"
-                                isVoiceStudioError = false
-                            } label: {
-                                Text(selectedVoice == v.voiceId ? "已选" : "选用")
-                                    .font(.caption2.weight(.semibold))
-                                    .foregroundColor(selectedVoice == v.voiceId ? .white : p.accent)
-                                    .padding(.horizontal, 9)
-                                    .padding(.vertical, 5)
-                                    .background(selectedVoice == v.voiceId ? p.accent : p.accent.opacity(0.14))
-                                    .clipShape(Capsule())
-                            }
-                            .buttonStyle(.plain)
-
-                            Button {
-                                deleteCustomVoiceItem(v.voiceId)
-                            } label: {
-                                Image(systemName: "trash")
-                                    .font(.caption)
-                                    .foregroundColor(p.danger.opacity(0.85))
-                                    .padding(6)
-                            }
-                            .buttonStyle(.plain)
+                    SandboxVoiceListScrollBox(
+                        voices: filteredVoices,
+                        selectedVoice: selectedVoice,
+                        activeSampleTag: samplePlayer.activeTag,
+                        isSamplePlaying: samplePlayer.isPlaying,
+                        loadingSampleVoiceId: loadingSampleVoiceId,
+                        palette: p,
+                        onPlayToggle: { vid in
+                            togglePlayRemoteVoice(vid)
+                        },
+                        onSelect: { vid in
+                            // 直接更新选中态，不增删上方兄弟节点，杜绝触发外层/内层 ScrollView 重排回顶
+                            selectedVoice = vid
+                        },
+                        onDelete: { vid in
+                            deleteCustomVoiceItem(vid)
                         }
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 8)
-                        .background(p.bgElevated)
-                        .clipShape(RoundedRectangle(cornerRadius: 9))
-                    }
+                    )
                 }
             }
         }
@@ -1387,5 +1332,151 @@ struct AudiobookColabConsoleView: View {
                 isVoiceStudioError = true
             }
         }
+    }
+}
+
+/// 独立封装的沙盒音色滚动容器：最大高度精确锁定为 5 个列表块高度，超出显示滚动条，
+/// 并保持 UIScrollView 身份稳定，彻底避免点击「选用」或试听时列表跳回顶部。
+private struct SandboxVoiceListScrollBox: View {
+    let voices: [CustomVoiceItem]
+    let selectedVoice: String
+    let activeSampleTag: String?
+    let isSamplePlaying: Bool
+    let loadingSampleVoiceId: String?
+    let palette: AntigravityPalette
+    let onPlayToggle: (String) -> Void
+    let onSelect: (String) -> Void
+    let onDelete: (String) -> Void
+
+    private static let rowHeight: CGFloat = 62
+    private static let rowSpacing: CGFloat = 6
+    private static let maxVisibleRows: Int = 5
+
+    private var containerHeight: CGFloat {
+        let visibleCount = min(max(1, voices.count), Self.maxVisibleRows)
+        return CGFloat(visibleCount) * Self.rowHeight + CGFloat(max(0, visibleCount - 1)) * Self.rowSpacing
+    }
+
+    var body: some View {
+        if voices.isEmpty {
+            Text("未找到匹配的沙盒音色")
+                .font(.caption)
+                .foregroundColor(palette.textSecondary)
+                .frame(maxWidth: .infinity, minHeight: 48)
+                .background(palette.bgElevated)
+                .clipShape(RoundedRectangle(cornerRadius: 9))
+        } else {
+            ScrollView(.vertical, showsIndicators: true) {
+                LazyVStack(spacing: Self.rowSpacing) {
+                    ForEach(voices) { v in
+                        SandboxVoiceRowView(
+                            voice: v,
+                            isSelected: selectedVoice == v.voiceId,
+                            isPlaying: activeSampleTag == "remote:\(v.voiceId)" && isSamplePlaying,
+                            isLoading: loadingSampleVoiceId == v.voiceId,
+                            palette: palette,
+                            rowHeight: Self.rowHeight,
+                            onPlayToggle: { onPlayToggle(v.voiceId) },
+                            onSelect: { onSelect(v.voiceId) },
+                            onDelete: { onDelete(v.voiceId) }
+                        )
+                        .id(v.voiceId)
+                    }
+                }
+                .padding(.trailing, voices.count > Self.maxVisibleRows ? 4 : 0)
+            }
+            .scrollIndicators(voices.count > Self.maxVisibleRows ? .visible : .hidden)
+            .scrollDisabled(voices.count <= Self.maxVisibleRows)
+            .frame(height: containerHeight)
+        }
+    }
+}
+
+private struct SandboxVoiceRowView: View {
+    let voice: CustomVoiceItem
+    let isSelected: Bool
+    let isPlaying: Bool
+    let isLoading: Bool
+    let palette: AntigravityPalette
+    let rowHeight: CGFloat
+    let onPlayToggle: () -> Void
+    let onSelect: () -> Void
+    let onDelete: () -> Void
+
+    var body: some View {
+        HStack(spacing: 10) {
+            Button(action: onPlayToggle) {
+                if isLoading {
+                    ProgressView().scaleEffect(0.7).frame(width: 28, height: 28)
+                } else {
+                    Image(systemName: isPlaying ? "pause.circle.fill" : "play.circle.fill")
+                        .font(.title3)
+                        .foregroundColor(palette.accent)
+                        .frame(width: 28, height: 28)
+                }
+            }
+            .buttonStyle(.plain)
+
+            VStack(alignment: .leading, spacing: 2) {
+                HStack(spacing: 6) {
+                    Text(voice.effectiveDisplayName)
+                        .font(.caption.weight(.semibold))
+                        .foregroundColor(palette.textPrimary)
+                        .lineLimit(1)
+                    Text(voice.sourceLabel)
+                        .font(.system(size: 10, weight: .medium))
+                        .foregroundColor(palette.accent)
+                        .padding(.horizontal, 5)
+                        .padding(.vertical, 1)
+                        .background(palette.accent.opacity(0.14))
+                        .clipShape(Capsule())
+                    Text(String(format: "%.1fs", voice.durationSec))
+                        .font(.caption2.monospacedDigit())
+                        .foregroundColor(palette.textSecondary)
+                }
+                if voice.effectiveDisplayName != voice.voiceId {
+                    Text(voice.voiceId)
+                        .font(.caption2.monospaced())
+                        .foregroundColor(palette.textSecondary)
+                        .lineLimit(1)
+                } else if !voice.transcript.isEmpty {
+                    Text(voice.transcript)
+                        .font(.caption2)
+                        .foregroundColor(palette.textSecondary)
+                        .lineLimit(1)
+                }
+                if voice.effectiveDisplayName != voice.voiceId && !voice.transcript.isEmpty {
+                    Text(voice.transcript)
+                        .font(.caption2)
+                        .foregroundColor(palette.textSecondary)
+                        .lineLimit(1)
+                }
+            }
+
+            Spacer(minLength: 4)
+
+            Button(action: onSelect) {
+                Text(isSelected ? "已选" : "选用")
+                    .font(.caption2.weight(.semibold))
+                    .foregroundColor(isSelected ? .white : palette.accent)
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 5)
+                    .background(isSelected ? palette.accent : palette.accent.opacity(0.14))
+                    .clipShape(Capsule())
+            }
+            .buttonStyle(.plain)
+
+            Button(action: onDelete) {
+                Image(systemName: "trash")
+                    .font(.caption)
+                    .foregroundColor(palette.danger.opacity(0.85))
+                    .padding(6)
+            }
+            .buttonStyle(.plain)
+        }
+        .padding(.horizontal, 10)
+        .frame(height: rowHeight)
+        .background(palette.bgElevated)
+        .clipShape(RoundedRectangle(cornerRadius: 9))
     }
 }
