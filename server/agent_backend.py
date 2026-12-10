@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import os
 import shutil
 import time
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, AsyncIterator
 
@@ -217,21 +219,133 @@ class AgyAcpBackend:
         self._local_to_acp_session: dict[str, str] = {}
         self._cached_models: list[dict[str, str]] = []
         self._default_model: str = "gemini-4-neon-high"
+        self._oauth_token_path: Path = Path(
+            os.environ.get(
+                "NOVELAGY_AGY_OAUTH_FILE",
+                str(Path.home() / ".gemini" / "antigravity-cli" / "antigravity-oauth-token"),
+            )
+        )
+        self._agm_data_dir: Path = Path(
+            os.environ.get(
+                "NOVELAGY_AGM_DATA_DIR",
+                str(Path.home() / ".local" / "antigravity-server" / "data"),
+            )
+        )
+        self._last_agm_account_id: str | None = self._read_agm_current_account_id()
+        self._active_account_fingerprint: tuple[str, str] | None = None
+
+    def _read_agm_current_account_id(self) -> str | None:
+        idx_file = self._agm_data_dir / "accounts.json"
+        if not idx_file.is_file():
+            return None
+        try:
+            data = json.loads(idx_file.read_text(encoding="utf-8"))
+            cid = str(data.get("current_account_id") or "").strip()
+            return cid or None
+        except Exception:
+            return None
+
+    def _sync_from_agm_if_changed(self) -> bool:
+        """监测 Antigravity-Manager 的 current_account_id 变更，自动同步到 agy-cli 凭证文件。"""
+        current_id = self._read_agm_current_account_id()
+        if not current_id:
+            return False
+        if self._last_agm_account_id is None:
+            self._last_agm_account_id = current_id
+            return False
+        if current_id == self._last_agm_account_id:
+            return False
+
+        acc_file = self._agm_data_dir / "accounts" / f"{current_id}.json"
+        if not acc_file.is_file():
+            return False
+        try:
+            acc = json.loads(acc_file.read_text(encoding="utf-8"))
+            tok = acc.get("token") if isinstance(acc.get("token"), dict) else {}
+            access_token = str(tok.get("access_token") or "").strip()
+            refresh_token = str(tok.get("refresh_token") or "").strip()
+            if not refresh_token and not access_token:
+                return False
+
+            existing_auth_method = "consumer"
+            if self._oauth_token_path.is_file():
+                try:
+                    prev = json.loads(self._oauth_token_path.read_text(encoding="utf-8"))
+                    if prev.get("auth_method"):
+                        existing_auth_method = str(prev["auth_method"])
+                except Exception:
+                    pass
+
+            exp_ts = tok.get("expiry_timestamp")
+            if isinstance(exp_ts, (int, float)) and exp_ts > 0:
+                expiry_iso = datetime.fromtimestamp(float(exp_ts), tz=timezone.utc).isoformat().replace("+00:00", "Z")
+            else:
+                expiry_iso = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+
+            payload = {
+                "token": {
+                    "access_token": access_token,
+                    "token_type": str(tok.get("token_type") or "Bearer"),
+                    "refresh_token": refresh_token,
+                    "expiry": expiry_iso,
+                    "expires_in": int(tok.get("expires_in") or 3599),
+                },
+                "auth_method": existing_auth_method,
+                "id_token_email": str(acc.get("email") or tok.get("email") or ""),
+            }
+            self._oauth_token_path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = self._oauth_token_path.with_suffix(".tmp")
+            tmp.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+            if os.name != "nt":
+                os.chmod(tmp, 0o600)
+            tmp.replace(self._oauth_token_path)
+            self._last_agm_account_id = current_id
+            print(f"[NovelAGY] 检测到 Antigravity-Manager 切号，已自动同步至 agy-cli 凭证 ({payload['id_token_email'] or current_id[:8]})")
+            return True
+        except Exception as exc:
+            print(f"[NovelAGY] 同步 Antigravity-Manager 切号失败: {exc!r}")
+            return False
+
+    def _read_account_fingerprint(self) -> tuple[str, str] | None:
+        """提取 agy-cli 账号身份指纹 (email, sha256(refresh_token))；同号常规续期 access_token 不会误触发重启。"""
+        if not self._oauth_token_path.is_file():
+            return None
+        try:
+            data = json.loads(self._oauth_token_path.read_text(encoding="utf-8"))
+            email = str(data.get("id_token_email") or "").strip().lower()
+            tok = data.get("token") if isinstance(data.get("token"), dict) else {}
+            rt = str(tok.get("refresh_token") or "").strip()
+            rt_hash = hashlib.sha256(rt.encode("utf-8")).hexdigest()[:16] if rt else ""
+            return (email, rt_hash)
+        except Exception:
+            return None
 
     def resolve_binary(self) -> str:
         found = shutil.which(self.agy_bin)
         return found or self.agy_bin
 
     async def start(self) -> None:
-        """启动并初始化常驻 `agy acp` 进程（幂等；若读循环已退出则先清理僵尸进程再重启）。"""
+        """启动并初始化常驻 `agy acp` 进程（幂等；检测到切号且空闲时自动热重启加载新账号）。"""
         async with self._start_lock:
+            self._sync_from_agm_if_changed()
+            current_fp = self._read_account_fingerprint()
+            account_switched = (
+                self._active_account_fingerprint is not None
+                and current_fp is not None
+                and current_fp != self._active_account_fingerprint
+                and not self._session_queues
+            )
             reader_alive = self._reader_task is not None and not self._reader_task.done()
-            if self._proc is not None and self._proc.returncode is None and reader_alive:
+            if self._proc is not None and self._proc.returncode is None and reader_alive and not account_switched:
                 return
+            if account_switched:
+                print("[NovelAGY] 检测到 agy-cli 账号凭证已切换，正在空闲热重启 Antigravity ACP 引擎...")
+                self._cached_models.clear()
             if self._proc is not None or self._reader_task is not None:
                 await self.stop()
             # 新启 ACP 进程后，旧进程内存中的 sessionId 均已失效
             self._local_to_acp_session.clear()
+            self._active_account_fingerprint = current_fp
             cmd = [
                 self.resolve_binary(),
                 "acp",

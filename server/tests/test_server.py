@@ -855,5 +855,73 @@ def test_persistent_token_survives_plugin_dir_wipe_and_health_reports_version(
     assert isinstance(body.get("plugin_version"), str) and body["plugin_version"] != ""
 
 
+def test_agm_account_switch_syncs_agy_cli_token_and_fingerprint(tmp_path: Path, monkeypatch) -> None:
+    """验证 Antigravity-Manager 切换 current_account_id 时自动同步 agy-cli 凭证并更新账号身份指纹。"""
+    from agent_backend import AgyAcpBackend
+
+    oauth_file = tmp_path / "antigravity-oauth-token"
+    oauth_file.write_text(
+        json.dumps(
+            {
+                "token": {
+                    "access_token": "old-access",
+                    "token_type": "Bearer",
+                    "refresh_token": "old-refresh",
+                    "expiry": "2026-12-10T20:00:00Z",
+                    "expires_in": 3599,
+                },
+                "auth_method": "consumer",
+                "id_token_email": "old@example.com",
+            }
+        ),
+        encoding="utf-8",
+    )
+    agm_dir = tmp_path / "agm"
+    (agm_dir / "accounts").mkdir(parents=True)
+    (agm_dir / "accounts.json").write_text(
+        json.dumps({"current_account_id": "acc-1", "accounts": [{"id": "acc-1"}, {"id": "acc-2"}]}),
+        encoding="utf-8",
+    )
+    (agm_dir / "accounts" / "acc-2.json").write_text(
+        json.dumps(
+            {
+                "id": "acc-2",
+                "email": "new@example.com",
+                "token": {
+                    "access_token": "new-access",
+                    "refresh_token": "new-refresh",
+                    "token_type": "Bearer",
+                    "expiry_timestamp": 1796910000,
+                    "expires_in": 3599,
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    monkeypatch.setenv("NOVELAGY_AGY_OAUTH_FILE", str(oauth_file))
+    monkeypatch.setenv("NOVELAGY_AGM_DATA_DIR", str(agm_dir))
+
+    backend = AgyAcpBackend()
+    fp1 = backend._read_account_fingerprint()
+    # 未切号时不应覆盖原凭证
+    assert backend._sync_from_agm_if_changed() is False
+    assert json.loads(oauth_file.read_text(encoding="utf-8"))["id_token_email"] == "old@example.com"
+
+    # 模拟在 Antigravity-Manager 网页点击切换至 acc-2
+    (agm_dir / "accounts.json").write_text(
+        json.dumps({"current_account_id": "acc-2", "accounts": [{"id": "acc-1"}, {"id": "acc-2"}]}),
+        encoding="utf-8",
+    )
+    assert backend._sync_from_agm_if_changed() is True
+    synced = json.loads(oauth_file.read_text(encoding="utf-8"))
+    assert synced["id_token_email"] == "new@example.com"
+    assert synced["token"]["refresh_token"] == "new-refresh"
+    assert synced["auth_method"] == "consumer"
+    fp2 = backend._read_account_fingerprint()
+    assert fp2 != fp1
+
+
+
 
 
