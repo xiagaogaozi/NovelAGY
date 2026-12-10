@@ -717,3 +717,110 @@ def test_tts_studio_web_auth_isolation_and_delete_excerpt(tmp_path: Path) -> Non
     assert updated == "第一段。\n\n第三段。\n"
 
 
+def test_tts_portal_key_sync_voice_rename_and_direct_public_upload(tmp_path: Path) -> None:
+    """验证内部 Key 同步接口、公共库免审核直传、修改音色 ID 与中文显示名。"""
+    from fastapi.testclient import TestClient
+    from colab_controller import ColabController
+    from studio_auth import StudioUserStore
+    from tts_studio_web import create_tts_studio_app
+
+    cfg_path = tmp_path / ".colab_config.json"
+    ctrl = ColabController(cfg_path)
+    assets_dir = ctrl._assets_dir()
+    assets_dir.mkdir(parents=True, exist_ok=True)
+    sync_secret = "sync_test_secret_123456"
+    (assets_dir / "drama3_config.json").write_text(
+        json.dumps({"vps_keys_sync_secret": sync_secret, "custom_domain": "https://tts.nailong.win"}),
+        encoding="utf-8",
+    )
+
+    # 伪造音频裁剪：直接写一个合法 44.1kHz WAV 文件，避免依赖测试机 ffmpeg
+    def _fake_prepare(raw_bytes: bytes, filename: str, out_wav: Path, start_sec=None, end_sec=None) -> float:
+        import wave
+        out_wav.parent.mkdir(parents=True, exist_ok=True)
+        with wave.open(str(out_wav), "wb") as wf:
+            wf.setnchannels(1)
+            wf.setsampwidth(2)
+            wf.setframerate(44100)
+            wf.writeframes(b"\x00\x00" * 44100 * 3)
+        return 3.0
+
+    ctrl._prepare_reference_wav = _fake_prepare  # type: ignore[method-assign]
+
+    ustore = StudioUserStore(tmp_path / ".studio_users.json")
+    _, admin_pw = ustore.ensure_admin(username="admin", password="AdminPassword99!")
+    assert admin_pw == "AdminPassword99!"
+
+    studio_app = create_tts_studio_app(ctrl, user_store=ustore)
+    client = TestClient(studio_app)
+
+    # 1. 登录管理员并创建一个普通用户
+    adm_tok = client.post("/portal-api/login", json={"username": "admin", "password": "AdminPassword99!"}).json()["token"]
+    adm_hdrs = {"Authorization": f"Bearer {adm_tok}"}
+    assert client.post(
+        "/portal-api/admin/users",
+        headers=adm_hdrs,
+        json={"username": "bob", "password": "BobPassword99!", "display_name": "小博", "can_upload_voice": True},
+    ).status_code == 200
+    bob_tok = client.post("/portal-api/login", json={"username": "bob", "password": "BobPassword99!"}).json()["token"]
+    bob_hdrs = {"Authorization": f"Bearer {bob_tok}"}
+
+    # 2. 创建 Key 后，验证 /internal/drama3-keys 校验 X-Sync-Secret 并返回全量 Key
+    ck = client.post("/portal-api/keys", headers=bob_hdrs, json={"name": "测试手机"})
+    assert ck.status_code == 200
+    assert client.get("/internal/drama3-keys").status_code == 401
+    assert client.get("/internal/drama3-keys", headers={"X-Sync-Secret": "wrong"}).status_code == 401
+    sync_resp = client.get("/internal/drama3-keys", headers={"X-Sync-Secret": sync_secret})
+    assert sync_resp.status_code == 200
+    keys_list = sync_resp.json()["keys"]
+    assert len(keys_list) == 1
+    assert keys_list[0]["key"].startswith("sk-d3-")
+    assert keys_list[0]["role"] == "tts_only"
+    assert keys_list[0]["enabled"] is True
+
+    # 3. 普通用户免审核直接上传到公共库
+    up_resp = client.post(
+        "/portal-api/voices/upload?voice_id=bob_pub_1&display_name=小博公共音&target=public_direct&transcript=你好世界",
+        headers=bob_hdrs,
+        files={"file": ("sample.wav", b"RIFF" + b"0" * 512, "audio/wav")},
+    )
+    assert up_resp.status_code == 200
+    assert (assets_dir / "drama3_fast" / "bob_pub_1.wav").is_file()
+    voices_after_up = client.get("/portal-api/voices", headers=bob_hdrs).json()["public"]
+    assert any(v["voice_id"] == "bob_pub_1" and v["display_name"] == "小博公共音" for v in voices_after_up)
+
+    # 4. 修改公共音色的 ID 与中文显示名
+    rn_resp = client.patch(
+        "/portal-api/voices/public/bob_pub_1",
+        headers=bob_hdrs,
+        json={"new_voice_id": "bob_pub_renamed", "display_name": "小博新显示名"},
+    )
+    assert rn_resp.status_code == 200
+    assert not (assets_dir / "drama3_fast" / "bob_pub_1.wav").is_file()
+    assert (assets_dir / "drama3_fast" / "bob_pub_renamed.wav").is_file()
+    voices_after_rn = client.get("/portal-api/voices", headers=bob_hdrs).json()["public"]
+    assert any(v["voice_id"] == "bob_pub_renamed" and v["display_name"] == "小博新显示名" for v in voices_after_rn)
+
+    # 5. 普通用户私有音色改名 + 免审核一键发布公共库
+    up_priv = client.post(
+        "/portal-api/voices/upload?voice_id=bob_priv_1&display_name=私有原名&target=private&transcript=私有台词",
+        headers=bob_hdrs,
+        files={"file": ("sample.wav", b"RIFF" + b"0" * 512, "audio/wav")},
+    )
+    assert up_priv.status_code == 200
+    rn_priv = client.patch(
+        "/portal-api/voices/private/bob_priv_1",
+        headers=bob_hdrs,
+        json={"new_voice_id": "bob_priv_2", "display_name": "私有新名"},
+    )
+    assert rn_priv.status_code == 200
+    pub_direct = client.post(
+        "/portal-api/voices/private/bob_priv_2/submit-public",
+        headers=bob_hdrs,
+        json={"display_name": "直发公共新名"},
+    )
+    assert pub_direct.status_code == 200
+    assert (assets_dir / "drama3_fast" / "bob_priv_2.wav").is_file()
+
+
+

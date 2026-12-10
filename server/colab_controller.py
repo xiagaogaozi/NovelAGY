@@ -707,11 +707,15 @@ class ColabController:
             runtime_cfg["voice_dir"] = "/content/drama3_voices"
             runtime_cfg["no_drive_mode"] = True
             runtime_cfg["vps_ssh_key_or_pass"] = "/content/drama3_voices/id_ed25519"
-            if str(runtime_cfg.get("tunnel_mode") or "auto") in ("auto", "vps_ssh"):
+            tmode = str(runtime_cfg.get("tunnel_mode") or "auto").strip()
+            if tmode == "cf_tunnel" and str(runtime_cfg.get("cf_tunnel_token") or "").strip():
+                runtime_cfg["tunnel_mode"] = "cf_tunnel"
+                runtime_cfg["resolved_tunnel"] = "cf_tunnel"
+            elif tmode in ("auto", "vps_ssh"):
                 runtime_cfg["tunnel_mode"] = "vps_ssh"
                 runtime_cfg["resolved_tunnel"] = "vps_ssh"
             else:
-                runtime_cfg["resolved_tunnel"] = runtime_cfg.get("tunnel_mode")
+                runtime_cfg["resolved_tunnel"] = tmode
             cfg_bytes = json.dumps(runtime_cfg, ensure_ascii=False, indent=2).encode("utf-8")
             await _put_small("drama3_runtime_cfg.json", cfg_bytes, "drama3_runtime_cfg.json")
         return bundle_tok, part_count
@@ -828,25 +832,273 @@ class ColabController:
                 pass
         return "\n".join(output_tail[-12:])
 
+    def _build_keepalive_cell_code(self) -> str:
+        """构建在 Colab 同一个单元格内持续循环运行的保活与隧道自愈代码（永不空闲，收到关机信号优雅退出）。"""
+        return (
+            "import json, os, subprocess, time, urllib.request, uuid\n"
+            "PORT = 18080\n"
+            "TOKEN_FILE = '/tmp/drama3_keepalive_loop.token'\n"
+            "MY_TOKEN = uuid.uuid4().hex\n"
+            "with open(TOKEN_FILE, 'w', encoding='utf-8') as _tf:\n"
+            "    _tf.write(MY_TOKEN)\n"
+            "print(f'🔄 启动常驻单单元格循环保活 (token={MY_TOKEN[:8]})，每 15 秒巡检服务与隧道，每 60 秒输出心跳...', flush=True)\n"
+            "_fail_health = 0\n"
+            "_last_beat = 0.0\n"
+            "while True:\n"
+            "    try:\n"
+            "        if os.path.isfile('/tmp/drama3_shutdown_requested'):\n"
+            "            try:\n"
+            "                os.remove('/tmp/drama3_shutdown_requested')\n"
+            "            except Exception:\n"
+            "                pass\n"
+            "            print('🛑 收到关机指令，退出常驻保活循环并释放运行时...', flush=True)\n"
+            "            try:\n"
+            "                from google.colab import runtime as _rt\n"
+            "                _rt.unassign()\n"
+            "            except Exception:\n"
+            "                pass\n"
+            "            break\n"
+            "        if os.path.isfile(TOKEN_FILE):\n"
+            "            with open(TOKEN_FILE, 'r', encoding='utf-8') as _rf:\n"
+            "                if _rf.read().strip() != MY_TOKEN:\n"
+            "                    print('ℹ️ 检测到新保活循环接管，当前循环退出。', flush=True)\n"
+            "                    break\n"
+            "        # 1. 巡检本地 Drama 3 服务\n"
+            "        _h_ok = False\n"
+            "        _voices_cnt = 0\n"
+            "        try:\n"
+            "            with urllib.request.urlopen(f'http://127.0.0.1:{PORT}/v1/health', timeout=4) as _r:\n"
+            "                if _r.status == 200:\n"
+            "                    _hd = json.loads(_r.read().decode('utf-8'))\n"
+            "                    _h_ok = True\n"
+            "                    _voices_cnt = len(_hd.get('voices') or [])\n"
+            "                    _fail_health = 0\n"
+            "        except Exception:\n"
+            "            _fail_health += 1\n"
+            "        if not _h_ok and _fail_health >= 3:\n"
+            "            _srv_alive = subprocess.run(['pgrep', '-f', 'drama3_api_server.py'], capture_output=True).returncode == 0\n"
+            "            if not _srv_alive and os.path.isfile('/content/drama3_api_server.py'):\n"
+            "                print('⚠️ 检测到 drama3_api_server.py 退出，正在单元格内自动拉起...', flush=True)\n"
+            "                _lf = open('/content/drama3_server.log', 'a', encoding='utf-8')\n"
+            "                subprocess.Popen(\n"
+            "                    ['python3', '-u', '/content/drama3_api_server.py', '--config', '/content/drama3_runtime_cfg.json', '--port', str(PORT)],\n"
+            "                    stdout=_lf, stderr=subprocess.STDOUT,\n"
+            "                )\n"
+            "                _fail_health = 0\n"
+            "        # 2. 巡检并自愈公网穿透隧道（支持 cf_tunnel 直连与 vps_ssh）\n"
+            "        _tunnel_state = 'skip'\n"
+            "        try:\n"
+            "            with open('/content/drama3_runtime_cfg.json', 'r', encoding='utf-8') as _cf:\n"
+            "                _rcfg = json.load(_cf)\n"
+            "            _tmode = str(_rcfg.get('resolved_tunnel') or _rcfg.get('tunnel_mode') or '').strip()\n"
+            "            if _tmode == 'cf_tunnel':\n"
+            "                _cftok = str(_rcfg.get('cf_tunnel_token') or '').strip().split()[-1]\n"
+            "                _cf_alive = subprocess.run(['pgrep', '-f', 'cloudflared tunnel'], capture_output=True).returncode == 0\n"
+            "                if _cf_alive:\n"
+            "                    _tunnel_state = 'cf_ok'\n"
+            "                elif _cftok:\n"
+            "                    _tl = open('/content/tunnel.log', 'a', encoding='utf-8')\n"
+            "                    subprocess.Popen(\n"
+            "                        ['cloudflared', 'tunnel', '--no-autoupdate', 'run', '--token', _cftok],\n"
+            "                        stdout=_tl, stderr=subprocess.STDOUT,\n"
+            "                    )\n"
+            "                    _tunnel_state = 'cf_restarted'\n"
+            "                    print(f'[{time.strftime(\"%H:%M:%S\")}] 🔁 检测到 cloudflared 断开，已自动重建 CF 隧道', flush=True)\n"
+            "            elif _tmode == 'vps_ssh':\n"
+            "                _vh = str(_rcfg.get('vps_host') or '').strip()\n"
+            "                _vp = int(_rcfg.get('vps_port') or 22)\n"
+            "                _vu = str(_rcfg.get('vps_user') or 'root').strip()\n"
+            "                _vrp = int(_rcfg.get('vps_remote_port') or PORT)\n"
+            "                _vk = str(_rcfg.get('vps_ssh_key_or_pass') or '/content/drama3_voices/id_ed25519').strip()\n"
+            "                _fwd_spec = f'127.0.0.1:{_vrp}:127.0.0.1:{PORT}'\n"
+            "                _tun_alive = subprocess.run(['pgrep', '-f', f'{_vrp}:127.0.0.1:{PORT}'], capture_output=True).returncode == 0\n"
+            "                if _tun_alive:\n"
+            "                    _tunnel_state = 'ssh_ok'\n"
+            "                elif _vh and os.path.isfile(_vk):\n"
+            "                    os.chmod(_vk, 0o600)\n"
+            "                    _tl = open('/content/tunnel.log', 'a', encoding='utf-8')\n"
+            "                    subprocess.Popen(\n"
+            "                        [\n"
+            "                            'ssh', '-N', '-o', 'StrictHostKeyChecking=no', '-o', 'UserKnownHostsFile=/dev/null',\n"
+            "                            '-o', 'ServerAliveInterval=15', '-o', 'ServerAliveCountMax=3',\n"
+            "                            '-o', 'ExitOnForwardFailure=yes', '-o', 'TCPKeepAlive=yes',\n"
+            "                            '-i', _vk, '-p', str(_vp), '-R', _fwd_spec, f'{_vu}@{_vh}',\n"
+            "                        ],\n"
+            "                        stdout=_tl, stderr=subprocess.STDOUT,\n"
+            "                    )\n"
+            "                    _tunnel_state = 'ssh_restarted'\n"
+            "                    print(f'[{time.strftime(\"%H:%M:%S\")}] 🔁 检测到 SSH 隧道断开，已自动重建 {_fwd_spec}', flush=True)\n"
+            "        except Exception as _te:\n"
+            "            _tunnel_state = f'err:{_te}'\n"
+            "        # 3. 每 60 秒打印轻量心跳，保持单元格持续活跃输出\n"
+            "        _now = time.time()\n"
+            "        if _now - _last_beat >= 60.0:\n"
+            "            _last_beat = _now\n"
+            "            _vram = ''\n"
+            "            try:\n"
+            "                _vram = subprocess.check_output(\n"
+            "                    ['nvidia-smi', '--query-gpu=memory.used,memory.total', '--format=csv,noheader'],\n"
+            "                    text=True, timeout=5,\n"
+            "                ).strip()\n"
+            "            except Exception:\n"
+            "                pass\n"
+            "            print(\n"
+            "                f'[{time.strftime(\"%H:%M:%S\")}] 💓 cell-loop alive | health={\"ok\" if _h_ok else \"wait\"} | voices={_voices_cnt} | tunnel={_tunnel_state} | VRAM={_vram}',\n"
+            "                flush=True,\n"
+            "            )\n"
+            "    except KeyboardInterrupt:\n"
+            "        break\n"
+            "    except Exception as _e:\n"
+            "        print(f'⚠️ keepalive loop error: {_e}', flush=True)\n"
+            "    time.sleep(15.0)\n"
+        )
+
     async def _keepalive_loop(self, purl: str, ptok: str, kernel_id: str) -> None:
-        """每 45 秒发一次 /api/status，且每 3 分钟在 Kernel 执行极轻量心跳防止 Colab 20 分钟空闲回收。"""
+        """在 Colab 同一个 Kernel 上持续运行常驻循环单元格保活，并维持代理心跳（不做外部重启拉起）。"""
+        import websockets
+
         phdrs = {"X-Colab-Runtime-Proxy-Token": ptok, "X-Colab-Client-Agent": "vscode"}
-        ticks = 0
-        while self._proxy_url == purl and self.power.state not in ("stopping", "idle"):
-            await asyncio.sleep(45.0)
-            ticks += 1
+        ws_base = purl.replace("https://", "wss://").replace("http://", "ws://")
+
+        async def _check_kernel_state(kid: str) -> str | None:
             try:
                 async with httpx.AsyncClient(timeout=12.0) as client:
                     await client.get(f"{purl}/api/status", headers=phdrs)
+                    rk = await client.get(f"{purl}/api/kernels/{kid}", headers=phdrs)
+                    if rk.status_code == 200:
+                        return str(rk.json().get("execution_state") or "idle")
+                    if rk.status_code in (401, 403, 404):
+                        return "gone"
+            except Exception:
+                return None
+            return None
+
+        while self._proxy_url == purl and self.power.state not in ("stopping", "idle"):
+            if not kernel_id:
+                try:
+                    async with httpx.AsyncClient(timeout=15.0) as client:
+                        rks = await client.get(f"{purl}/api/kernels", headers=phdrs)
+                        if rks.status_code == 200 and isinstance(rks.json(), list) and rks.json():
+                            kernel_id = str(rks.json()[0].get("id") or "")
+                        elif rks.status_code == 200:
+                            rc = await client.post(f"{purl}/api/kernels", headers=phdrs, json={"name": "python3"})
+                            if rc.status_code in (200, 201):
+                                kernel_id = str(rc.json().get("id") or "")
+                        self._active_kernel_id = kernel_id
+                except Exception:
+                    await asyncio.sleep(15.0)
+                    continue
+                if not kernel_id:
+                    await asyncio.sleep(15.0)
+                    continue
+
+            kstate = await _check_kernel_state(kernel_id)
+            if kstate == "gone":
+                # 运行时或 Kernel 已不在，直接结束保活协程（不触发自动重开）
+                break
+
+            session_id = uuid.uuid4().hex
+            ws_url = f"{ws_base}/api/kernels/{kernel_id}/channels?session_id={session_id}"
+            ws = None
+            try:
+                ws = await websockets.connect(
+                    ws_url,
+                    additional_headers=phdrs,
+                    origin="https://colab.research.google.com",
+                    open_timeout=35,
+                    close_timeout=10,
+                    max_size=4 * 1024 * 1024,
+                    ping_interval=25,
+                )
+                # 若 Kernel 尚未在跑常驻循环（非 busy），提交常驻单单元格循环代码
+                if kstate != "busy":
+                    msg_id = uuid.uuid4().hex
+                    exec_msg = {
+                        "header": {
+                            "msg_id": msg_id,
+                            "username": "novelagy",
+                            "session": session_id,
+                            "msg_type": "execute_request",
+                            "version": "5.3",
+                        },
+                        "parent_header": {},
+                        "metadata": {},
+                        "content": {
+                            "code": self._build_keepalive_cell_code(),
+                            "silent": False,
+                            "store_history": False,
+                            "user_expressions": {},
+                            "allow_stdin": False,
+                            "stop_on_error": False,
+                        },
+                        "channel": "shell",
+                    }
+                    await ws.send(json.dumps(exec_msg))
+
+                last_status_ping = time.time()
+                while self._proxy_url == purl and self.power.state not in ("stopping", "idle"):
+                    try:
+                        raw = await asyncio.wait_for(ws.recv(), timeout=35.0)
+                        if isinstance(raw, str):
+                            try:
+                                msg = json.loads(raw)
+                                if msg.get("msg_type") == "status" and (msg.get("content") or {}).get("execution_state") == "idle":
+                                    # 循环意外结束，跳出内层重检
+                                    break
+                            except Exception:
+                                pass
+                    except asyncio.TimeoutError:
+                        pass
+                    if time.time() - last_status_ping >= 45.0:
+                        last_status_ping = time.time()
+                        st_now = await _check_kernel_state(kernel_id)
+                        if st_now == "gone":
+                            return
+            except asyncio.CancelledError:
+                raise
             except Exception:
                 pass
-            if kernel_id and ticks % 4 == 0:
-                try:
-                    await self._run_jupyter_cell(
-                        purl, ptok, kernel_id, "_novelagy_ka = 1", "保活心跳", timeout_sec=20.0
-                    )
-                except Exception:
-                    pass
+            finally:
+                if ws is not None:
+                    try:
+                        await ws.close()
+                    except Exception:
+                        pass
+            await asyncio.sleep(10.0)
+
+    async def ensure_keepalive_cell_attached(self) -> dict[str, Any]:
+        """若当前已有在线 Colab 实例，直接附着并运行单单元格循环保活（无需关机重启）。"""
+        health = await self.probe_tts_health(timeout=4.0)
+        if health is None:
+            return {"ok": False, "reason": "colab_offline"}
+        proxy = await self._find_active_proxy()
+        if proxy is None:
+            return {"ok": False, "reason": "no_active_proxy"}
+        purl, ptok = proxy
+        phdrs = {"X-Colab-Runtime-Proxy-Token": ptok, "X-Colab-Client-Agent": "vscode"}
+        kernel_id = self._active_kernel_id
+        try:
+            async with httpx.AsyncClient(timeout=15.0) as client:
+                rks = await client.get(f"{purl}/api/kernels", headers=phdrs)
+                if rks.status_code == 200 and isinstance(rks.json(), list):
+                    kernels = rks.json()
+                    if kernel_id and not any(str(k.get("id")) == kernel_id for k in kernels):
+                        kernel_id = ""
+                    if not kernel_id and kernels:
+                        kernel_id = str(kernels[0].get("id") or "")
+                    if not kernel_id:
+                        rc = await client.post(f"{purl}/api/kernels", headers=phdrs, json={"name": "python3"})
+                        if rc.status_code in (200, 201):
+                            kernel_id = str(rc.json().get("id") or "")
+        except Exception as exc:
+            return {"ok": False, "reason": f"kernel_lookup_failed: {exc}"}
+
+        self._active_kernel_id = kernel_id
+        gpu = health.get("gpu_name") or "NVIDIA L4"
+        voices_cnt = len(health.get("voices") or [])
+        self._set_power("running", f"Drama 3 已在线（{gpu}，{voices_cnt} 个音色，单单元格循环保活运行中）")
+        self._start_keepalive(purl, ptok, kernel_id)
+        return {"ok": True, "kernel_id": kernel_id, "proxy_url": purl, "voices_count": voices_cnt}
 
     async def _run_direct_l4_start_flow(self, assets_dir: Path) -> None:
         """Colab 官方 L4 直连 + Jupyter Kernel 全自动开机（零弹窗、100% L4 显卡）。"""
@@ -892,7 +1144,7 @@ class ColabController:
             if len(code_cells) < 4:
                 raise RuntimeError("Drama3 笔记本代码单元数量不足")
 
-            bundle_domain = (os.environ.get("NOVELAGY_TTS_PUBLIC_DOMAIN") or "https://tts.nailong.win").rstrip("/")
+            bundle_domain = (os.environ.get("NOVELAGY_PANEL_BUNDLE_URL") or "https://claude.lunemys5.org/tts-panel").rstrip("/")
             bundle_base = f"{bundle_domain}/internal-bundle/{bundle_tok}"
             prep_code = (
                 "import os, shutil, subprocess, tarfile, time, urllib.request\n"
@@ -905,6 +1157,10 @@ class ColabController:
                 "for cand in ('/drama3_runtime_cfg.json', os.path.join(os.getcwd(), 'drama3_runtime_cfg.json')):\n"
                 "    if cand != '/content/drama3_runtime_cfg.json' and os.path.isfile(cand) and not os.path.isfile('/content/drama3_runtime_cfg.json'):\n"
                 "        shutil.copy2(cand, '/content/drama3_runtime_cfg.json')\n"
+                "if not shutil.which('cloudflared'):\n"
+                "    print('正在安装 cloudflared（供 CF 直连加速）...', flush=True)\n"
+                "    urllib.request.urlretrieve('https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64', '/usr/local/bin/cloudflared')\n"
+                "    os.chmod('/usr/local/bin/cloudflared', 0o755)\n"
                 "bundle_path = '/tmp/drama3_assets_bundle.tar.gz'\n"
                 f"n_parts = {part_count}\n"
                 "with open(bundle_path, 'wb') as out_f:\n"
@@ -1447,8 +1703,17 @@ class ColabController:
                 await self._close_browser()
         return None
 
-    async def _hot_sync_voice_to_colab(self, voice_id: str, wav_path: Path | None, txt_path: Path | None, delete: bool = False) -> bool:
-        """若 Colab Drama 3 正在线，将新音色即时同步（或删除）至 /content/drama3_voices/ 并触发免重启热重载。"""
+    async def _hot_sync_voice_to_colab(
+        self,
+        voice_id: str,
+        wav_path: Path | None,
+        txt_path: Path | None,
+        delete: bool = False,
+        subdir: str = "",
+        delete_voice_ids: list[str] | None = None,
+        sync_meta: bool = True,
+    ) -> bool:
+        """若 Colab Drama 3 正在线，将音色文件与 voices_meta.json 即时同步（或删除/重命名）并触发免重启热重载。"""
         health = await self.probe_tts_health(timeout=3.0)
         if health is None:
             return False
@@ -1457,6 +1722,7 @@ class ColabController:
             return False
         purl, ptok = proxy
         phdrs = {"X-Colab-Runtime-Proxy-Token": ptok, "X-Colab-Client-Agent": "vscode"}
+        clean_sub = subdir.strip().strip("/")
         try:
             async with httpx.AsyncClient(
                 timeout=httpx.Timeout(connect=15.0, read=45.0, write=45.0, pool=15.0),
@@ -1468,21 +1734,47 @@ class ColabController:
                     names = {item.get("name") for item in (r_root.json().get("content") or []) if isinstance(item, dict)}
                     if "content" in names:
                         prefix = "content/"
+
+                async def _delete_id_everywhere(vid_del: str, target_sub: str = "") -> None:
+                    sub_list = [target_sub] if target_sub else ["", "drama3_fast", "public_hub"]
+                    for sb in sub_list:
+                        rel_dir = f"{prefix}drama3_voices/{sb}" if sb else f"{prefix}drama3_voices"
+                        for name in (f"{vid_del}.wav", f"{vid_del}.mp3", f"{vid_del}_transcript.txt", f"{vid_del}.txt"):
+                            await client.delete(f"{purl}/api/contents/{rel_dir}/{name}", headers=phdrs)
+
+                if delete_voice_ids:
+                    for old_vid in delete_voice_ids:
+                        if old_vid:
+                            await _delete_id_everywhere(old_vid, clean_sub if clean_sub == "private_voices" else "")
+
                 if delete:
-                    for name in (f"{voice_id}.wav", f"{voice_id}.mp3", f"{voice_id}_transcript.txt", f"{voice_id}.txt"):
-                        await client.delete(f"{purl}/api/contents/{prefix}drama3_voices/{name}", headers=phdrs)
+                    await _delete_id_everywhere(voice_id, clean_sub if clean_sub == "private_voices" else "")
                 else:
                     await client.put(f"{purl}/api/contents/{prefix}drama3_voices", headers=phdrs, json={"type": "directory"})
+                    dest_dir = f"{prefix}drama3_voices"
+                    if clean_sub:
+                        dest_dir = f"{prefix}drama3_voices/{clean_sub}"
+                        await client.put(f"{purl}/api/contents/{dest_dir}", headers=phdrs, json={"type": "directory"})
                     for fp in (wav_path, txt_path):
                         if fp and fp.is_file():
                             b64 = base64.b64encode(fp.read_bytes()).decode("ascii")
                             r_up = await client.put(
-                                f"{purl}/api/contents/{prefix}drama3_voices/{fp.name}",
+                                f"{purl}/api/contents/{dest_dir}/{fp.name}",
                                 headers=phdrs,
                                 json={"type": "file", "format": "base64", "content": b64},
                             )
                             if r_up.status_code not in (200, 201):
                                 return False
+
+                if sync_meta:
+                    meta_local = self._assets_dir() / "voices_meta.json"
+                    if meta_local.is_file():
+                        b64_meta = base64.b64encode(meta_local.read_bytes()).decode("ascii")
+                        await client.put(
+                            f"{purl}/api/contents/{prefix}drama3_voices/voices_meta.json",
+                            headers=phdrs,
+                            json={"type": "file", "format": "base64", "content": b64_meta},
+                        )
 
                 # 触发 Drama 3 免重启热重载音色缓存
                 base = self.tts_base_url

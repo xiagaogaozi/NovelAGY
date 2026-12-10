@@ -126,6 +126,11 @@ class SubmitPublicReq(BaseModel):
     note: str = ""
 
 
+class RenameVoiceReq(BaseModel):
+    new_voice_id: str | None = None
+    display_name: str | None = None
+
+
 PORTAL_HTML = """<!DOCTYPE html>
 <html lang="zh-CN">
 <head>
@@ -340,26 +345,26 @@ PORTAL_HTML = """<!DOCTYPE html>
       </div>
       <div class="grid-2">
         <div class="endpoint-card">
-          <h3>Fish Studio 兼容接口（NovelAGY / Fish 客户端）</h3>
+          <h3>Fish Studio 兼容接口（NovelAGY / Fish 客户端 · CF 直连）</h3>
           <div class="ep-row">
             <span id="epFishBase"></span>
-            <button class="btn btn-ghost" type="button" onclick="copyText(location.origin)">复制</button>
+            <button class="btn btn-ghost" type="button" onclick="copyText(TTS_ORIGIN)">复制</button>
           </div>
           <div class="ep-row">
             <span id="epFishTts"></span>
-            <button class="btn btn-ghost" type="button" onclick="copyText(location.origin + '/v1/tts')">复制</button>
+            <button class="btn btn-ghost" type="button" onclick="copyText(TTS_ORIGIN + '/v1/tts')">复制</button>
           </div>
           <div class="hint">鉴权头：<span class="mono">Authorization: Bearer &lt;你的API Key&gt;</span>；参数 <span class="mono">reference_id</span> 填音色 ID。</div>
         </div>
         <div class="endpoint-card">
-          <h3>OpenAI 兼容接口（SillyTavern 酒馆 / 通用客户端）</h3>
+          <h3>OpenAI 兼容接口（SillyTavern 酒馆 / 通用客户端 · CF 直连）</h3>
           <div class="ep-row">
             <span id="epOpenaiBase"></span>
-            <button class="btn btn-ghost" type="button" onclick="copyText(location.origin + '/v1')">复制</button>
+            <button class="btn btn-ghost" type="button" onclick="copyText(TTS_ORIGIN + '/v1')">复制</button>
           </div>
           <div class="ep-row">
             <span id="epOpenaiSpeech"></span>
-            <button class="btn btn-ghost" type="button" onclick="copyText(location.origin + '/v1/audio/speech')">复制</button>
+            <button class="btn btn-ghost" type="button" onclick="copyText(TTS_ORIGIN + '/v1/audio/speech')">复制</button>
           </div>
           <div class="hint">鉴权头：<span class="mono">Authorization: Bearer &lt;你的API Key&gt;</span>；参数 <span class="mono">voice</span> 填音色 ID。</div>
         </div>
@@ -405,6 +410,7 @@ PORTAL_HTML = """<!DOCTYPE html>
               <th>Key 预览</th>
               <th>角色</th>
               <th id="thKeyOwner" class="hidden">归属账号</th>
+              <th>调用次数</th>
               <th>状态</th>
               <th>操作</th>
             </tr>
@@ -419,8 +425,8 @@ PORTAL_HTML = """<!DOCTYPE html>
   <section id="panel-voices" class="hidden">
     <div id="uploadVoiceCard" class="card">
       <div class="card-title">
-        <span>上传音频炼制音色（支持私有保存或投稿至公共库）</span>
-        <span class="hint">支持 MP3 / WAV / M4A，沙盒离线 Whisper 自动识别台词</span>
+        <span>上传音频炼制音色（支持直接发布公共库免审核，或私有保存）</span>
+        <span class="hint">支持 MP3 / WAV / M4A，离线 Whisper 自动识别台词并热加载</span>
       </div>
       <form id="uploadVoiceForm">
         <div class="file-drop" onclick="document.getElementById('voiceFile').click()">
@@ -444,8 +450,8 @@ PORTAL_HTML = """<!DOCTYPE html>
           <div class="field">
             <label for="upTarget">保存目标</label>
             <select id="upTarget">
-              <option value="private">保存到「我的私有声音库」</option>
-              <option value="public_submit">投稿到「公共声音库」（待管理员审核）</option>
+              <option value="public_direct">直接发布到「公共声音库」（免审核，全员立即可用）</option>
+              <option value="private">保存到「我的私有声音库」（仅自己可见）</option>
             </select>
           </div>
         </div>
@@ -596,8 +602,35 @@ PORTAL_HTML = """<!DOCTYPE html>
   </div>
 </div>
 
+<!-- 修改音色 ID 与显示名弹窗 -->
+<div id="renameVoiceModal" class="modal-mask hidden">
+  <div class="card modal-card">
+    <div class="card-title">
+      <span>修改音色 ID 与显示名</span>
+      <button class="btn btn-ghost" type="button" onclick="closeRenameModal()">关闭</button>
+    </div>
+    <form id="renameVoiceForm">
+      <input id="rnTier" type="hidden" />
+      <input id="rnOldId" type="hidden" />
+      <div class="field">
+        <label for="rnNewId">音色 ID（英文字母/数字/_/-）</label>
+        <input id="rnNewId" type="text" required pattern="[A-Za-z0-9_-]{1,48}" />
+      </div>
+      <div class="field">
+        <label for="rnDisplayName">中文显示名</label>
+        <input id="rnDisplayName" type="text" maxlength="40" placeholder="例如 温柔女声" />
+      </div>
+      <button id="rnBtn" class="btn" type="submit" style="width:100%;">保存修改并热更新</button>
+      <div id="rnMsg" class="msg"></div>
+    </form>
+  </div>
+</div>
+
 <script>
 const TOKEN_KEY = "drama3_portal_session_v2";
+const APP_BASE = location.pathname.replace(/\\/+$/, "");
+let TTS_ORIGIN = "__TTS_PUBLIC_ORIGIN__";
+if (!TTS_ORIGIN || TTS_ORIGIN.startsWith("__")) TTS_ORIGIN = location.origin;
 let sessionToken = localStorage.getItem(TOKEN_KEY) || "";
 let currentUser = null;
 let isColabOnline = false;
@@ -627,8 +660,9 @@ function copyText(txt) {
 }
 
 async function apiFetch(path, opts = {}) {
+  const fullPath = path.startsWith("/") ? (APP_BASE + path) : path;
   const headers = Object.assign({}, opts.headers || {}, { "Authorization": "Bearer " + sessionToken });
-  const r = await fetch(path, Object.assign({}, opts, { headers }));
+  const r = await fetch(fullPath, Object.assign({}, opts, { headers }));
   if (r.status === 401) {
     logout("登录状态已过期，请重新登录");
     throw new Error("未登录");
@@ -662,28 +696,16 @@ function applyRoleUI(user) {
   document.getElementById("privateVoicesTitle").textContent = isAdmin ? "全站私有声音库" : "我的私有声音库（仅自己可见）";
   document.getElementById("uploadVoiceCard").classList.toggle("hidden", !isAdmin && !user.can_upload_voice);
 
-  const sel = document.getElementById("upTarget");
-  const hasDirect = Array.from(sel.options).some(o => o.value === "public_direct");
-  if (isAdmin && !hasDirect) {
-    const opt = document.createElement("option");
-    opt.value = "public_direct";
-    opt.textContent = "直接发布到「公共声音库」（管理员专属，全员立即可用）";
-    sel.insertBefore(opt, sel.firstChild);
-    sel.value = "public_direct";
-  } else if (!isAdmin && hasDirect) {
-    sel.querySelector('option[value="public_direct"]').remove();
-  }
-
-  document.getElementById("epFishBase").textContent = "Base URL: " + location.origin;
-  document.getElementById("epFishTts").textContent = "POST " + location.origin + "/v1/tts";
-  document.getElementById("epOpenaiBase").textContent = "Base URL: " + location.origin + "/v1";
-  document.getElementById("epOpenaiSpeech").textContent = "POST " + location.origin + "/v1/audio/speech";
+  document.getElementById("epFishBase").textContent = "Base URL: " + TTS_ORIGIN;
+  document.getElementById("epFishTts").textContent = "POST " + TTS_ORIGIN + "/v1/tts";
+  document.getElementById("epOpenaiBase").textContent = "Base URL: " + TTS_ORIGIN + "/v1";
+  document.getElementById("epOpenaiSpeech").textContent = "POST " + TTS_ORIGIN + "/v1/audio/speech";
 }
 
 async function initSession() {
   if (!sessionToken) return;
   try {
-    const r = await fetch("/portal-api/me", { headers: { "Authorization": "Bearer " + sessionToken } });
+    const r = await fetch(APP_BASE + "/portal-api/me", { headers: { "Authorization": "Bearer " + sessionToken } });
     if (!r.ok) { logout(); return; }
     const data = await r.json();
     currentUser = data.user;
@@ -746,17 +768,19 @@ async function loadKeys() {
 
   const tbody = document.getElementById("keysTbody");
   if (!keys.length) {
-    tbody.innerHTML = `<tr><td colspan="6" class="hint" style="text-align:center; padding:18px;">暂无 API Key，请在上方点击「生成新 Key」创建一个用于手机或酒馆。</td></tr>`;
+    tbody.innerHTML = `<tr><td colspan="7" class="hint" style="text-align:center; padding:18px;">暂无 API Key，请在上方点击「生成新 Key」创建一个用于手机或酒馆。</td></tr>`;
     return;
   }
   tbody.innerHTML = keys.map(k => {
     const kid = esc(k.id);
     const enabled = k.enabled !== false;
+    const reqCnt = Number(k.request_count || 0);
     return `<tr>
       <td>${esc(k.name)}</td>
-      <td class="mono">${esc(k.key_preview || k.id)}</td>
+      <td class="mono">${esc(k.key_preview || k.masked_key || k.id)}</td>
       <td><span class="badge">${esc(k.role || "tts_only")}</span></td>
       ${isAdmin ? `<td class="mono">${esc(k.owner_username || "-")}</td>` : ""}
+      <td class="mono">${reqCnt}</td>
       <td><span class="badge ${enabled ? 'online' : 'offline'}">${enabled ? '启用' : '停用'}</span></td>
       <td class="row" style="gap:6px;">
         <button class="btn btn-ghost" type="button" onclick="toggleKey('${kid}', ${!enabled})">${enabled ? '停用' : '启用'}</button>
@@ -787,16 +811,22 @@ async function deleteKey(kid) {
 
 function voiceCardHtml(v, tier) {
   const vid = esc(v.voice_id);
+  const dnameRaw = v.display_name || v.voice_id;
   const title = v.display_name && v.display_name !== v.voice_id ? `${esc(v.display_name)} <span class="mono hint">(${vid})</span>` : `<span class="mono">${vid}</span>`;
   const ownerTag = v.owner_username ? `<span class="badge" style="margin-left:6px;">@${esc(v.owner_username)}</span>` : "";
-  const audioSrc = `/portal-api/voices/audio/${tier}/${encodeURIComponent(v.voice_id)}?st=${encodeURIComponent(sessionToken)}&t=${Math.floor(v.updated_at || 0)}`;
+  const audioSrc = `${APP_BASE}/portal-api/voices/audio/${tier}/${encodeURIComponent(v.voice_id)}?st=${encodeURIComponent(sessionToken)}&t=${Math.floor(v.updated_at || 0)}`;
   const isAdmin = currentUser && currentUser.role === "admin";
+  const isMine = currentUser && v.owner_username && v.owner_username === currentUser.username;
+  const canEdit = tier === "private" || (tier === "public" && (isAdmin || isMine));
   let actions = `<button class="btn btn-ghost" type="button" onclick="copyText('${vid}')">复制 ID</button>`;
   if (isColabOnline && tier !== "pending") {
     actions += `<button class="btn btn-ghost" type="button" onclick="runTtsPreview('${vid}', this)">在线试听</button>`;
   }
+  if (canEdit && tier !== "pending") {
+    actions += `<button class="btn btn-ghost" type="button" data-tier="${tier}" data-vid="${vid}" data-dname="${esc(dnameRaw)}" onclick="openRenameModal(this)">改名/改ID</button>`;
+  }
   if (tier === "private") {
-    actions += `<button class="btn btn-ok" type="button" onclick="submitPrivateToPublic('${vid}')">投稿公共库</button>`;
+    actions += `<button class="btn btn-ok" type="button" onclick="submitPrivateToPublic('${vid}')">发布到公共库</button>`;
     actions += `<button class="btn btn-danger" type="button" onclick="deletePrivateVoice('${vid}')">删除</button>`;
   } else if (tier === "pending" && isAdmin) {
     actions += `<button class="btn btn-ok" type="button" onclick="approvePending('${vid}')">批准入公共库</button>`;
@@ -869,7 +899,7 @@ async function runTtsPreview(vid, btn) {
 }
 
 async function submitPrivateToPublic(vid) {
-  const dn = prompt(`将私有音色「${vid}」投稿至公共库（供管理员审核），可填写中文展示名（可留空）：`, "") ?? null;
+  const dn = prompt(`将私有音色「${vid}」直接发布到公共库（免审核，全员立即可用），可填写中文展示名（留空沿用原名）：`, "") ?? null;
   if (dn === null) return;
   const r = await apiFetch(`/portal-api/voices/private/${encodeURIComponent(vid)}/submit-public`, {
     method: "POST",
@@ -877,10 +907,20 @@ async function submitPrivateToPublic(vid) {
     body: JSON.stringify({ display_name: dn.trim() }),
   });
   const txt = await r.text();
-  if (!r.ok) return alert("投稿失败：" + txt.slice(0, 180));
-  alert("已提交到公共库审核队列，管理员审核通过后全员可用！");
+  if (!r.ok) return alert("发布失败：" + txt.slice(0, 180));
+  alert("已直接发布到公共声音库并热更新生效，全员立即可用！");
   await loadVoices();
 }
+
+function openRenameModal(btn) {
+  clearMsg("rnMsg");
+  document.getElementById("rnTier").value = btn.dataset.tier || "public";
+  document.getElementById("rnOldId").value = btn.dataset.vid || "";
+  document.getElementById("rnNewId").value = btn.dataset.vid || "";
+  document.getElementById("rnDisplayName").value = btn.dataset.dname || "";
+  document.getElementById("renameVoiceModal").classList.remove("hidden");
+}
+function closeRenameModal() { document.getElementById("renameVoiceModal").classList.add("hidden"); }
 
 async function deletePrivateVoice(vid) {
   if (!confirm(`确定删除私有音色「${vid}」吗？`)) return;
@@ -978,7 +1018,7 @@ document.getElementById("loginForm").addEventListener("submit", async (e) => {
   const btn = document.getElementById("loginBtn");
   btn.disabled = true;
   try {
-    const r = await fetch("/portal-api/login", {
+    const r = await fetch(APP_BASE + "/portal-api/login", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
@@ -991,7 +1031,35 @@ document.getElementById("loginForm").addEventListener("submit", async (e) => {
     if (!r.ok) return showMsg("loginMsg", d.detail || "账号或密码错误", true);
     sessionToken = d.token;
     localStorage.setItem(TOKEN_KEY, sessionToken);
-    await initSession();
+    await document.getElementById("renameVoiceForm").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  clearMsg("rnMsg");
+  const tier = document.getElementById("rnTier").value;
+  const oldId = document.getElementById("rnOldId").value;
+  const newId = document.getElementById("rnNewId").value.trim();
+  const dname = document.getElementById("rnDisplayName").value.trim();
+  const btn = document.getElementById("rnBtn");
+  btn.disabled = true; btn.textContent = "保存并热更新中...";
+  try {
+    const r = await apiFetch(`/portal-api/voices/${encodeURIComponent(tier)}/${encodeURIComponent(oldId)}`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ new_voice_id: newId, display_name: dname }),
+    });
+    const txt = await r.text();
+    let d = {}; try { d = JSON.parse(txt); } catch (_) {}
+    if (!r.ok) return showMsg("rnMsg", d.detail || txt.slice(0, 180), true);
+    showMsg("rnMsg", d.message || "修改成功！", false);
+    await loadVoices();
+    setTimeout(closeRenameModal, 700);
+  } catch (err) {
+    showMsg("rnMsg", "修改失败：" + err.message, true);
+  } finally {
+    btn.disabled = false; btn.textContent = "保存修改并热更新";
+  }
+});
+
+initSession();
   } catch (err) {
     showMsg("loginMsg", "网络异常：" + err.message, true);
   } finally {
@@ -1119,6 +1187,34 @@ document.getElementById("pwdForm").addEventListener("submit", async (e) => {
   setTimeout(closePwdModal, 900);
 });
 
+document.getElementById("renameVoiceForm").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  clearMsg("rnMsg");
+  const tier = document.getElementById("rnTier").value;
+  const oldId = document.getElementById("rnOldId").value;
+  const newId = document.getElementById("rnNewId").value.trim();
+  const dname = document.getElementById("rnDisplayName").value.trim();
+  const btn = document.getElementById("rnBtn");
+  btn.disabled = true; btn.textContent = "保存并热更新中...";
+  try {
+    const r = await apiFetch(`/portal-api/voices/${encodeURIComponent(tier)}/${encodeURIComponent(oldId)}`, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ new_voice_id: newId, display_name: dname }),
+    });
+    const txt = await r.text();
+    let d = {}; try { d = JSON.parse(txt); } catch (_) {}
+    if (!r.ok) return showMsg("rnMsg", d.detail || txt.slice(0, 180), true);
+    showMsg("rnMsg", d.message || "修改成功！", false);
+    await loadVoices();
+    setTimeout(closeRenameModal, 700);
+  } catch (err) {
+    showMsg("rnMsg", "修改失败：" + err.message, true);
+  } finally {
+    btn.disabled = false; btn.textContent = "保存修改并热更新";
+  }
+});
+
 initSession();
 </script>
 </body>
@@ -1181,6 +1277,23 @@ def create_tts_studio_app(colab_ctrl: ColabController, user_store: StudioUserSto
     def _internal_admin_key() -> str:
         return (colab_ctrl.tts_api_key or "").strip()
 
+    def _keys_sync_secret() -> str:
+        env_sec = (os.environ.get("NOVELAGY_KEYS_SYNC_SECRET") or "").strip()
+        if env_sec:
+            return env_sec
+        cfg = _read_json_dict(_assets_dir() / "drama3_config.json")
+        return str(cfg.get("vps_keys_sync_secret") or "").strip()
+
+    def _public_tts_origin() -> str:
+        env_dom = (os.environ.get("NOVELAGY_TTS_PUBLIC_DOMAIN") or "").strip().rstrip("/")
+        if env_dom:
+            return env_dom
+        cfg = _read_json_dict(_assets_dir() / "drama3_config.json")
+        cd = str(cfg.get("custom_domain") or "").strip().rstrip("/")
+        if cd:
+            return cd if cd.startswith(("http://", "https://")) else f"https://{cd}"
+        return "https://tts.nailong.win"
+
     async def get_current_user(
         request: Request,
         st: str | None = Query(default=None),
@@ -1220,6 +1333,53 @@ def create_tts_studio_app(colab_ctrl: ColabController, user_store: StudioUserSto
     def _save_local_keys_list(items: list[dict[str, Any]]) -> None:
         _write_json_atomic(_assets_dir() / "api_keys.json", {"version": 1, "keys": items}, mode=0o600)
 
+    def _serialize_sync_keys(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        out: list[dict[str, Any]] = []
+        for it in items:
+            kid = str(it.get("id") or "").strip()
+            kval = str(it.get("key") or "").strip()
+            if not kid or not kval:
+                continue
+            role = str(it.get("role") or "tts_only").strip()
+            if role not in ("tts_only", "voice_upload"):
+                role = "tts_only"
+            out.append(
+                {
+                    "id": kid,
+                    "name": str(it.get("name") or kid).strip()[:60],
+                    "key": kval,
+                    "role": role,
+                    "enabled": bool(it.get("enabled", True)),
+                }
+            )
+        return out
+
+    async def _push_keys_to_colab(items: list[dict[str, Any]], *, allow_empty: bool = False) -> bool:
+        """VPS 权威 Key 列表发生变更时，即时推送至 Colab POST /v1/admin/keys/sync（超时 5 秒，失败仅记录日志）。"""
+        base = colab_ctrl.tts_base_url
+        if not base:
+            return False
+        headers: dict[str, str] = {"Content-Type": "application/json"}
+        akey = _internal_admin_key()
+        if akey:
+            headers["Authorization"] = f"Bearer {akey}"
+        ssec = _keys_sync_secret()
+        if ssec:
+            headers["X-Sync-Secret"] = ssec
+        payload = {"keys": _serialize_sync_keys(items), "allow_empty": allow_empty}
+        try:
+            async with httpx.AsyncClient(
+                timeout=httpx.Timeout(connect=3.0, read=5.0, write=5.0, pool=3.0),
+                limits=httpx.Limits(max_keepalive_connections=0),
+            ) as client:
+                r = await client.post(f"{base}/v1/admin/keys/sync", headers=headers, json=payload)
+                if r.status_code == 200:
+                    return True
+                print(f"[TTSPortal] Key push returned HTTP {r.status_code} (will rely on Colab periodic pull)", flush=True)
+        except Exception as exc:
+            print(f"[TTSPortal] Key push skipped/failed (Colab may be offline): {exc}", flush=True)
+        return False
+
     async def _upstream_admin_call(method: str, path: str, json_body: dict[str, Any] | None = None, timeout: float = 30.0) -> httpx.Response | None:
         base = colab_ctrl.tts_base_url
         akey = _internal_admin_key()
@@ -1240,73 +1400,74 @@ def create_tts_studio_app(colab_ctrl: ColabController, user_store: StudioUserSto
             return None
 
     async def _list_all_drama3_keys() -> list[dict[str, Any]]:
-        resp = await _upstream_admin_call("GET", "/v1/admin/keys", timeout=10.0)
-        if resp is not None and resp.status_code == 200:
-            items = resp.json().get("keys") or []
-            if isinstance(items, list):
-                return items
         local = _load_local_keys_list()
+        # 旁路查询 Colab 统计的 request_count 与 last_used_at（超时 3 秒，不影响主列表）
+        stats_by_id: dict[str, dict[str, Any]] = {}
+        resp = await _upstream_admin_call("GET", "/v1/admin/keys", timeout=3.5)
+        if resp is not None and resp.status_code == 200:
+            remote_items = resp.json().get("keys") or []
+            if isinstance(remote_items, list):
+                for rk in remote_items:
+                    if isinstance(rk, dict) and rk.get("id"):
+                        stats_by_id[str(rk["id"])] = rk
         return [
             {
-                "id": it.get("id", ""),
-                "name": it.get("name", ""),
-                "role": it.get("role", "tts_only"),
+                "id": str(it.get("id") or ""),
+                "name": str(it.get("name") or ""),
+                "role": str(it.get("role") or "tts_only"),
                 "enabled": bool(it.get("enabled", True)),
                 "key_preview": _mask_key(str(it.get("key") or it.get("key_preview") or "")),
                 "created_at": it.get("created_at", 0),
+                "request_count": int((stats_by_id.get(str(it.get("id") or "")) or {}).get("request_count") or it.get("request_count") or 0),
+                "last_used_at": (stats_by_id.get(str(it.get("id") or "")) or {}).get("last_used_at") or it.get("last_used_at"),
             }
             for it in local
         ]
 
     async def _create_drama3_key(name: str, role: str) -> dict[str, Any]:
-        resp = await _upstream_admin_call("POST", "/v1/admin/keys", {"name": name, "role": role})
-        if resp is not None and resp.status_code in (200, 201):
-            entry = resp.json().get("key") or {}
-            if hasattr(colab_ctrl, "schedule_backup_from_colab"):
-                colab_ctrl.schedule_backup_from_colab()
-            return entry
-        # Colab 当前关机时，先写入沙盒持久化 api_keys.json（下次开机自动同步加载）
         kid = "k_" + secrets.token_hex(4)
         secret_val = "sk-d3-" + secrets.token_urlsafe(24)
         rec = {
             "id": kid,
             "name": name,
-            "role": role,
+            "role": role if role in ("tts_only", "voice_upload") else "tts_only",
             "key": secret_val,
             "enabled": True,
             "created_at": time.time(),
+            "request_count": 0,
+            "last_used_at": None,
         }
         items = _load_local_keys_list()
         items.append(rec)
         _save_local_keys_list(items)
+        await _push_keys_to_colab(items, allow_empty=False)
         return {**rec, "key_preview": _mask_key(secret_val)}
 
     async def _update_drama3_key(key_id: str, payload: dict[str, Any]) -> bool:
-        resp = await _upstream_admin_call("PATCH", f"/v1/admin/keys/{key_id}", payload)
-        if resp is not None and resp.status_code == 200:
-            if hasattr(colab_ctrl, "schedule_backup_from_colab"):
-                colab_ctrl.schedule_backup_from_colab()
-            return True
         items = _load_local_keys_list()
+        found = False
         for it in items:
             if it.get("id") == key_id:
                 if "name" in payload and payload["name"] is not None:
                     it["name"] = payload["name"]
                 if "enabled" in payload and payload["enabled"] is not None:
                     it["enabled"] = bool(payload["enabled"])
-                _save_local_keys_list(items)
-                return True
-        return False
+                if "role" in payload and payload["role"] in ("tts_only", "voice_upload"):
+                    it["role"] = payload["role"]
+                found = True
+                break
+        if not found:
+            return False
+        _save_local_keys_list(items)
+        await _push_keys_to_colab(items, allow_empty=False)
+        return True
 
     async def _delete_drama3_key(key_id: str) -> None:
-        resp = await _upstream_admin_call("DELETE", f"/v1/admin/keys/{key_id}")
-        if resp is not None and resp.status_code in (200, 404):
-            if hasattr(colab_ctrl, "schedule_backup_from_colab"):
-                colab_ctrl.schedule_backup_from_colab()
         items = _load_local_keys_list()
         new_items = [it for it in items if it.get("id") != key_id]
         if len(new_items) != len(items):
             _save_local_keys_list(new_items)
+            await _push_keys_to_colab(new_items, allow_empty=(len(new_items) == 0))
 
     # ---------- 辅助：扫描沙盒三层声音库（24x7 离线/在线全量可见） ----------
 
@@ -1332,8 +1493,10 @@ def create_tts_studio_app(colab_ctrl: ColabController, user_store: StudioUserSto
             if isinstance(voices_meta, dict):
                 m_entry = voices_meta.get(vid) or voices_meta.get(vid.split("_")[0])
             dname = vid
+            owner = ""
             if isinstance(m_entry, dict):
                 dname = str(m_entry.get("title") or m_entry.get("name") or m_entry.get("display_name") or vid)
+                owner = str(m_entry.get("owner_username") or "")
             elif isinstance(m_entry, str) and m_entry.strip():
                 dname = m_entry.strip()
             st = fp.stat()
@@ -1341,6 +1504,7 @@ def create_tts_studio_app(colab_ctrl: ColabController, user_store: StudioUserSto
                 {
                     "voice_id": vid,
                     "display_name": dname,
+                    "owner_username": owner,
                     "transcript": tr,
                     "duration_sec": _wav_duration(fp),
                     "size_bytes": st.st_size,
@@ -1406,6 +1570,16 @@ def create_tts_studio_app(colab_ctrl: ColabController, user_store: StudioUserSto
         out.sort(key=lambda x: x["updated_at"], reverse=True)
         return out
 
+    # ---------- 内部只读 Key 同步接口（供 Colab 开机与每 60s 定时拉取兜底） ----------
+
+    @studio.get("/internal/drama3-keys")
+    async def internal_drama3_keys(request: Request) -> dict[str, Any]:
+        expected = _keys_sync_secret()
+        provided = (request.headers.get("x-sync-secret") or "").strip()
+        if not expected or not provided or not hmac.compare_digest(provided, expected):
+            raise HTTPException(status_code=401, detail="Invalid sync secret")
+        return {"keys": _serialize_sync_keys(_load_local_keys_list())}
+
     # ---------- Colab 开机一次性签名音色包高速直拉（256-bit 随机令牌、阅后即焚） ----------
 
     @studio.get("/internal-bundle/{token}/{part_idx}")
@@ -1419,8 +1593,9 @@ def create_tts_studio_app(colab_ctrl: ColabController, user_store: StudioUserSto
 
     @studio.get("/", response_class=HTMLResponse)
     async def portal_home() -> HTMLResponse:
+        rendered = PORTAL_HTML.replace("__TTS_PUBLIC_ORIGIN__", _public_tts_origin())
         return HTMLResponse(
-            PORTAL_HTML,
+            rendered,
             headers={
                 "Cache-Control": "no-store",
                 "X-Content-Type-Options": "nosniff",
@@ -1658,7 +1833,7 @@ def create_tts_studio_app(colab_ctrl: ColabController, user_store: StudioUserSto
     async def portal_upload_voice(
         voice_id: str = Query(...),
         display_name: str = Query(default=""),
-        target: str = Query(default="private"),
+        target: str = Query(default="public_direct"),
         transcript: str = Query(default=""),
         start_sec: float | None = Query(default=None),
         end_sec: float | None = Query(default=None),
@@ -1671,9 +1846,9 @@ def create_tts_studio_app(colab_ctrl: ColabController, user_store: StudioUserSto
         vid = voice_id.strip()
         if not _VOICE_ID_RE.fullmatch(vid):
             raise HTTPException(status_code=400, detail="音色 ID 仅支持 1~48 位字母、数字、下划线或短横线")
-        if target == "public_direct" and not is_admin:
-            raise HTTPException(status_code=403, detail="普通用户不能直接写入公共库，请选择「投稿到公共库」")
-        if target not in ("private", "public_submit", "public_direct"):
+        # 公共库上传免审核：public_submit 与 public_direct 均直接写入公共库立即生效
+        effective_target = "public_direct" if target in ("public_direct", "public_submit") else target
+        if effective_target not in ("private", "public_direct"):
             raise HTTPException(status_code=400, detail="无效保存目标")
 
         raw = await file.read()
@@ -1682,23 +1857,23 @@ def create_tts_studio_app(colab_ctrl: ColabController, user_store: StudioUserSto
         if len(raw) > 80 * 1024 * 1024:
             raise HTTPException(status_code=413, detail="单个音频文件不能超过 80MB")
 
-        pub_ids = {v["voice_id"] for v in _scan_public_voices()}
-        if target == "private" and vid in pub_ids:
+        pub_list = _scan_public_voices()
+        pub_map = {v["voice_id"]: v for v in pub_list}
+        if effective_target == "private" and vid in pub_map:
             raise HTTPException(status_code=409, detail=f"音色 ID「{vid}」与公共库重名，请换一个 ID")
+        if effective_target == "public_direct" and vid in pub_map:
+            existing_owner = str(pub_map[vid].get("owner_username") or "")
+            if not is_admin and existing_owner != user["username"]:
+                raise HTTPException(status_code=409, detail=f"公共音色 ID「{vid}」已存在，请换一个新的 ID")
 
         ad = _assets_dir()
-        if target == "private":
-            dest_dir = ad / "private_voices"
-        elif target == "public_submit":
-            dest_dir = ad / "pending_voices"
-        else:
-            dest_dir = ad / "drama3_fast"
+        dest_dir = (ad / "private_voices") if effective_target == "private" else (ad / "drama3_fast")
         dest_dir.mkdir(parents=True, exist_ok=True)
 
         wav_path = dest_dir / f"{vid}.wav"
         txt_path = dest_dir / f"{vid}_transcript.txt"
 
-        # 1. 沙盒本地 ffmpeg 裁剪提纯 + 离线 faster-whisper 自动识别台词（Colab 关机也能传！）
+        # 1. 本地 ffmpeg 裁剪提纯 + 离线 faster-whisper 自动识别台词
         duration_sec = await asyncio.to_thread(
             colab_ctrl._prepare_reference_wav,
             raw,
@@ -1720,7 +1895,7 @@ def create_tts_studio_app(colab_ctrl: ColabController, user_store: StudioUserSto
         wav_b64 = base64.b64encode(wav_path.read_bytes()).decode("ascii")
         hot_ok = False
 
-        if target == "private":
+        if effective_target == "private":
             meta_p = dest_dir / "private_meta.json"
             meta = _read_json_dict(meta_p)
             existing = meta.get(vid) if isinstance(meta.get(vid), dict) else {}
@@ -1741,37 +1916,180 @@ def create_tts_studio_app(colab_ctrl: ColabController, user_store: StudioUserSto
                 timeout=120.0,
             )
             hot_ok = bool(r_up is not None and r_up.status_code in (200, 201))
-            msg = f"私有音色「{vid}」炼制成功（{duration_sec:.1f}s）" + ("，已热加载至在线 Colab 立即可用！" if hot_ok else "，下次 Colab 开机自动加载！")
+            if not hot_ok:
+                hot_ok = await colab_ctrl._hot_sync_voice_to_colab(vid, wav_path, txt_path, delete=False, subdir="private_voices", sync_meta=False)
+            msg = f"私有音色「{dname} ({vid})」炼制成功（{duration_sec:.1f}s）" + ("，已热加载立即可用！" if hot_ok else "，已保存！")
 
-        elif target == "public_submit":
-            sub_meta = {
-                "voice_id": vid,
-                "display_name": dname,
-                "owner_username": user["username"],
-                "transcript": final_tr,
-                "submitted_at": time.time(),
-            }
-            _write_json_atomic(dest_dir / f"{vid}_submission.json", sub_meta)
-            await _upstream_admin_call(
-                "POST",
-                "/v1/voices/submit-public",
-                {"voice_id": vid, "display_name": dname, "transcript": final_tr, "audio_base64": wav_b64, "filename": f"{vid}.wav"},
-                timeout=90.0,
-            )
-            msg = f"音色「{vid}」（{duration_sec:.1f}s）已投稿至公共库审核队列，管理员审核通过后全员可用！"
-
-        else:  # public_direct (admin)
+        else:  # public_direct（免审核直接写入公共库）
             meta_p = ad / "voices_meta.json"
             meta = _read_json_dict(meta_p)
+            meta_entry = {
+                "title": dname,
+                "name": dname,
+                "languages": ["zh"],
+                "owner_username": user["username"],
+            }
             if isinstance(meta.get("voices"), dict):
-                meta["voices"][vid] = {"name": dname, "lang": "zh"}
+                meta["voices"][vid] = meta_entry
             else:
-                meta[vid] = {"name": dname, "lang": "zh"}
+                meta[vid] = meta_entry
             _write_json_atomic(meta_p, meta)
-            hot_ok = await colab_ctrl._hot_sync_voice_to_colab(vid, wav_path, txt_path, delete=False)
-            msg = f"公共音色「{vid}」发布成功（{duration_sec:.1f}s）" + ("，已热加载生效！" if hot_ok else "，下次开机自动加载！")
+            hot_ok = await colab_ctrl._hot_sync_voice_to_colab(vid, wav_path, txt_path, delete=False, subdir="drama3_fast", sync_meta=True)
+            msg = f"公共音色「{dname} ({vid})」发布成功（{duration_sec:.1f}s）" + ("，免审核已热加载全员可用！" if hot_ok else "，已入公共库，下次开机自动加载！")
 
-        return {"ok": True, "voice_id": vid, "transcript": final_tr, "hot_reloaded": hot_ok, "message": msg}
+        return {"ok": True, "voice_id": vid, "display_name": dname, "transcript": final_tr, "hot_reloaded": hot_ok, "message": msg}
+
+    @studio.patch("/portal-api/voices/{tier}/{voice_id}")
+    async def portal_rename_voice(
+        tier: str,
+        voice_id: str,
+        req: RenameVoiceReq,
+        user: dict[str, Any] = Depends(get_current_user),
+    ) -> dict[str, Any]:
+        """修改音色的 ID 名和中文显示名，同步重命名磁盘文件、更新元数据并热重载在线 Colab。"""
+        if tier not in ("public", "private"):
+            raise HTTPException(status_code=400, detail="仅支持修改 public 或 private 音色")
+        if not _VOICE_ID_RE.fullmatch(voice_id):
+            raise HTTPException(status_code=400, detail="原音色 ID 格式非法")
+
+        new_id = (req.new_voice_id if req.new_voice_id is not None else voice_id).strip()
+        if not _VOICE_ID_RE.fullmatch(new_id):
+            raise HTTPException(status_code=400, detail="新音色 ID 仅支持 1~48 位字母、数字、下划线或短横线")
+        is_admin = user["role"] == "admin"
+        ad = _assets_dir()
+
+        if tier == "private":
+            priv_dir = ad / "private_voices"
+            meta_p = priv_dir / "private_meta.json"
+            meta = _read_json_dict(meta_p)
+            src_wav = priv_dir / f"{voice_id}.wav"
+            if not src_wav.is_file():
+                raise HTTPException(status_code=404, detail="未找到该私有音色")
+            old_m = meta.get(voice_id) if isinstance(meta.get(voice_id), dict) else {}
+            owner = str(old_m.get("owner_username") or "")
+            if not is_admin and owner != user["username"]:
+                raise HTTPException(status_code=403, detail="无权修改他人的私有音色")
+
+            if new_id != voice_id:
+                pub_ids = {v["voice_id"] for v in _scan_public_voices()}
+                if new_id in pub_ids or (priv_dir / f"{new_id}.wav").is_file():
+                    raise HTTPException(status_code=409, detail=f"目标音色 ID「{new_id}」已被占用，请换一个")
+                dst_wav = priv_dir / f"{new_id}.wav"
+                os.replace(src_wav, dst_wav)
+                for src_name, dst_name in (
+                    (f"{voice_id}_transcript.txt", f"{new_id}_transcript.txt"),
+                    (f"{voice_id}.txt", f"{new_id}.txt"),
+                ):
+                    if (priv_dir / src_name).is_file():
+                        os.replace(priv_dir / src_name, priv_dir / dst_name)
+                store.unbind_private_voice(voice_id)
+                if owner:
+                    store.bind_private_voice(owner, new_id)
+            else:
+                dst_wav = src_wav
+
+            dst_txt = priv_dir / f"{new_id}_transcript.txt"
+            if not dst_txt.is_file():
+                dst_txt = priv_dir / f"{new_id}.txt"
+            new_dname = (req.display_name if req.display_name is not None else str(old_m.get("display_name") or new_id)).strip()[:40] or new_id
+            if new_id != voice_id and voice_id in meta:
+                del meta[voice_id]
+            meta[new_id] = {
+                "voice_id": new_id,
+                "display_name": new_dname,
+                "owner_username": owner or user["username"],
+                "updated_at": time.time(),
+            }
+            _write_json_atomic(meta_p, meta)
+
+            hot_ok = await colab_ctrl._hot_sync_voice_to_colab(
+                new_id,
+                dst_wav,
+                dst_txt if dst_txt.is_file() else None,
+                delete=False,
+                subdir="private_voices",
+                delete_voice_ids=[voice_id] if new_id != voice_id else None,
+                sync_meta=False,
+            )
+            return {
+                "ok": True,
+                "voice_id": new_id,
+                "display_name": new_dname,
+                "hot_reloaded": hot_ok,
+                "message": f"私有音色已更新为「{new_dname} ({new_id})」" + ("并已热生效" if hot_ok else ""),
+            }
+
+        # tier == "public"
+        src_folder: Path | None = None
+        src_sub = ""
+        for sub_name, folder in (("drama3_fast", ad / "drama3_fast"), ("public_hub", ad / "public_hub"), ("", ad)):
+            if (folder / f"{voice_id}.wav").is_file():
+                src_folder = folder
+                src_sub = sub_name
+                break
+        if src_folder is None:
+            raise HTTPException(status_code=404, detail="未找到该公共音色")
+
+        meta_p = ad / "voices_meta.json"
+        meta = _read_json_dict(meta_p)
+        container = meta["voices"] if isinstance(meta.get("voices"), dict) else meta
+        old_entry = container.get(voice_id)
+        old_owner = str(old_entry.get("owner_username") or "") if isinstance(old_entry, dict) else ""
+        if not is_admin and old_owner != user["username"]:
+            raise HTTPException(status_code=403, detail="仅管理员或该音色上传者可修改公共音色")
+
+        src_wav = src_folder / f"{voice_id}.wav"
+        if new_id != voice_id:
+            pub_ids = {v["voice_id"] for v in _scan_public_voices()}
+            if new_id in pub_ids:
+                raise HTTPException(status_code=409, detail=f"目标公共音色 ID「{new_id}」已存在，请换一个")
+            dst_wav = src_folder / f"{new_id}.wav"
+            os.replace(src_wav, dst_wav)
+            for src_name, dst_name in (
+                (f"{voice_id}_transcript.txt", f"{new_id}_transcript.txt"),
+                (f"{voice_id}.txt", f"{new_id}.txt"),
+            ):
+                if (src_folder / src_name).is_file():
+                    os.replace(src_folder / src_name, src_folder / dst_name)
+        else:
+            dst_wav = src_wav
+
+        dst_txt = src_folder / f"{new_id}_transcript.txt"
+        if not dst_txt.is_file():
+            dst_txt = src_folder / f"{new_id}.txt"
+
+        old_dname = (
+            str(old_entry.get("title") or old_entry.get("name") or voice_id)
+            if isinstance(old_entry, dict)
+            else (old_entry.strip() if isinstance(old_entry, str) and old_entry.strip() else voice_id)
+        )
+        new_dname = (req.display_name if req.display_name is not None else old_dname).strip()[:40] or new_id
+        new_entry: dict[str, Any] = dict(old_entry) if isinstance(old_entry, dict) else {"languages": ["zh"]}
+        new_entry["title"] = new_dname
+        new_entry["name"] = new_dname
+        if old_owner:
+            new_entry["owner_username"] = old_owner
+        if new_id != voice_id and voice_id in container:
+            del container[voice_id]
+        container[new_id] = new_entry
+        _write_json_atomic(meta_p, meta)
+
+        hot_ok = await colab_ctrl._hot_sync_voice_to_colab(
+            new_id,
+            dst_wav,
+            dst_txt if dst_txt.is_file() else None,
+            delete=False,
+            subdir=src_sub,
+            delete_voice_ids=[voice_id] if new_id != voice_id else None,
+            sync_meta=True,
+        )
+        return {
+            "ok": True,
+            "voice_id": new_id,
+            "display_name": new_dname,
+            "hot_reloaded": hot_ok,
+            "message": f"公共音色已更新为「{new_dname} ({new_id})」" + ("并已热生效" if hot_ok else ""),
+        }
 
     @studio.post("/portal-api/voices/private/{voice_id}/submit-public")
     async def portal_submit_private_to_public(
@@ -1779,6 +2097,7 @@ def create_tts_studio_app(colab_ctrl: ColabController, user_store: StudioUserSto
         req: SubmitPublicReq,
         user: dict[str, Any] = Depends(get_current_user),
     ) -> dict[str, Any]:
+        """将私有音色免审核直接发布到公共声音库并热重载全员生效。"""
         if not _VOICE_ID_RE.fullmatch(voice_id):
             raise HTTPException(status_code=400, detail="非法音色 ID")
         ad = _assets_dir()
@@ -1789,33 +2108,34 @@ def create_tts_studio_app(colab_ctrl: ColabController, user_store: StudioUserSto
             raise HTTPException(status_code=404, detail="未找到该私有音色")
         meta = _read_json_dict(priv_dir / "private_meta.json").get(voice_id) or {}
         if user["role"] != "admin" and str(meta.get("owner_username") or "") != user["username"]:
-            raise HTTPException(status_code=403, detail="只能投稿自己的私有音色")
+            raise HTTPException(status_code=403, detail="只能发布自己的私有音色")
 
-        pend_dir = ad / "pending_voices"
-        pend_dir.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(src_wav, pend_dir / f"{voice_id}.wav")
+        pub_ids = {v["voice_id"] for v in _scan_public_voices()}
+        if voice_id in pub_ids and user["role"] != "admin":
+            raise HTTPException(status_code=409, detail=f"公共库已存在同名 ID「{voice_id}」，请先改名后再发布")
+
+        fast_dir = ad / "drama3_fast"
+        fast_dir.mkdir(parents=True, exist_ok=True)
+        dst_wav = fast_dir / f"{voice_id}.wav"
+        dst_txt = fast_dir / f"{voice_id}_transcript.txt"
+        shutil.copy2(src_wav, dst_wav)
         tr = src_txt.read_text(encoding="utf-8", errors="replace").strip() if src_txt.is_file() else ""
-        (pend_dir / f"{voice_id}_transcript.txt").write_text(tr + "\n", encoding="utf-8")
+        dst_txt.write_text(tr + "\n", encoding="utf-8")
         dname = (req.display_name or meta.get("display_name") or voice_id).strip()[:40]
-        _write_json_atomic(
-            pend_dir / f"{voice_id}_submission.json",
-            {
-                "voice_id": voice_id,
-                "display_name": dname,
-                "owner_username": user["username"],
-                "transcript": tr,
-                "note": req.note[:200],
-                "submitted_at": time.time(),
-            },
+
+        meta_p = ad / "voices_meta.json"
+        vmeta = _read_json_dict(meta_p)
+        v_entry = {"title": dname, "name": dname, "languages": ["zh"], "owner_username": user["username"]}
+        if isinstance(vmeta.get("voices"), dict):
+            vmeta["voices"][voice_id] = v_entry
+        else:
+            vmeta[voice_id] = v_entry
+        _write_json_atomic(meta_p, vmeta)
+
+        hot_ok = await colab_ctrl._hot_sync_voice_to_colab(
+            voice_id, dst_wav, dst_txt, delete=False, subdir="drama3_fast", sync_meta=True
         )
-        wav_b64 = base64.b64encode(src_wav.read_bytes()).decode("ascii")
-        await _upstream_admin_call(
-            "POST",
-            "/v1/voices/submit-public",
-            {"voice_id": voice_id, "display_name": dname, "transcript": tr, "audio_base64": wav_b64, "filename": f"{voice_id}.wav"},
-            timeout=90.0,
-        )
-        return {"ok": True, "voice_id": voice_id}
+        return {"ok": True, "voice_id": voice_id, "display_name": dname, "hot_reloaded": hot_ok}
 
     @studio.delete("/portal-api/voices/private/{voice_id}")
     async def portal_delete_private_voice(

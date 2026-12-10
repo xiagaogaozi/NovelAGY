@@ -317,9 +317,22 @@ def create_app(config: ServerConfig | None = None, backend: Any | None = None) -
             studio_task = asyncio.create_task(studio_server.serve())
             print(f"[NovelAGY] 独立 TTS 音色工坊网关已监听 http://127.0.0.1:{studio_port}")
 
+        async def _auto_attach_keepalive() -> None:
+            await asyncio.sleep(3.0)
+            try:
+                if await colab.probe_tts_health(timeout=4.0) is not None:
+                    res = await colab.ensure_keepalive_cell_attached()
+                    if res.get("ok"):
+                        print(f"[NovelAGY] 已自动附着到在线 Colab 单单元格循环保活 (kernel={res.get('kernel_id', '')[:8]})")
+            except Exception:
+                pass
+
+        attach_ka_task = asyncio.create_task(_auto_attach_keepalive())
+
         try:
             yield
         finally:
+            attach_ka_task.cancel()
             if studio_server is not None:
                 studio_server.should_exit = True
             if studio_task is not None:
