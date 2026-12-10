@@ -823,4 +823,37 @@ def test_tts_portal_key_sync_voice_rename_and_direct_public_upload(tmp_path: Pat
     assert (assets_dir / "drama3_fast" / "bob_priv_2.wav").is_file()
 
 
+def test_persistent_token_survives_plugin_dir_wipe_and_health_reports_version(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """验证配对 Token 双份持久化（删掉插件内 .pairing_token 仍恢复原值），且 /api/health 返回 plugin_version。"""
+    import config as cfg_mod
+
+    plugin_tok = tmp_path / "plugin" / ".pairing_token"
+    home_tok = tmp_path / "home" / ".novelagy" / "pairing_token"
+    monkeypatch.delenv("NOVELAGY_TOKEN", raising=False)
+    monkeypatch.setattr(cfg_mod, "TOKEN_FILE", plugin_tok)
+    monkeypatch.setattr(cfg_mod, "PERSISTENT_TOKEN_FILE", home_tok)
+
+    tok1 = cfg_mod.load_or_create_token()
+    assert tok1 and plugin_tok.read_text(encoding="utf-8").strip() == tok1
+    assert home_tok.read_text(encoding="utf-8").strip() == tok1
+
+    # 模拟重装插件删除插件内 .pairing_token，重启后应自动恢复完全一致的 Token
+    plugin_tok.unlink()
+    tok2 = cfg_mod.load_or_create_token()
+    assert tok2 == tok1
+    assert plugin_tok.read_text(encoding="utf-8").strip() == tok1
+
+    cfg = ServerConfig(novels_root=tmp_path / "novels", pairing_token=tok1)
+    app = create_app(cfg, backend=_MockAgentBackend())
+    client = TestClient(app)
+    resp = client.get("/api/health", headers={"Authorization": f"Bearer {tok1}"})
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["status"] == "ok"
+    assert isinstance(body.get("plugin_version"), str) and body["plugin_version"] != ""
+
+
+
 

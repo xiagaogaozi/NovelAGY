@@ -8,6 +8,7 @@ import json
 import os
 import shutil
 import socket
+import subprocess
 import sys
 import time
 import uuid
@@ -28,7 +29,13 @@ from igs_host_api import register_igs_routes
 from igs_store import IGSStore, IGSStoreError
 from igs_updater import IGSUpdater
 from tts_studio_web import create_tts_studio_app
-from config import ServerConfig, load_or_create_token
+from config import (
+    PLUGIN_ROOT,
+    ServerConfig,
+    load_or_create_token,
+    load_pairing_state,
+    save_pairing_state,
+)
 from conversation_store import ConversationStore
 from novel_store import NovelStore, NovelStoreError
 from watcher import NovelFileWatcher
@@ -136,9 +143,138 @@ def _is_virtual_iface(name: str) -> bool:
     return any(k in lower for k in virtual_keywords)
 
 
-def get_lan_ip() -> str:
-    """探测本机真实局域网 IPv4 地址（排除 Clash/TUN/WSL/Tailscale 等虚拟网卡）。"""
+def get_plugin_version_info() -> dict[str, Any]:
+    """实时读取服务端 plugin.json 版本号与当前 Git 短提交号。"""
+    version = "0.0.0"
+    manifest = PLUGIN_ROOT / "plugin.json"
+    if manifest.is_file():
+        try:
+            data = json.loads(manifest.read_text(encoding="utf-8"))
+            version = str(data.get("version") or version)
+        except Exception:
+            pass
+    is_git = (PLUGIN_ROOT / ".git").exists()
+    commit = ""
+    if is_git:
+        try:
+            res = subprocess.run(
+                ["git", "rev-parse", "--short", "HEAD"],
+                cwd=str(PLUGIN_ROOT),
+                capture_output=True,
+                text=True,
+                timeout=3,
+            )
+            if res.returncode == 0:
+                commit = res.stdout.strip()
+        except Exception:
+            pass
+    return {
+        "version": version,
+        "commit": commit,
+        "is_git_repo": is_git,
+    }
+
+
+def _perform_plugin_git_update() -> dict[str, Any]:
+    """从 origin/main 拉取最新服务端插件代码（仅 fast-forward，不动用户小说与 Token）。"""
+    before = get_plugin_version_info()
+    if not before["is_git_repo"]:
+        return {
+            "ok": False,
+            "updated": False,
+            "restarting": False,
+            "version": before["version"],
+            "commit": before["commit"],
+            "message": "当前服务端不是 Git 仓库，无法自动拉取更新",
+        }
+    env = os.environ.copy()
+    env.setdefault("GODEBUG", "tlsmlkem=0")
+    try:
+        fetch = subprocess.run(
+            ["git", "fetch", "origin", "main", "--tags"],
+            cwd=str(PLUGIN_ROOT),
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        if fetch.returncode != 0:
+            err = (fetch.stderr or fetch.stdout or "git fetch 失败").strip().splitlines()[-1][:160]
+            return {
+                "ok": False,
+                "updated": False,
+                "restarting": False,
+                "version": before["version"],
+                "commit": before["commit"],
+                "message": f"检查服务端更新失败：{err}",
+            }
+        local_head = subprocess.run(
+            ["git", "rev-parse", "HEAD"],
+            cwd=str(PLUGIN_ROOT),
+            capture_output=True,
+            text=True,
+            timeout=5,
+        ).stdout.strip()
+        remote_head = subprocess.run(
+            ["git", "rev-parse", "origin/main"],
+            cwd=str(PLUGIN_ROOT),
+            capture_output=True,
+            text=True,
+            timeout=5,
+        ).stdout.strip()
+        if local_head and remote_head and local_head == remote_head:
+            return {
+                "ok": True,
+                "updated": False,
+                "restarting": False,
+                "version": before["version"],
+                "commit": before["commit"],
+                "message": f"服务端已是最新（v{before['version']}）",
+            }
+        pull = subprocess.run(
+            ["git", "pull", "--ff-only", "origin", "main"],
+            cwd=str(PLUGIN_ROOT),
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=45,
+        )
+        if pull.returncode != 0:
+            err = (pull.stderr or pull.stdout or "git pull 失败").strip().splitlines()[-1][:160]
+            return {
+                "ok": False,
+                "updated": False,
+                "restarting": False,
+                "version": before["version"],
+                "commit": before["commit"],
+                "message": f"拉取服务端更新失败：{err}",
+            }
+        after = get_plugin_version_info()
+        return {
+            "ok": True,
+            "updated": True,
+            "restarting": False,
+            "previous_version": before["version"],
+            "previous_commit": before["commit"],
+            "version": after["version"],
+            "commit": after["commit"],
+            "message": f"服务端已更新至 v{after['version']} ({after['commit']})",
+        }
+    except Exception as exc:
+        return {
+            "ok": False,
+            "updated": False,
+            "restarting": False,
+            "version": before["version"],
+            "commit": before["commit"],
+            "message": f"更新异常：{exc}",
+        }
+
+
+def get_lan_ip(preferred_ip: str = "") -> str:
+    """探测本机真实局域网 IPv4 地址（排除虚拟网卡，并优先沿用上次固化 IP 防止二维码变化）。"""
     candidates: list[tuple[int, str]] = []
+    valid_ips: set[str] = set()
     for iface_name, addrs in psutil.net_if_addrs().items():
         if _is_virtual_iface(iface_name):
             continue
@@ -152,6 +288,7 @@ def get_lan_ip() -> str:
                 continue
             if ip_obj.is_loopback or ip_obj.is_link_local or ip_str.startswith("198.18."):
                 continue
+            valid_ips.add(ip_str)
             if ip_str.startswith("192.168."):
                 priority = 0
             elif ip_str.startswith("10."):
@@ -163,6 +300,9 @@ def get_lan_ip() -> str:
             if "wlan" in iface_name.lower() or "wi-fi" in iface_name.lower() or "以太网" in iface_name.lower():
                 priority -= 1
             candidates.append((priority, ip_str))
+
+    if preferred_ip and preferred_ip in valid_ips:
+        return preferred_ip
 
     if candidates:
         candidates.sort(key=lambda x: x[0])
@@ -204,7 +344,11 @@ def build_pairing_info(config: ServerConfig, advertise_ip: str | None = None) ->
         display_url = f"{scheme}://{host}{port_part}{base_path}"
         return info, display_url
 
-    ip = advertise_ip or get_lan_ip()
+    saved_state = load_pairing_state()
+    preferred_ip = str(saved_state.get("lan_ip") or "")
+    ip = advertise_ip or get_lan_ip(preferred_ip=preferred_ip)
+    if ip and ip != "127.0.0.1":
+        save_pairing_state({"lan_ip": ip, "port": config.port})
     info = {
         "scheme": "http",
         "host": ip,
@@ -351,14 +495,44 @@ def create_app(config: ServerConfig | None = None, backend: Any | None = None) -
 
     @app.get("/api/health", dependencies=[Depends(verify_token)])
     async def health() -> dict[str, Any]:
+        ver = get_plugin_version_info()
         return {
             "status": "ok",
             "host_name": socket.gethostname(),
+            "plugin_version": ver["version"],
+            "git_commit": ver["commit"],
+            "can_self_update": ver["is_git_repo"],
             "novels_root": str(cfg.novels_root),
             "agy_available": bool(shutil.which(cfg.agy_bin)),
             "active_tasks": len(active_tasks),
             "online_clients": len(hub._clients),
         }
+
+    @app.post("/api/plugin/update", dependencies=[Depends(verify_token)])
+    async def update_server_plugin() -> dict[str, Any]:
+        """供手机端「同步刷新项目与模型」联动检查并拉取服务端最新更新；有新版本且空闲时自动平滑重启。"""
+        result = await asyncio.to_thread(_perform_plugin_git_update)
+        if result.get("updated"):
+            if active_tasks:
+                result["restarting"] = False
+                result["message"] = (
+                    f"服务端代码已更新至 v{result.get('version', '')}，当前有生成任务进行中，待空闲重启后生效"
+                )
+            else:
+                result["restarting"] = True
+                result["message"] = f"服务端已更新至 v{result.get('version', '')}，正在平滑重启生效..."
+
+                async def _restart_soon() -> None:
+                    await asyncio.sleep(0.35)
+                    try:
+                        if hasattr(agent, "stop"):
+                            await agent.stop()
+                    finally:
+                        # 退出码 75：通知守护脚本 / 桌面 sidecar 立即重新拉起新版服务
+                        os._exit(75)
+
+                asyncio.create_task(_restart_soon())
+        return result
 
     @app.get("/api/local/pairing_info")
     async def local_pairing_info(request: Request) -> dict[str, Any]:
@@ -1054,17 +1228,26 @@ def create_app(config: ServerConfig | None = None, backend: Any | None = None) -
 
 
 def pick_available_port(host: str, preferred_port: int, max_tries: int = 20) -> int:
-    """若首选端口被占用（如 Tailscale/WSL 占用），自动顺延寻找可用端口；启用 SO_REUSEADDR 避免 Linux TIME_WAIT 误判漂移。"""
-    for offset in range(max_tries):
-        candidate = preferred_port + offset
+    """优先锁定首选端口（重启时短等最多 2.4s 释放），避免无故漂移导致二维码端口号变化。"""
+    def _can_bind(port: int) -> bool:
         with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
             if os.name != "nt":
                 s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
             try:
-                s.bind((host, candidate))
-                return candidate
+                s.bind((host, port))
+                return True
             except OSError:
-                continue
+                return False
+
+    for _ in range(6):
+        if _can_bind(preferred_port):
+            return preferred_port
+        time.sleep(0.4)
+
+    for offset in range(1, max_tries):
+        candidate = preferred_port + offset
+        if _can_bind(candidate):
+            return candidate
     return preferred_port
 
 

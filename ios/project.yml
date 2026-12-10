@@ -10,7 +10,7 @@ settings:
   base:
     SWIFT_VERSION: "5.9"
     PRODUCT_NAME: NovelAGY
-    MARKETING_VERSION: "1.3.1"
+    MARKETING_VERSION: "1.3.2"
     CURRENT_PROJECT_VERSION: "1"
     GENERATE_INFOPLIST_FILE: YES
     DEVELOPMENT_TEAM: ""
@@ -68,6 +68,7 @@ targets:
     settings:
       base:
         INFOPLIST_FILE: NovelAGY/Info.plist
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
 schemes:
   NovelAGY:
     build:

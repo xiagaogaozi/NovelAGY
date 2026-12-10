@@ -94,6 +94,9 @@ def upsert_version(
     app["versions"] = versions[:30]
 
     # 同时保留顶层最新字段，兼容 AltStore / ESign / 旧版解析器
+    icon_with_ver = f"{ICON_URL}?v={ver}"
+    data["iconURL"] = icon_with_ver
+    app["iconURL"] = icon_with_ver
     app["version"] = ver
     app["versionDate"] = pub_date
     app["versionDescription"] = desc

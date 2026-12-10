@@ -566,6 +566,21 @@ struct AGYAppSettingsSheet: View {
 
     let onDidDisconnect: () -> Void
 
+    private var appVersionDisplay: String {
+        let shortVer = (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "1.0.0"
+        let buildNum = (Bundle.main.infoDictionary?["CFBundleVersion"] as? String) ?? "1"
+        return "v\(shortVer) (build \(buildNum))"
+    }
+
+    private var serverVersionDisplay: String {
+        let ver = connection.serverPluginVersion.trimmingCharacters(in: .whitespacesAndNewlines)
+        let commit = connection.serverGitCommit.trimmingCharacters(in: .whitespacesAndNewlines)
+        if ver.isEmpty {
+            return connection.isConnected ? "旧版服务端（未上报）" : "未获取"
+        }
+        return commit.isEmpty ? "v\(ver)" : "v\(ver) (\(commit))"
+    }
+
     var body: some View {
         let p = theme.palette
         NavigationStack {
@@ -701,6 +716,9 @@ struct AGYAppSettingsSheet: View {
                                 Text(connection.pairing?.displayAddress ?? "未配置地址")
                                     .font(.caption)
                                     .foregroundColor(p.textSecondary)
+                                Text("主机插件版本：\(serverVersionDisplay)")
+                                    .font(.caption2)
+                                    .foregroundColor(p.textSecondary)
                             }
                             Spacer()
                             Text(connection.isConnected ? "在线" : "重连中")
@@ -722,14 +740,12 @@ struct AGYAppSettingsSheet: View {
                             refreshHint = nil
                             Task {
                                 defer { isRefreshing = false }
-                                await connection.connectAndBootstrap()
-                                await connection.refreshModels(force: true)
-                                refreshHint = "已完成项目、对话与模型同步"
+                                refreshHint = await connection.syncServerAndRefreshAll()
                             }
                         } label: {
                             HStack {
                                 if isRefreshing { ProgressView().scaleEffect(0.8) }
-                                Label(isRefreshing ? "同步中..." : "同步刷新项目与模型", systemImage: "arrow.clockwise")
+                                Label(isRefreshing ? "正在检查更新并同步..." : "同步刷新项目与模型", systemImage: "arrow.clockwise")
                                     .font(.subheadline.weight(.medium))
                             }
                             .foregroundColor(p.textPrimary)
@@ -759,6 +775,19 @@ struct AGYAppSettingsSheet: View {
                     .padding(14)
                     .background(p.bgSurface)
                     .clipShape(RoundedRectangle(cornerRadius: 14))
+
+                    // App 客户端版本号
+                    VStack(spacing: 4) {
+                        Text("NovelAGY iOS \(appVersionDisplay)")
+                            .font(.caption)
+                            .foregroundColor(p.textSecondary)
+                        Text("主机插件 \(serverVersionDisplay)")
+                            .font(.caption2)
+                            .foregroundColor(p.textSecondary.opacity(0.75))
+                    }
+                    .frame(maxWidth: .infinity)
+                    .padding(.top, 6)
+                    .padding(.bottom, 12)
                 }
                 .padding(18)
             }

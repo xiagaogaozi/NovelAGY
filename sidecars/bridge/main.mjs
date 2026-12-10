@@ -234,10 +234,18 @@ async function startBridgeProcess() {
     if (bridgeProc === proc) bridgeProc = null;
   });
   proc.on('exit', (code) => {
-    if (code && code !== 0 && !manualStopped && !lastStartError) {
+    const requestedSelfRestart = code === 75 && !manualStopped;
+    if (code && code !== 0 && code !== 75 && !manualStopped && !lastStartError) {
       lastStartError = stderrTail.slice(-400) || `服务异常退出 (code ${code})`;
     }
     if (bridgeProc === proc) bridgeProc = null;
+    if (requestedSelfRestart) {
+      setTimeout(() => {
+        if (!manualStopped && !bridgeProc) {
+          void startBridgeProcess();
+        }
+      }, 500);
+    }
   });
 
   for (let i = 0; i < 30; i += 1) {

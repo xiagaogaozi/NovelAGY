@@ -25,6 +25,8 @@ final class ConnectionManager: ObservableObject {
     @Published var pairing: ServerPairing?
     @Published var isConnected: Bool = false
     @Published var serverHostName: String = ""
+    @Published var serverPluginVersion: String = ""
+    @Published var serverGitCommit: String = ""
     @Published var projects: [NovelProject] = []
     @Published var selectedProjectId: String? {
         didSet {
@@ -125,6 +127,9 @@ final class ConnectionManager: ObservableObject {
         disconnectWebSocket()
         pairing = nil
         isConnected = false
+        serverHostName = ""
+        serverPluginVersion = ""
+        serverGitCommit = ""
         projects = []
         conversations = []
         messages = []
@@ -183,11 +188,62 @@ final class ConnectionManager: ObservableObject {
         guard let http = resp as? HTTPURLResponse, http.statusCode == 200 else {
             return false
         }
-        if let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-           let hostName = json["host_name"] as? String {
-            self.serverHostName = hostName
+        if let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+            if let hostName = json["host_name"] as? String {
+                self.serverHostName = hostName
+            }
+            if let pluginVer = json["plugin_version"] as? String {
+                self.serverPluginVersion = pluginVer
+            }
+            if let commit = json["git_commit"] as? String {
+                self.serverGitCommit = commit
+            }
         }
         return true
+    }
+
+    /// 联动检查并拉取主机插件更新（如有新提交则自动等待服务端平滑重启），随后刷新全部项目、IGS 与模型列表。
+    func syncServerAndRefreshAll() async -> String {
+        var serverNote = ""
+        if let pairing {
+            do {
+                var req = try authorizedRequest(path: "/api/plugin/update", method: "POST")
+                req.timeoutInterval = 45
+                let (data, resp) = try await session.data(for: req)
+                if let http = resp as? HTTPURLResponse, http.statusCode == 200,
+                   let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+                    let updated = (json["updated"] as? Bool) ?? false
+                    let restarting = (json["restarting"] as? Bool) ?? false
+                    let msg = (json["message"] as? String) ?? ""
+                    if let ver = json["version"] as? String, !ver.isEmpty {
+                        self.serverPluginVersion = ver
+                    }
+                    if let commit = json["commit"] as? String {
+                        self.serverGitCommit = commit
+                    }
+                    if updated && restarting {
+                        // 等待服务端平滑重启并恢复响应（最多约 16 秒）
+                        try? await Task.sleep(nanoseconds: 2_500_000_000)
+                        for _ in 0..<14 {
+                            if (try? await verifyHealth(pairing: pairing)) == true {
+                                break
+                            }
+                            try? await Task.sleep(nanoseconds: 1_000_000_000)
+                        }
+                        serverNote = "服务端已更新至 v\(self.serverPluginVersion)，"
+                    } else if updated {
+                        serverNote = msg.isEmpty ? "服务端已拉取更新，" : "\(msg)；"
+                    } else if !msg.isEmpty {
+                        serverNote = "\(msg)，"
+                    }
+                }
+            } catch {
+                // 旧版服务端未提供 /api/plugin/update 或网络波动时，不影响后续正常同步
+            }
+        }
+        await connectAndBootstrap()
+        await refreshModels(force: true)
+        return "\(serverNote)已完成项目、对话与模型同步"
     }
 
     private func authorizedRequest(path: String, method: String = "GET", body: Data? = nil, contentType: String = "application/json") throws -> URLRequest {
