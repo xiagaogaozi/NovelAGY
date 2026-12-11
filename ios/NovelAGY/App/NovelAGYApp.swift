@@ -51,6 +51,8 @@ private struct RootContainerView: View {
     @State private var activeSearchIndex = 0
     @State private var searchOriginPosition: SavedReadingPosition?
     @State private var startTTSRequestToken = 0
+    @State private var refreshReaderCacheToken = 0
+    @State private var isRefreshingReaderCache = false
     @State private var isImportingExternalBook = false
     @State private var externalImportStatus: String?
     @State private var externalImportIsError = false
@@ -259,6 +261,7 @@ private struct RootContainerView: View {
                             bookmarks: $bookmarks, requestedJumpLocation: $requestedJumpLocation,
                             activeSearchHits: $activeSearchHits, activeSearchIndex: $activeSearchIndex,
                             searchOriginPosition: $searchOriginPosition, startTTSRequestToken: $startTTSRequestToken,
+                            refreshCacheRequestToken: $refreshReaderCacheToken, isRefreshingCache: $isRefreshingReaderCache,
                             safeTop: safeTop, safeBottom: safeBottom,
                             isReaderVisible: activeScreen == .reader, isOverlayShowing: showReaderOverlay,
                             onSendRewriteToAGY: { draft in
@@ -391,6 +394,22 @@ private struct RootContainerView: View {
                         Text(readerBridge.currentChapterTitle.isEmpty ? "小说阅读器" : readerBridge.currentChapterTitle).font(.caption).foregroundColor(p.textSecondary).lineLimit(1)
                     }
                     Spacer()
+                    Button {
+                        guard !isRefreshingReaderCache else { return }
+                        refreshReaderCacheToken &+= 1
+                    } label: {
+                        Group {
+                            if isRefreshingReaderCache {
+                                ProgressView().scaleEffect(0.75).tint(p.textPrimary)
+                            } else {
+                                Image(systemName: "arrow.clockwise").font(.system(size: 18)).foregroundColor(p.textPrimary)
+                            }
+                        }
+                        .frame(width: 36, height: 36).contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .disabled(isRefreshingReaderCache)
+                    .accessibilityLabel("刷新阅读缓存")
                     Button { theme.toggleMode() } label: {
                         Image(systemName: theme.mode == .dark ? "sun.max" : "moon.stars").font(.system(size: 19)).foregroundColor(p.textPrimary).frame(width: 36, height: 36).contentShape(Rectangle())
                     }.buttonStyle(.plain)

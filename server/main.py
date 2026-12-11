@@ -267,7 +267,7 @@ def create_app(config: ServerConfig | None = None, backend: Any | None = None) -
             if hasattr(colab, "aclose"):
                 await colab.aclose()
 
-    app = FastAPI(title="NovelAGY Bridge", version="2.0.0", lifespan=lifespan)
+    app = FastAPI(title="NovelAGY Bridge", version="2.0.1", lifespan=lifespan)
     app.add_middleware(GZipMiddleware, minimum_size=1024)
 
     @app.exception_handler(NovelStoreError)
@@ -344,8 +344,8 @@ def create_app(config: ServerConfig | None = None, backend: Any | None = None) -
         return {"deleted": True}
 
     @app.get("/api/projects/{project_id}/chapters", dependencies=auth)
-    async def list_chapters(project_id: str) -> dict[str, Any]:
-        return {"chapters": [_ch_dict(c) for c in await asyncio.to_thread(store.list_chapters, project_id)]}
+    async def list_chapters(project_id: str, refresh: bool = Query(default=False)) -> dict[str, Any]:
+        return {"chapters": [_ch_dict(c) for c in await asyncio.to_thread(store.list_chapters, project_id, refresh)]}
 
     @app.get("/api/projects/{project_id}/chapters/content", dependencies=auth)
     async def read_chapter(project_id: str, chapter_id: str = Query(...)) -> dict[str, Any]:

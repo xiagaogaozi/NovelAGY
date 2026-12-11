@@ -501,3 +501,39 @@ def test_colab_three_layer_keepalive_token_refresh_and_control_ping(tmp_path: Pa
     assert any("/tun/m/gpu-l4-test-ep/keep-alive/?authuser=0" in u for u in calls)
     assert any("/tun/m/runtime-proxy-token?endpoint=gpu-l4-test-ep" in u for u in calls)
 
+
+def test_inplace_chapter_edit_invalidates_index_and_refresh_query_rescans(tmp_path: Path) -> None:
+    """验证就地修改已有章节文件（目录 mtime 不变）后，缓存失效与 ?refresh=true 均能刷新 updated_at 与内容。"""
+    import os
+
+    novels_root = tmp_path / "novels"
+    store = NovelStore(novels_root)
+    proj = store.create_project("热改测试")
+    ch_file = proj.path / "正文" / "第001章 序幕.txt"
+    ch_file.write_text("旧版第一章正文内容。", encoding="utf-8")
+
+    chs1 = store.list_chapters("热改测试")
+    assert len(chs1) == 1 and chs1[0].char_count == len("旧版第一章正文内容。")
+
+    # 就地覆写已有文件，目录 mtime 不变，显式推进文件 mtime
+    ch_file.write_text("全新改写后的第一章内容，字数变长了很多。", encoding="utf-8")
+    st = ch_file.stat()
+    os.utime(ch_file, ns=(st.st_atime_ns, st.st_mtime_ns + 5_000_000_000))
+
+    # 模拟 watcher 触发 invalidate_chapter_cache：即使 SQLite meta.dir_sig 未变也必须重扫
+    store.invalidate_chapter_cache("热改测试")
+    chs2 = store.list_chapters("热改测试")
+    assert chs2[0].updated_at > chs1[0].updated_at
+    assert chs2[0].char_count == len("全新改写后的第一章内容，字数变长了很多。")
+
+    # 模拟未触发 watcher 时客户端显式请求 ?refresh=true 强制重扫
+    client, hdrs = _make_bridge(tmp_path, "tok-refresh", novels_root=novels_root)
+    r1 = client.get("/api/projects/热改测试/chapters", headers=hdrs).json()["chapters"]
+    ch_file.write_text("第三次就地改写正文。", encoding="utf-8")
+    st2 = ch_file.stat()
+    os.utime(ch_file, ns=(st2.st_atime_ns, st2.st_mtime_ns + 5_000_000_000))
+    r2 = client.get("/api/projects/热改测试/chapters", params={"refresh": "true"}, headers=hdrs).json()["chapters"]
+    assert r2[0]["updated_at"] > r1[0]["updated_at"]
+    assert r2[0]["char_count"] == len("第三次就地改写正文。")
+
+

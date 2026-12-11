@@ -27,6 +27,8 @@ struct NovelReaderView: View {
     @Binding var activeSearchIndex: Int
     @Binding var searchOriginPosition: SavedReadingPosition?
     @Binding var startTTSRequestToken: Int
+    @Binding var refreshCacheRequestToken: Int
+    @Binding var isRefreshingCache: Bool
 
     let safeTop, safeBottom: CGFloat
     let isReaderVisible, isOverlayShowing: Bool
@@ -91,6 +93,7 @@ struct NovelReaderView: View {
         .onChange(of: requestedPage) { if let pg = $0 { requestedPage = nil; hasUserNavigatedCurrentBook = true; crossPageSelectionRange = nil; currentPage = max(0, min(pg, max(0, slices.count - 1))) } }
         .onChange(of: requestedChapterIndex) { if let idx = $0 { requestedChapterIndex = nil; hasUserNavigatedCurrentBook = true; crossPageSelectionRange = nil; scheduleLoadChapter(at: idx, keepPage: false) } }
         .onChange(of: startTTSRequestToken) { _ in startTTS(fromOffset: slices.indices.contains(currentPage) ? slices[currentPage].range.location : 0) }
+        .onChange(of: refreshCacheRequestToken) { _ in Task { await forceRefreshReaderCachePreservingPosition() } }
         .onChange(of: tts.lastError) { if let e = $0, !e.isEmpty { withAnimation(.spring(response: 0.25, dampingFraction: 0.88)) { isTTSBarCollapsed = false } } }
         .onChange(of: currentPage) { _ in autoTurnResetTick &+= 1; syncBridge() }
         .onReceive(connection.userStateSyncedSubject) {
@@ -107,7 +110,7 @@ struct NovelReaderView: View {
         .onReceive(connection.chapterUpdatedSubject) { pid, _ in
             guard pid == connection.selectedProjectId else { return }
             chapterUpdateDebounceTask?.cancel()
-            chapterUpdateDebounceTask = Task { try? await Task.sleep(nanoseconds: 800_000_000); if !Task.isCancelled { await syncChaptersSilently() } }
+            chapterUpdateDebounceTask = Task { try? await Task.sleep(nanoseconds: 800_000_000); if !Task.isCancelled { await syncChaptersSilently(forceRefresh: true) } }
         }
         .task(id: connection.isStreaming) {
             while !Task.isCancelled && connection.isStreaming { try? await Task.sleep(nanoseconds: 3_000_000_000); if !Task.isCancelled { await syncChaptersSilently() } }
@@ -177,7 +180,7 @@ struct NovelReaderView: View {
                 Text(toast).font(.caption.weight(.medium)).foregroundColor(p.textPrimary)
                     .padding(.horizontal, 14).padding(.vertical, 8).background(p.bgElevated.opacity(0.95))
                     .overlay(Capsule().stroke(p.borderSubtle, lineWidth: 0.8)).clipShape(Capsule())
-                    .padding(.top, max(safeTop, 14) + 8)
+                    .padding(.top, max(safeTop, 14) + (isOverlayShowing ? 68 : 8))
                 Spacer()
             }.transition(.opacity).allowsHitTesting(false)
         }
@@ -540,7 +543,7 @@ struct NovelReaderView: View {
     // MARK: - 章节加载、后台批量预取与异步分页
 
     private func isCacheFresh(_ cached: ChapterDetail, for summary: ChapterSummary) -> Bool {
-        abs(cached.updatedAt - summary.updatedAt) < 1.0 && cached.title == summary.title
+        abs(cached.updatedAt - summary.updatedAt) < 0.01 && cached.title == summary.title
     }
 
     private func scheduleLoadChapter(at index: Int, keepPage: Bool, jumpToEnd: Bool = false, restoredPage: Int? = nil, targetCharOffset: Int? = nil) {
@@ -586,11 +589,11 @@ struct NovelReaderView: View {
         }
     }
 
-    private func syncChaptersSilently() async {
-        guard let pid = connection.selectedProjectId, !isLoading else { return }
+    private func syncChaptersSilently(forceRefresh: Bool = false) async {
+        guard let pid = connection.selectedProjectId, !isLoading, !isRefreshingCache else { return }
         if chapterDetail == nil { if chapters.isEmpty { await loadCurrentProjectChapters() }; return }
         do {
-            let list = try await connection.fetchChapters(projectId: pid)
+            let list = try await connection.fetchChapters(projectId: pid, forceRefresh: forceRefresh)
             guard pid == connection.selectedProjectId, !list.isEmpty else { return }
             let changed = list != chapters
             if changed { chapters = list; connection.chapters = list }
@@ -606,6 +609,71 @@ struct NovelReaderView: View {
                 if changed { prevChapterPreload = nil; nextChapterPreload = nil; schedulePreloadAdjacentChapters() }
             } else { await loadChapter(at: min(currentChapterIndex, list.count - 1), keepPage: true) }
         } catch {}
+    }
+
+    private func forceRefreshReaderCachePreservingPosition() async {
+        guard let pid = connection.selectedProjectId, !isRefreshingCache else { return }
+        isRefreshingCache = true
+        defer { isRefreshingCache = false }
+
+        let savedProgress = connection.loadReadingProgress(projectId: pid)
+        let savedChapterId = chapterDetail?.id
+            ?? (chapters.indices.contains(currentChapterIndex) ? chapters[currentChapterIndex].id : nil)
+            ?? savedProgress?.chapterId
+        let savedIndex = currentChapterIndex
+        let savedPage = chapterDetail != nil ? currentPage : (savedProgress?.page ?? 0)
+        let savedCharOffset: Int? = slices.indices.contains(currentPage)
+            ? slices[currentPage].range.location
+            : savedProgress?.charOffset
+
+        preloadTask?.cancel()
+        chapterLoadTask?.cancel()
+        chapterUpdateDebounceTask?.cancel()
+        crossPageSelectionRange = nil
+
+        do {
+            let list = try await connection.fetchChapters(projectId: pid, forceRefresh: true)
+            guard pid == connection.selectedProjectId else { return }
+
+            let allIds = Array(Set(chapters.map(\.id) + list.map(\.id)))
+            connection.clearReaderDetailCache(projectId: pid, chapterIds: allIds)
+            prevChapterPreload = nil
+            nextChapterPreload = nil
+            chapters = list
+            connection.chapters = list
+
+            guard !list.isEmpty else {
+                chapterDetail = nil
+                slices = []
+                syncBridge()
+                showToast("当前暂无章节")
+                return
+            }
+
+            let targetIndex = savedChapterId.flatMap { id in list.firstIndex(where: { $0.id == id }) }
+                ?? max(0, min(savedIndex, list.count - 1))
+            let targetSummary = list[targetIndex]
+            currentChapterIndex = targetIndex
+
+            let freshDetail = try await connection.fetchChapterDetail(projectId: pid, chapterId: targetSummary.id)
+            guard pid == connection.selectedProjectId else { return }
+
+            let maxCharLoc = max(0, (freshDetail.content as NSString).length - 1)
+            let clampedOffset = savedCharOffset.map { min(max(0, $0), maxCharLoc) }
+
+            chapterDetail = freshDetail
+            repaginate(
+                keepProgress: true,
+                restoredPage: savedPage,
+                targetCharOffset: clampedOffset,
+                immediateProgressSync: false
+            )
+            schedulePreloadAdjacentChapters()
+            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+            showToast("已刷新阅读缓存")
+        } catch {
+            showToast("刷新失败：\(error.localizedDescription)")
+        }
     }
 
     private func loadChapter(at index: Int, keepPage: Bool, jumpToEnd: Bool = false, restoredPage: Int? = nil, targetCharOffset: Int? = nil) async {
@@ -650,7 +718,7 @@ struct NovelReaderView: View {
 
     private func preloadOne(_ summary: ChapterSummary?, current: PreloadedChapter?, pid: String, idx: Int) async -> PreloadedChapter? {
         guard let s = summary else { return nil }
-        if let cur = current, cur.detail.id == s.id, abs(cur.detail.updatedAt - s.updatedAt) < 1.0 { return cur }
+        if let cur = current, cur.detail.id == s.id, isCacheFresh(cur.detail, for: s) { return cur }
         let detail: ChapterDetail?
         if let c = connection.loadCachedChapterDetail(projectId: pid, chapterId: s.id), isCacheFresh(c, for: s) { detail = c }
         else { detail = try? await connection.fetchChapterDetail(projectId: pid, chapterId: s.id) }

@@ -241,9 +241,27 @@ final class ConnectionManager: ObservableObject {
         cachedDetailByKey[key] = detail; saveDiskCache(detail, key: "detail::\(key)")
     }
 
-    func fetchChapters(projectId: String) async throws -> [ChapterSummary] {
+    /// 仅清理指定小说的章节正文内存/磁盘缓存，不改动阅读进度与书签记忆。
+    func clearReaderDetailCache(projectId: String, chapterIds: [String] = []) {
+        let prefix = "\(projectId)::"
+        var keysToDelete = Set(chapterIds.map { "detail::\(prefix)\($0)" })
+        for key in cachedDetailByKey.keys where key.hasPrefix(prefix) {
+            keysToDelete.insert("detail::\(key)")
+        }
+        cachedDetailByKey = cachedDetailByKey.filter { !$0.key.hasPrefix(prefix) }
+        if let dir = cacheDir("NovelAGYReaderCache"), !keysToDelete.isEmpty {
+            let fileNames = keysToDelete.map { "\(safeKey($0)).json" }
+            diskQueue.async {
+                let fm = FileManager.default
+                for name in fileNames { try? fm.removeItem(at: dir.appendingPathComponent(name)) }
+            }
+        }
+    }
+
+    func fetchChapters(projectId: String, forceRefresh: Bool = false) async throws -> [ChapterSummary] {
         struct Res: Codable { let chapters: [ChapterSummary] }
-        let list = try await api.request(Res.self, pairing: pairing, path: "/api/projects/\(projectId.urlPathEncoded)/chapters", offMainThread: true).chapters
+        let suffix = forceRefresh ? "?refresh=true" : ""
+        let list = try await api.request(Res.self, pairing: pairing, path: "/api/projects/\(projectId.urlPathEncoded)/chapters\(suffix)", offMainThread: true).chapters
         saveCachedChapters(list, projectId: projectId); return list
     }
 

@@ -305,6 +305,8 @@ class NovelStore:
         self._lock = threading.RLock()
         self._db_conns: dict[str, sqlite3.Connection] = {}
         self._verified_dir_mtime: dict[str, int] = {}
+        self._dirty_projects: set[str] = set()
+        self._force_all_rescan: bool = False
         self._chapters_mem_cache: dict[str, tuple[int, list[ChapterInfo]]] = {}
 
     def _safe_project_dir(self, project_id: str) -> Path:
@@ -339,6 +341,7 @@ class NovelStore:
     def _close_db(self, project_id: str) -> None:
         with self._lock:
             self._verified_dir_mtime.pop(project_id, None)
+            self._dirty_projects.discard(project_id)
             self._chapters_mem_cache.pop(project_id, None)
             if conn := self._db_conns.pop(project_id, None):
                 with suppress(Exception):
@@ -349,21 +352,26 @@ class NovelStore:
             if project_id is None:
                 self._verified_dir_mtime.clear()
                 self._chapters_mem_cache.clear()
+                self._dirty_projects.clear()
+                self._force_all_rescan = True
             else:
                 self._verified_dir_mtime.pop(project_id, None)
                 self._chapters_mem_cache.pop(project_id, None)
+                self._dirty_projects.add(project_id)
 
     def _sync_index(self, project_id: str, project_dir: Path, force: bool = False) -> sqlite3.Connection:
-        """增量同步磁盘 TXT 与 SQLite 索引：目录 mtime 未变时零磁盘遍历直接秒返。"""
+        """增量同步磁盘 TXT 与 SQLite 索引：目录 mtime 未变且未失效时零遍历秒返，就地改写后可强制增量重扫。"""
         conn, sig = self._get_db(project_id, project_dir), self._dir_sig(project_dir)
         with self._lock:
-            if not force and sig > 0:
-                if self._verified_dir_mtime.get(project_id) == sig:
-                    return conn
-                row = conn.execute("SELECT value FROM meta WHERE key='dir_sig'").fetchone()
-                if row and row[0] == str(sig):
-                    self._verified_dir_mtime[project_id] = sig
-                    return conn
+            if self._force_all_rescan:
+                force = True
+                self._dirty_projects.discard(project_id)
+            elif project_id in self._dirty_projects:
+                force = True
+                self._dirty_projects.discard(project_id)
+
+            if not force and sig > 0 and self._verified_dir_mtime.get(project_id) == sig:
+                return conn
 
             sub, recursive = self._chapters_dir(project_dir)
             entries = _scan_txt_entries(sub, project_dir, recursive) or (_scan_txt_entries(project_dir, project_dir, False) if sub != project_dir else [])
@@ -382,6 +390,12 @@ class NovelStore:
                         conn.executemany("DELETE FROM chapters WHERE id=?", removed)
                     conn.execute("INSERT OR REPLACE INTO meta VALUES ('dir_sig', ?)", (str(sig),))
             self._verified_dir_mtime[project_id] = sig
+            self._chapters_mem_cache.pop(project_id, None)
+            if self._force_all_rescan:
+                for pid in self._db_conns:
+                    if pid != project_id:
+                        self._dirty_projects.add(pid)
+                self._force_all_rescan = False
             return conn
 
     def _ensure_all_content_indexed(self, project_id: str, project_dir: Path, conn: sqlite3.Connection) -> None:
@@ -439,11 +453,13 @@ class NovelStore:
         meta.mkdir(exist_ok=True)
         return meta
 
-    def list_chapters(self, project_id: str) -> list[ChapterInfo]:
-        p, sig = self._safe_project_dir(project_id), self._dir_sig(self._safe_project_dir(project_id))
-        if (cached := self._chapters_mem_cache.get(project_id)) and cached[0] == sig and sig > 0:
-            return list(cached[1])
-        rows = self._sync_index(project_id, p).execute("SELECT id, title, char_count, updated_at FROM chapters ORDER BY sort_k0, sort_k1, sort_k2").fetchall()
+    def list_chapters(self, project_id: str, force: bool = False) -> list[ChapterInfo]:
+        p = self._safe_project_dir(project_id)
+        sig = self._dir_sig(p)
+        if not force and not self._force_all_rescan and project_id not in self._dirty_projects:
+            if (cached := self._chapters_mem_cache.get(project_id)) and cached[0] == sig and sig > 0:
+                return list(cached[1])
+        rows = self._sync_index(project_id, p, force=force).execute("SELECT id, title, char_count, updated_at FROM chapters ORDER BY sort_k0, sort_k1, sort_k2").fetchall()
         out = [ChapterInfo(id=r[0], title=r[1], rel_path=r[0], char_count=int(r[2]), updated_at=float(r[3])) for r in rows]
         self._chapters_mem_cache[project_id] = (sig, out)
         return list(out)
