@@ -119,6 +119,9 @@ class _JupyterProxy:
         self.http, self.purl, self.ptok, self.hdrs = http, purl.rstrip("/"), ptok, _proxy_headers(ptok)
         self._prefix: str | None = None
 
+    def update_proxy(self, purl: str, ptok: str) -> None:
+        self.purl, self.ptok, self.hdrs = purl.rstrip("/"), ptok, _proxy_headers(ptok)
+
     async def prefix(self) -> str:
         if self._prefix is None:
             self._prefix = ""
@@ -183,8 +186,10 @@ class _JupyterProxy:
             rk = await self.http.get(f"{self.purl}/api/kernels/{kid}", headers=self.hdrs, timeout=12.0)
             if rk.status_code == 200:
                 return str(rk.json().get("execution_state") or "idle")
-            if rk.status_code in (401, 403, 404):
-                return "gone"
+            if rk.status_code in (401, 403):
+                return "token_expired"
+            if rk.status_code == 404:
+                return "kernel_gone"
         return None
 
 
@@ -199,6 +204,9 @@ class ColabController:
         self._start_task = self._keepalive_task = self._backup_task = None
         self._one_time_bundles: dict[str, tuple[float, list[bytes]]] = {}
         self._active_endpoint = self._active_kernel_id = self._proxy_url = self._proxy_token = ""
+        self._proxy_token_expires_at = 0.0
+        self._colab_cookies: list[dict[str, Any]] = []
+        self._last_control_keepalive_at = 0.0
         self._pw_manager = self._pw_context = self._pw_page = None
         self._vnc_procs: list[subprocess.Popen[Any]] = []
         self._last_health: dict[str, Any] | None = None
@@ -321,6 +329,7 @@ class ColabController:
             "subscription_tier": self._config.get("last_known_tier") or "",
             "quota_checked_at": self._config.get("last_quota_checked_at") or 0.0,
             "voices": list(health.get("voices") or []) if health else [],
+            "keepalive_active": bool(self._keepalive_task and not self._keepalive_task.done()),
             "browser_active": self._pw_context is not None, "vnc_running": any(p.poll() is None for p in self._vnc_procs),
             "config": self.get_public_config(),
         }
@@ -463,16 +472,101 @@ class ColabController:
             await self._start_task
         return {"started": True, "status": await self.get_status()}
 
+    async def _cache_cookies_from_ctx(self, ctx: Any) -> None:
+        if ctx is not None:
+            with suppress(Exception):
+                if cks := await ctx.cookies(["https://colab.research.google.com"]):
+                    self._colab_cookies = list(cks)
+
+    def _colab_httpx_cookies(self) -> httpx.Cookies:
+        jar = httpx.Cookies()
+        for c in self._colab_cookies:
+            if name := str(c.get("name") or ""):
+                jar.set(name, str(c.get("value") or ""), domain=str(c.get("domain") or ""), path=str(c.get("path") or "/"))
+        return jar
+
+    async def _colab_control_get(self, url: str, timeout: float = 15.0) -> tuple[int, str]:
+        """优先用缓存的 Google Cookie 走轻量 httpx 调 Colab 控制面；Cookie 缺失或失效时自动用无头浏览器刷新一次。"""
+        if self._colab_cookies:
+            try:
+                async with httpx.AsyncClient(cookies=self._colab_httpx_cookies(), follow_redirects=False, timeout=timeout) as hc:
+                    r = await hc.get(url, headers=_COLAB_HDRS)
+                if r.status_code in (200, 404):
+                    return r.status_code, r.text
+            except Exception:
+                pass
+        async with self._op_lock:
+            was_open = self._pw_context is not None
+            try:
+                await self._ensure_browser_page()
+                ctx = self._pw_context
+                r = await ctx.request.get(url, headers=_COLAB_HDRS, timeout=int(timeout * 1000))
+                await self._cache_cookies_from_ctx(ctx)
+                return int(r.status), await r.text()
+            finally:
+                if not was_open:
+                    await self._close_browser()
+
+    async def _ping_control_plane_keepalive(self, ep: str) -> str:
+        """第一层保活：向 Colab Tunnel Frontend 发送官方 /tun/m/<ep>/keep-alive/ 心跳，刷新 LastActiveTime。"""
+        if not ep:
+            return "skip"
+        try:
+            st, _ = await self._colab_control_get(f"https://colab.research.google.com/tun/m/{ep}/keep-alive/?authuser=0", timeout=15.0)
+            if st == 200:
+                self._last_control_keepalive_at = time.time()
+                return "ok"
+            if st == 404:
+                ast, atxt = await self._colab_control_get("https://colab.research.google.com/tun/m/assignments?authuser=0", timeout=15.0)
+                if ast == 200:
+                    eps = {str(it.get("endpoint") or "") for it in (_strip_xssi(atxt).get("assignments") or []) if isinstance(it, dict)}
+                    return "gone" if ep not in eps else "retry"
+        except Exception:
+            return "retry"
+        return "retry"
+
+    async def _refresh_proxy_token(self, ep: str) -> tuple[str, str, int] | None:
+        """刷新约 1 小时过期的 X-Colab-Runtime-Proxy-Token；若运行明确已释放返回 None，瞬态网络故障抛异常。"""
+        if ep:
+            st, txt = await self._colab_control_get(
+                f"https://colab.research.google.com/tun/m/runtime-proxy-token?endpoint={ep}&port=8080&authuser=0",
+                timeout=18.0,
+            )
+            if st == 200:
+                d = _strip_xssi(txt)
+                if isinstance(d, dict) and (tok := str(d.get("token") or "")):
+                    purl = str(d.get("url") or self._proxy_url).rstrip("/")
+                    ttl = max(300, int(d.get("tokenExpiresInSeconds") or 3600))
+                    if purl:
+                        self._proxy_url, self._proxy_token, self._proxy_token_expires_at = purl, tok, time.time() + ttl
+                        return purl, tok, ttl
+
+        ast, atxt = await self._colab_control_get("https://colab.research.google.com/tun/m/assignments?authuser=0", timeout=18.0)
+        if ast != 200:
+            raise ConnectionError(f"colab assignments check failed: HTTP {ast}")
+        assigns = [it for it in (_strip_xssi(atxt).get("assignments") or []) if isinstance(it, dict)]
+        for it in assigns:
+            it_ep, px = str(it.get("endpoint") or ""), it.get("runtimeProxyInfo") or {}
+            if (not ep or it_ep == ep) and it_ep and px.get("url") and px.get("token"):
+                purl, tok = str(px["url"]).rstrip("/"), str(px["token"])
+                ttl = max(300, int(px.get("tokenExpiresInSeconds") or 3600))
+                self._active_endpoint, self._proxy_url, self._proxy_token = it_ep, purl, tok
+                self._proxy_token_expires_at = time.time() + ttl
+                return purl, tok, ttl
+        return None
+
     async def _list_assignments(self, ctx: Any, timeout: int = 20000) -> list[dict[str, Any]]:
         r = await ctx.request.get("https://colab.research.google.com/tun/m/assignments?authuser=0", headers=_COLAB_HDRS, timeout=timeout)
         if r.status in (401, 403) or self._is_login_or_challenge_url(r.url or ""):
             raise PermissionError("Google 登录已失效，请在沙盒 VNC 桌面重新登录一次")
+        await self._cache_cookies_from_ctx(ctx)
         return list(_strip_xssi(await r.text()).get("assignments") or []) if r.status == 200 else []
 
     async def _find_gpu_assignment(self, ctx: Any, *, allow_any: bool = False, unassign_t4: bool = False) -> tuple[str, str, str] | None:
         for it in await self._list_assignments(ctx, timeout=15000 if unassign_t4 else 20000):
             acc, ep, px = str(it.get("accelerator") or "").upper(), str(it.get("endpoint") or ""), it.get("runtimeProxyInfo") or {}
             if (allow_any or acc in ("L4", "G4", "A100", "H100")) and ep and px.get("url") and px.get("token"):
+                self._proxy_token_expires_at = time.time() + max(300, int(px.get("tokenExpiresInSeconds") or 3600))
                 return ep, str(px["url"]).rstrip("/"), str(px["token"])
             if unassign_t4 and acc == "T4" and ep:
                 await self._unassign_endpoint(ctx, ep)
@@ -501,6 +595,8 @@ class ColabController:
                         last_err = f"HTTP {r1.status}"; continue
                     d1 = _strip_xssi(await r1.text())
                     if d1.get("endpoint") and (px := d1.get("runtimeProxyInfo") or {}).get("url"):
+                        self._proxy_token_expires_at = time.time() + max(300, int(px.get("tokenExpiresInSeconds") or 3600))
+                        await self._cache_cookies_from_ctx(ctx)
                         await self._read_quota_from_context(page=None)
                         return str(d1["endpoint"]), str(px["url"]).rstrip("/"), str(px["token"])
                     if not (xsrf := str(d1.get("token") or "")):
@@ -510,6 +606,8 @@ class ColabController:
                     except Exception:
                         last_err = f"{gpu} 分配超时"; continue
                     if r2.status == 200 and (d2 := _strip_xssi(await r2.text())).get("endpoint") and (px := d2.get("runtimeProxyInfo") or {}).get("url") and px.get("token"):
+                        self._proxy_token_expires_at = time.time() + max(300, int(px.get("tokenExpiresInSeconds") or 3600))
+                        await self._cache_cookies_from_ctx(ctx)
                         await self._read_quota_from_context(page=None)
                         return str(d2["endpoint"]), str(px["url"]).rstrip("/"), str(px["token"])
                     last_err = f"HTTP {r2.status}"
@@ -560,6 +658,7 @@ class ColabController:
             finally:
                 await self._close_browser()
         self._active_endpoint = self._proxy_url = self._proxy_token = ""
+        self._proxy_token_expires_at = 0.0
         return unassigned
 
     def create_one_time_assets_bundle(self, assets_dir: Path, ttl_sec: float = 600.0) -> tuple[str, int]:
@@ -675,19 +774,80 @@ class ColabController:
                 await ws.close()
         return "\n".join(output_tail[-12:])
 
-    async def _keepalive_loop(self, purl: str, ptok: str, kernel_id: str) -> None:
+    async def _keepalive_loop(self, purl: str, ptok: str, kernel_id: str, ep: str = "") -> None:
+        """三层真保活：
+        1. Colab 控制面 /tun/m/<ep>/keep-alive/ 定时心跳 + Proxy Token 过期前自动续期；
+        2. Jupyter Proxy WebSocket 长连接与 /api/status 心跳；
+        3. Kernel 内单单元格常驻循环（守护 Drama 3 服务与公网隧道并持续输出 IOPub 流）。
+        """
         import websockets
 
-        jp, ws_base = _JupyterProxy(self.get_http_client(), purl, ptok), purl.replace("https://", "wss://").replace("http://", "ws://")
-        while self._proxy_url == purl and self.power.state not in ("stopping", "idle"):
+        ep = ep or self._active_endpoint
+        jp = _JupyterProxy(self.get_http_client(), purl, ptok)
+        ws_base = purl.replace("https://", "wss://").replace("http://", "ws://")
+        if self._proxy_token_expires_at <= 0:
+            self._proxy_token_expires_at = time.time() + 3600.0
+        print(f"[NovelAGY] 启动三层保活循环 (ep={ep or 'unknown'}, kernel={kernel_id[:8] or 'auto'})", flush=True)
+
+        async def _ensure_fresh_token(force: bool = False) -> bool:
+            nonlocal purl, ptok, ws_base
+            if not ep:
+                return True
+            if not force and self._proxy_token_expires_at > 0 and time.time() < self._proxy_token_expires_at - 600.0:
+                return True
+            try:
+                refreshed = await self._refresh_proxy_token(ep)
+            except Exception as exc:
+                print(f"[NovelAGY] 刷新 Proxy Token 暂失败，稍后重试 (ep={ep}): {exc}", flush=True)
+                return True
+            if refreshed is None:
+                if await self.probe_tts_health(timeout=4.0) is None:
+                    print(f"[NovelAGY] 保活检测：Colab 运行时已释放，退出保活循环 (ep={ep})", flush=True)
+                    if self.power.state != "stopping":
+                        self._set_power("idle", "Colab 运行时已离线")
+                    return False
+                return True
+            new_purl, new_ptok, ttl = refreshed
+            purl, ptok = new_purl, new_ptok
+            jp.update_proxy(purl, ptok)
+            ws_base = purl.replace("https://", "wss://").replace("http://", "ws://")
+            print(f"[NovelAGY] 已续期 Colab Proxy Token (ep={ep}, ttl={ttl}s)", flush=True)
+            return True
+
+        last_ctrl_ping = 0.0
+        while self._proxy_url == purl and self.power.state != "stopping":
+            now = time.time()
+            if ep and now - last_ctrl_ping >= 120.0:
+                last_ctrl_ping = now
+                if await self._ping_control_plane_keepalive(ep) == "gone" and await self.probe_tts_health(timeout=4.0) is None:
+                    print(f"[NovelAGY] 控制面保活确认运行时已释放，退出保活循环 (ep={ep})", flush=True)
+                    if self.power.state != "stopping":
+                        self._set_power("idle", "Colab 运行时已离线")
+                    return
+
+            if not await _ensure_fresh_token(force=False):
+                return
+
             if not kernel_id:
                 try:
                     kernel_id = self._active_kernel_id = await jp.ensure_kernel()
                 except Exception:
-                    await asyncio.sleep(15.0)
+                    if not await _ensure_fresh_token(force=True):
+                        return
+                    await asyncio.sleep(10.0)
                     continue
-            if (kstate := await jp.kernel_state(kernel_id)) == "gone":
-                break
+
+            kstate = await jp.kernel_state(kernel_id)
+            if kstate == "token_expired":
+                if not await _ensure_fresh_token(force=True):
+                    return
+                await asyncio.sleep(2.0)
+                continue
+            if kstate == "kernel_gone":
+                kernel_id = self._active_kernel_id = ""
+                await asyncio.sleep(3.0)
+                continue
+
             session_id, ws = uuid.uuid4().hex, None
             try:
                 ws = await websockets.connect(
@@ -698,29 +858,57 @@ class ColabController:
                 if kstate != "busy":
                     await ws.send(json.dumps(_jupyter_exec_payload(_KEEPALIVE_SCRIPT, session_id, stop_on_error=False)[1]))
                 last_ping = time.time()
-                while self._proxy_url == purl and self.power.state not in ("stopping", "idle"):
-                    with suppress(Exception):
+                while self._proxy_url == purl and self.power.state != "stopping":
+                    try:
                         raw = await asyncio.wait_for(ws.recv(), timeout=35.0)
-                        if isinstance(raw, str) and (msg := json.loads(raw)).get("msg_type") == "status" and (msg.get("content") or {}).get("execution_state") == "idle":
-                            break
-                    if time.time() - last_ping >= 45.0:
-                        last_ping = time.time()
-                        if await jp.kernel_state(kernel_id) == "gone":
+                    except asyncio.TimeoutError:
+                        raw = None
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception:
+                        break
+                    if isinstance(raw, str):
+                        with suppress(Exception):
+                            if (msg := json.loads(raw)).get("msg_type") == "status" and (msg.get("content") or {}).get("execution_state") == "idle":
+                                break
+                    now = time.time()
+                    if ep and now - last_ctrl_ping >= 120.0:
+                        last_ctrl_ping = now
+                        if await self._ping_control_plane_keepalive(ep) == "gone" and await self.probe_tts_health(timeout=4.0) is None:
+                            print(f"[NovelAGY] 控制面保活确认运行时已释放，退出保活循环 (ep={ep})", flush=True)
+                            if self.power.state != "stopping":
+                                self._set_power("idle", "Colab 运行时已离线")
                             return
+                    if ep and self._proxy_token_expires_at > 0 and now >= self._proxy_token_expires_at - 600.0:
+                        if not await _ensure_fresh_token(force=True):
+                            return
+                        break
+                    if now - last_ping >= 45.0:
+                        last_ping = now
+                        st_now = await jp.kernel_state(kernel_id)
+                        if st_now == "token_expired":
+                            if not await _ensure_fresh_token(force=True):
+                                return
+                            break
+                        if st_now == "kernel_gone":
+                            kernel_id = self._active_kernel_id = ""
+                            break
             except asyncio.CancelledError:
                 raise
-            except Exception:
-                pass
+            except Exception as exc:
+                if any(code in str(exc) for code in ("401", "403")):
+                    if not await _ensure_fresh_token(force=True):
+                        return
             finally:
                 if ws is not None:
                     with suppress(Exception):
                         await ws.close()
-            await asyncio.sleep(10.0)
+            await asyncio.sleep(5.0)
 
-    def _start_keepalive(self, purl: str, ptok: str, kernel_id: str = "") -> None:
+    def _start_keepalive(self, purl: str, ptok: str, kernel_id: str = "", ep: str = "") -> None:
         if self._keepalive_task and not self._keepalive_task.done():
             self._keepalive_task.cancel()
-        self._keepalive_task = asyncio.create_task(self._keepalive_loop(purl, ptok, kernel_id))
+        self._keepalive_task = asyncio.create_task(self._keepalive_loop(purl, ptok, kernel_id, ep=ep or self._active_endpoint))
 
     async def ensure_keepalive_cell_attached(self) -> dict[str, Any]:
         if (health := await self.probe_tts_health(timeout=4.0)) is None:
@@ -733,9 +921,9 @@ class ColabController:
         except Exception as exc:
             return {"ok": False, "reason": f"kernel_lookup_failed: {exc}"}
         vcnt = len(health.get("voices") or [])
-        self._set_power("running", f"Drama 3 已在线（{health.get('gpu_name') or 'NVIDIA L4'}，{vcnt} 个音色，单单元格循环保活运行中）")
-        self._start_keepalive(purl, ptok, kernel_id)
-        return {"ok": True, "kernel_id": kernel_id, "proxy_url": purl, "voices_count": vcnt}
+        self._set_power("running", f"Drama 3 已在线（{health.get('gpu_name') or 'NVIDIA L4'}，{vcnt} 个音色，三层保活运行中）")
+        self._start_keepalive(purl, ptok, kernel_id, ep=self._active_endpoint)
+        return {"ok": True, "endpoint": self._active_endpoint, "kernel_id": kernel_id, "proxy_url": purl, "voices_count": vcnt}
 
     async def _wait_tts_online(self, max_sec: float, interval: float, on_tick: Any = None) -> dict[str, Any] | None:
         deadline = time.time() + max_sec
@@ -756,7 +944,7 @@ class ColabController:
             self._active_endpoint, self._proxy_url, self._proxy_token = ep, purl, ptok
             if (health := await self.probe_tts_health(timeout=4.0)) is not None:
                 self._set_power("running", f"开机成功！{health.get('gpu_name') or 'NVIDIA L4'} 已就绪，加载 {len(health.get('voices') or [])} 个音色")
-                return self._start_keepalive(purl, ptok, self._active_kernel_id)
+                return self._start_keepalive(purl, ptok, self._active_kernel_id, ep=ep)
 
             jp = _JupyterProxy(self.get_http_client(), purl, ptok)
             self._set_power("starting", "[1/4] L4 已就绪，正在同步配置并准备分片音色包...")
@@ -804,7 +992,7 @@ class ColabController:
 
             if (health := await self._wait_tts_online(54.0, 3.0)) is not None:
                 self._set_power("running", f"开机成功！{health.get('gpu_name') or 'NVIDIA L4'} 已就绪，加载 {len(health.get('voices') or [])} 个音色")
-                return self._start_keepalive(purl, ptok, kernel_id)
+                return self._start_keepalive(purl, ptok, kernel_id, ep=ep)
             if self.power.state != "stopping":
                 self._set_power("error", "Colab 笔记本执行完毕，但 Drama 3 健康检查未就绪，请检查隧道配置")
         except PermissionError as pe:
@@ -1091,6 +1279,10 @@ class ColabController:
 
     async def _find_active_proxy(self) -> tuple[str, str] | None:
         if self._proxy_url and self._proxy_token:
+            if self._active_endpoint and self._proxy_token_expires_at > 0 and time.time() >= self._proxy_token_expires_at - 300.0:
+                with suppress(Exception):
+                    if refreshed := await self._refresh_proxy_token(self._active_endpoint):
+                        return refreshed[0], refreshed[1]
             return self._proxy_url, self._proxy_token
         async with self._op_lock:
             try:

@@ -235,13 +235,17 @@ def create_app(config: ServerConfig | None = None, backend: Any | None = None) -
             studio_server = uvicorn.Server(uvicorn.Config(create_tts_studio_app(colab), host="127.0.0.1", port=int(sp), log_level="warning"))
             studio_server.install_signal_handlers = lambda: None  # type: ignore[method-assign]
             studio_task = asyncio.create_task(studio_server.serve())
-            print(f"[NovelAGY] 独立 TTS 音色工坊网关已监听 http://127.0.0.1:{sp}")
+            print(f"[NovelAGY] 独立 TTS 音色工坊网关已监听 http://127.0.0.1:{sp}", flush=True)
 
         async def _auto_attach_keepalive() -> None:
             await asyncio.sleep(3.0)
             with suppress(Exception):
                 if await colab.probe_tts_health(timeout=4.0) is not None:
-                    await colab.ensure_keepalive_cell_attached()
+                    res = await colab.ensure_keepalive_cell_attached()
+                    if res.get("ok"):
+                        print(f"[NovelAGY] 已自动附着到在线 Colab 三层保活 (ep={res.get('endpoint', '')}, kernel={res.get('kernel_id', '')[:8]})", flush=True)
+                    else:
+                        print(f"[NovelAGY] 自动附着 Colab 保活跳过: {res.get('reason')}", flush=True)
 
         attach_ka_task = asyncio.create_task(_auto_attach_keepalive())
         try:

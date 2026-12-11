@@ -439,3 +439,65 @@ def test_user_state_sync_batch_chapters_and_full_voice_scan(tmp_path: Path) -> N
     silent_mp3 = tmp_path / "pause.mp3"
     write_silence_mp3(silent_mp3, 0.45)
     assert silent_mp3.is_file() and silent_mp3.stat().st_size > 256
+
+
+def test_colab_three_layer_keepalive_token_refresh_and_control_ping(tmp_path: Path, monkeypatch) -> None:
+    import asyncio, time
+    from colab_controller import _JupyterProxy
+
+    ctrl = ColabController(tmp_path / ".colab_config.json")
+    ctrl._active_endpoint = "gpu-l4-test-ep"
+    ctrl._proxy_url = "https://8080-test.colab.dev"
+    ctrl._proxy_token = "old-token"
+    ctrl._proxy_token_expires_at = time.time() - 10.0
+
+    calls: list[str] = []
+
+    async def fake_control_get(url: str, timeout: float = 15.0) -> tuple[int, str]:
+        calls.append(url)
+        if "/keep-alive/" in url:
+            return 200, ""
+        if "runtime-proxy-token" in url:
+            return 200, ")]}'\n" + json.dumps({"token": "new-token-xyz", "tokenExpiresInSeconds": 3600, "url": "https://8080-test.colab.dev"})
+        return 200, ")]}'\n" + json.dumps({"assignments": []})
+
+    monkeypatch.setattr(ctrl, "_colab_control_get", fake_control_get)
+
+    async def run_checks() -> None:
+        assert await ctrl._ping_control_plane_keepalive("gpu-l4-test-ep") == "ok"
+        assert ctrl._last_control_keepalive_at > 0
+        refreshed = await ctrl._refresh_proxy_token("gpu-l4-test-ep")
+        assert refreshed is not None
+        assert refreshed[1] == "new-token-xyz"
+        assert ctrl._proxy_token == "new-token-xyz"
+        assert ctrl._proxy_token_expires_at > time.time() + 3000
+
+        class _Resp:
+            def __init__(self, code: int, body: dict | None = None):
+                self.status_code = code
+                self._body = body or {}
+
+            def json(self):
+                return self._body
+
+        class _FakeHTTP:
+            def __init__(self, codes: list[int]):
+                self._codes = list(codes)
+
+            async def get(self, url: str, headers=None, timeout=None):
+                if url.endswith("/api/status"):
+                    return _Resp(200)
+                c = self._codes.pop(0)
+                return _Resp(c, {"execution_state": "busy"} if c == 200 else {})
+
+        jp = _JupyterProxy(_FakeHTTP([401, 404, 200]), "https://8080-test.colab.dev", "old-token")
+        assert await jp.kernel_state("k1") == "token_expired"
+        assert await jp.kernel_state("k1") == "kernel_gone"
+        jp.update_proxy("https://8080-test.colab.dev", "new-token-xyz")
+        assert jp.hdrs["X-Colab-Runtime-Proxy-Token"] == "new-token-xyz"
+        assert await jp.kernel_state("k1") == "busy"
+
+    asyncio.run(run_checks())
+    assert any("/tun/m/gpu-l4-test-ep/keep-alive/?authuser=0" in u for u in calls)
+    assert any("/tun/m/runtime-proxy-token?endpoint=gpu-l4-test-ep" in u for u in calls)
+
