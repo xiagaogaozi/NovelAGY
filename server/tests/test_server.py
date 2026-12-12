@@ -502,6 +502,88 @@ def test_colab_three_layer_keepalive_token_refresh_and_control_ping(tmp_path: Pa
     assert any("/tun/m/runtime-proxy-token?endpoint=gpu-l4-test-ep" in u for u in calls)
 
 
+def test_colab_cold_start_retry_and_cross_24h_auto_restart(tmp_path: Path, monkeypatch) -> None:
+    import asyncio, httpx
+    from colab_controller import _JupyterProxy
+
+    class _Resp:
+        def __init__(self, code: int, body=None):
+            self.status_code = code
+            self._body = body
+
+        def json(self):
+            return self._body
+
+    class _FlakyHTTP:
+        def __init__(self):
+            self.put_calls = 0
+            self.get_k_calls = 0
+
+        async def get(self, url: str, headers=None, timeout=None):
+            if url.endswith("/api/contents"):
+                return _Resp(200, {"content": [{"name": "content"}]})
+            if url.endswith("/api/kernels"):
+                self.get_k_calls += 1
+                if self.get_k_calls == 1:
+                    raise httpx.ReadTimeout("")
+                return _Resp(200, [{"id": "kern-1234"}])
+            return _Resp(200, {})
+
+        async def put(self, url: str, headers=None, json=None, timeout=None):
+            self.put_calls += 1
+            if self.put_calls == 1:
+                raise httpx.ReadTimeout("")
+            return _Resp(201, {})
+
+    async def fast_sleep(_sec: float) -> None:
+        return None
+
+    monkeypatch.setattr(asyncio, "sleep", fast_sleep)
+
+    async def run_all() -> None:
+        fh = _FlakyHTTP()
+        jp = _JupyterProxy(fh, "https://8080-test.colab.dev", "tok")
+        await jp.mkdir("drama3_voices", retries=3)
+        assert fh.put_calls == 2
+        kid = await jp.ensure_kernel(retries=3)
+        assert kid == "kern-1234" and fh.get_k_calls == 2
+
+        ctrl = ColabController(tmp_path / ".colab_config.json")
+        ctrl.update_config({"auto_restart_on_reclaim": True})
+        ctrl._config["last_known_cu_balance"] = 50.0
+        ctrl._set_desired_running(True)
+        assert ctrl._can_auto_restart() is True
+
+        started: list[bool] = []
+
+        async def fake_probe(timeout: float = 4.0):
+            return None
+
+        async def fake_start(wait_ready: bool = False):
+            started.append(wait_ready)
+            ctrl._set_power("running", "ok")
+            return {"started": True}
+
+        monkeypatch.setattr(ctrl, "probe_tts_health", fake_probe)
+        monkeypatch.setattr(ctrl, "start_colab", fake_start)
+        ctrl._schedule_auto_restart("test_24h", delay_sec=0.0)
+        assert ctrl._auto_restart_task is not None
+        await ctrl._auto_restart_task
+        assert started == [True]
+
+        # Manual shutdown clears desired_running and prevents auto-restart
+        async def fake_unassign() -> int:
+            return 0
+
+        monkeypatch.setattr(ctrl, "_unassign_all_runtimes", fake_unassign)
+        await ctrl.shutdown_colab()
+        assert ctrl._config.get("desired_running") is False
+        assert ctrl._can_auto_restart() is False
+
+    asyncio.run(run_all())
+
+
+
 def test_inplace_chapter_edit_invalidates_index_and_refresh_query_rescans(tmp_path: Path) -> None:
     """验证就地修改已有章节文件（目录 mtime 不变）后，缓存失效与 ?refresh=true 均能刷新 updated_at 与内容。"""
     import os

@@ -74,6 +74,8 @@ DEFAULT_COLAB_CONFIG: dict[str, Any] = {
     "default_voice": "mucheng",
     "profile_dir": "/workspace/.chrome-data",
     "keep_browser_alive": True,
+    "auto_restart_on_reclaim": False,
+    "desired_running": False,
     "last_known_cu_balance": None,
     "last_known_tier": "",
     "last_quota_checked_at": 0.0,
@@ -122,17 +124,48 @@ class _JupyterProxy:
     def update_proxy(self, purl: str, ptok: str) -> None:
         self.purl, self.ptok, self.hdrs = purl.rstrip("/"), ptok, _proxy_headers(ptok)
 
+    async def wait_ready(self, max_sec: float = 45.0) -> bool:
+        """等待新分配 Colab VM 的 Jupyter Proxy 完成冷启动并响应 /api/status。"""
+        deadline = time.time() + max_sec
+        while time.time() < deadline:
+            with suppress(Exception):
+                r = await self.http.get(f"{self.purl}/api/status", headers=self.hdrs, timeout=12.0)
+                if r.status_code == 200:
+                    return True
+            await asyncio.sleep(2.0)
+        return False
+
     async def prefix(self) -> str:
         if self._prefix is None:
             self._prefix = ""
-            with suppress(Exception):
-                r = await self.http.get(f"{self.purl}/api/contents", headers=self.hdrs, timeout=15.0)
-                if r.status_code == 200 and any(isinstance(it, dict) and it.get("name") == "content" for it in (r.json().get("content") or [])):
-                    self._prefix = "content/"
+            for att in range(1, 4):
+                try:
+                    r = await self.http.get(f"{self.purl}/api/contents", headers=self.hdrs, timeout=20.0)
+                    if r.status_code == 200:
+                        if any(isinstance(it, dict) and it.get("name") == "content" for it in (r.json().get("content") or [])):
+                            self._prefix = "content/"
+                        break
+                except Exception:
+                    pass
+                if att < 3:
+                    await asyncio.sleep(1.5 * att)
         return self._prefix
 
-    async def mkdir(self, rel: str) -> None:
-        await self.http.put(f"{self.purl}/api/contents/{await self.prefix()}{rel.strip('/')}", headers=self.hdrs, json={"type": "directory"}, timeout=20.0)
+    async def mkdir(self, rel: str, retries: int = 4) -> None:
+        last_exc: Exception | None = None
+        for att in range(1, retries + 1):
+            try:
+                url = f"{self.purl}/api/contents/{await self.prefix()}{rel.strip('/')}"
+                r = await self.http.put(url, headers=self.hdrs, json={"type": "directory"}, timeout=25.0)
+                if r.status_code in (200, 201, 409):
+                    return
+                last_exc = RuntimeError(f"创建目录 {rel} 失败 (HTTP {r.status_code})")
+            except Exception as exc:
+                last_exc = exc
+            if att < retries:
+                await asyncio.sleep(1.5 * att)
+        if last_exc is not None:
+            raise last_exc
 
     async def put_bytes(self, rel: str, data: bytes, retries: int = 1) -> bool:
         url = f"{self.purl}/api/contents/{await self.prefix()}{rel.lstrip('/')}"
@@ -168,17 +201,29 @@ class _JupyterProxy:
             dst.write_text(content, encoding="utf-8")
         return True
 
-    async def ensure_kernel(self, preferred_id: str = "") -> str:
-        rks = await self.http.get(f"{self.purl}/api/kernels", headers=self.hdrs, timeout=15.0)
-        if rks.status_code == 200 and isinstance(kernels := rks.json(), list):
-            if preferred_id and any(str(k.get("id")) == preferred_id for k in kernels):
-                return preferred_id
-            if kernels:
-                return str(kernels[0].get("id") or "")
-        rc = await self.http.post(f"{self.purl}/api/kernels", headers=self.hdrs, json={"name": "python3"}, timeout=25.0)
-        if rc.status_code in (200, 201):
-            return str(rc.json().get("id") or "")
-        raise RuntimeError(f"创建 Colab Python Kernel 失败 (HTTP {rc.status_code})")
+    async def ensure_kernel(self, preferred_id: str = "", retries: int = 4) -> str:
+        last_exc: Exception | None = None
+        for att in range(1, retries + 1):
+            try:
+                rks = await self.http.get(f"{self.purl}/api/kernels", headers=self.hdrs, timeout=25.0)
+                if rks.status_code == 200 and isinstance(kernels := rks.json(), list):
+                    if preferred_id and any(str(k.get("id")) == preferred_id for k in kernels):
+                        return preferred_id
+                    if kernels:
+                        return str(kernels[0].get("id") or "")
+                rc = await self.http.post(f"{self.purl}/api/kernels", headers=self.hdrs, json={"name": "python3"}, timeout=35.0)
+                if rc.status_code in (200, 201):
+                    return str(rc.json().get("id") or "")
+                last_exc = RuntimeError(f"创建 Colab Python Kernel 失败 (HTTP {rc.status_code})")
+                if rc.status_code in (401, 403):
+                    raise last_exc
+            except Exception as exc:
+                last_exc = exc
+                if isinstance(exc, RuntimeError) and ("401" in str(exc) or "403" in str(exc)):
+                    raise
+            if att < retries:
+                await asyncio.sleep(2.0 * att)
+        raise last_exc or RuntimeError("创建 Colab Python Kernel 失败")
 
     async def kernel_state(self, kid: str) -> str | None:
         with suppress(Exception):
@@ -202,6 +247,10 @@ class ColabController:
         self.power = ColabPowerState()
         self._op_lock = asyncio.Lock()
         self._start_task = self._keepalive_task = self._backup_task = None
+        self._monitor_task: asyncio.Task[Any] | None = None
+        self._auto_restart_task: asyncio.Task[Any] | None = None
+        self._auto_restart_failures = 0
+        self._next_auto_restart_at = 0.0
         self._one_time_bundles: dict[str, tuple[float, list[bytes]]] = {}
         self._active_endpoint = self._active_kernel_id = self._proxy_url = self._proxy_token = ""
         self._proxy_token_expires_at = 0.0
@@ -229,6 +278,9 @@ class ColabController:
         return self._http
 
     async def aclose(self) -> None:
+        for t in (self._monitor_task, self._auto_restart_task, self._keepalive_task):
+            if t and not t.done():
+                t.cancel()
         if self._http and not self._http.is_closed:
             with suppress(Exception):
                 await self._http.aclose()
@@ -273,15 +325,21 @@ class ColabController:
             "api_key_masked": f"{key[:4]}****{key[-4:]}" if len(key) >= 10 else ("已配置" if key else ""),
             "default_voice": self.default_voice,
             "keep_browser_alive": bool(self._config.get("keep_browser_alive", True)),
+            "auto_restart_on_reclaim": bool(self._config.get("auto_restart_on_reclaim", False)),
         }
 
     def update_config(self, updates: dict[str, Any]) -> dict[str, Any]:
-        allowed = {"notebook_url", "tts_base_url", "tts_api_key", "default_voice", "keep_browser_alive"}
+        allowed = {"notebook_url", "tts_base_url", "tts_api_key", "default_voice", "keep_browser_alive", "auto_restart_on_reclaim"}
         for k, v in updates.items():
             if k in allowed and v is not None and not (k == "tts_api_key" and isinstance(v, str) and not v.strip()):
                 self._config[k] = v.strip() if isinstance(v, str) else v
         self._save_config()
         return self.get_public_config()
+
+    def _set_desired_running(self, val: bool) -> None:
+        if bool(self._config.get("desired_running", False)) != bool(val):
+            self._config["desired_running"] = bool(val)
+            self._save_config()
 
     def _set_power(self, state: str, message: str) -> None:
         self.power = ColabPowerState(state=state, message=message, updated_at=time.time())
@@ -330,6 +388,8 @@ class ColabController:
             "quota_checked_at": self._config.get("last_quota_checked_at") or 0.0,
             "voices": list(health.get("voices") or []) if health else [],
             "keepalive_active": bool(self._keepalive_task and not self._keepalive_task.done()),
+            "auto_restart_on_reclaim": bool(self._config.get("auto_restart_on_reclaim", False)),
+            "desired_running": bool(self._config.get("desired_running", False)),
             "browser_active": self._pw_context is not None, "vnc_running": any(p.poll() is None for p in self._vnc_procs),
             "config": self.get_public_config(),
         }
@@ -459,8 +519,13 @@ class ColabController:
     # MARK: - 一键远程开机（Colab L4 直连 + Jupyter Kernel）
 
     async def start_colab(self, wait_ready: bool = False) -> dict[str, Any]:
+        self._set_desired_running(True)
         if await self.probe_tts_health(timeout=3.0) is not None:
+            self._auto_restart_failures, self._next_auto_restart_at = 0, 0.0
             self._set_power("running", "Drama 3 已在线，无需重复开机")
+            if not (self._keepalive_task and not self._keepalive_task.done()):
+                with suppress(Exception):
+                    await self.ensure_keepalive_cell_attached()
             return {"started": True, "already_online": True, "status": await self.get_status()}
         if self._start_task and not self._start_task.done():
             if wait_ready:
@@ -789,6 +854,14 @@ class ColabController:
             self._proxy_token_expires_at = time.time() + 3600.0
         print(f"[NovelAGY] 启动三层保活循环 (ep={ep or 'unknown'}, kernel={kernel_id[:8] or 'auto'})", flush=True)
 
+        async def _handle_runtime_reclaimed(reason: str) -> None:
+            print(f"[NovelAGY] {reason}，退出保活循环 (ep={ep})", flush=True)
+            self._active_endpoint = self._proxy_url = self._proxy_token = ""
+            self._proxy_token_expires_at = 0.0
+            if self.power.state != "stopping":
+                self._set_power("idle", "Colab 运行时已离线")
+                self._schedule_auto_restart("检测到运行时被 Google 回收（含 24h 上限）", delay_sec=15.0)
+
         async def _ensure_fresh_token(force: bool = False) -> bool:
             nonlocal purl, ptok, ws_base
             if not ep:
@@ -802,9 +875,7 @@ class ColabController:
                 return True
             if refreshed is None:
                 if await self.probe_tts_health(timeout=4.0) is None:
-                    print(f"[NovelAGY] 保活检测：Colab 运行时已释放，退出保活循环 (ep={ep})", flush=True)
-                    if self.power.state != "stopping":
-                        self._set_power("idle", "Colab 运行时已离线")
+                    await _handle_runtime_reclaimed("保活检测：Colab 运行时已释放")
                     return False
                 return True
             new_purl, new_ptok, ttl = refreshed
@@ -820,9 +891,7 @@ class ColabController:
             if ep and now - last_ctrl_ping >= 120.0:
                 last_ctrl_ping = now
                 if await self._ping_control_plane_keepalive(ep) == "gone" and await self.probe_tts_health(timeout=4.0) is None:
-                    print(f"[NovelAGY] 控制面保活确认运行时已释放，退出保活循环 (ep={ep})", flush=True)
-                    if self.power.state != "stopping":
-                        self._set_power("idle", "Colab 运行时已离线")
+                    await _handle_runtime_reclaimed("控制面保活确认运行时已释放")
                     return
 
             if not await _ensure_fresh_token(force=False):
@@ -875,9 +944,7 @@ class ColabController:
                     if ep and now - last_ctrl_ping >= 120.0:
                         last_ctrl_ping = now
                         if await self._ping_control_plane_keepalive(ep) == "gone" and await self.probe_tts_health(timeout=4.0) is None:
-                            print(f"[NovelAGY] 控制面保活确认运行时已释放，退出保活循环 (ep={ep})", flush=True)
-                            if self.power.state != "stopping":
-                                self._set_power("idle", "Colab 运行时已离线")
+                            await _handle_runtime_reclaimed("控制面保活确认运行时已释放")
                             return
                     if ep and self._proxy_token_expires_at > 0 and now >= self._proxy_token_expires_at - 600.0:
                         if not await _ensure_fresh_token(force=True):
@@ -905,6 +972,88 @@ class ColabController:
                         await ws.close()
             await asyncio.sleep(5.0)
 
+    def _can_auto_restart(self) -> bool:
+        if not bool(self._config.get("auto_restart_on_reclaim", False)):
+            return False
+        if not bool(self._config.get("desired_running", False)):
+            return False
+        if self.power.state in ("stopping", "starting", "needs_login"):
+            return False
+        known_bal = self._config.get("last_known_cu_balance")
+        if isinstance(known_bal, (int, float)) and float(known_bal) < 5.0:
+            return False
+        return True
+
+    def _schedule_auto_restart(self, reason: str, delay_sec: float = 15.0) -> None:
+        if not self._can_auto_restart():
+            return
+        if self._auto_restart_task and not self._auto_restart_task.done():
+            return
+
+        async def _runner() -> None:
+            try:
+                if delay_sec > 0:
+                    await asyncio.sleep(delay_sec)
+                if not self._can_auto_restart():
+                    return
+                if await self.probe_tts_health(timeout=5.0) is not None:
+                    await self.ensure_keepalive_cell_attached()
+                    return
+                print(f"[NovelAGY] 跨 24h 自动重开触发 ({reason})，正在重新申请 Colab L4...", flush=True)
+                await self.start_colab(wait_ready=True)
+                if self.power.state == "running":
+                    self._auto_restart_failures, self._next_auto_restart_at = 0, 0.0
+                    print("[NovelAGY] 跨 24h 自动重开成功，Drama 3 与三层保活已恢复在线！", flush=True)
+                elif self.power.state == "needs_login":
+                    print("[NovelAGY] 跨 24h 自动重开暂停：需要人工在 VNC 重新登录 Google 账号", flush=True)
+                else:
+                    self._auto_restart_failures += 1
+                    backoff = min(900.0, 180.0 * (2 ** min(self._auto_restart_failures - 1, 3)))
+                    self._next_auto_restart_at = time.time() + backoff
+                    print(f"[NovelAGY] 跨 24h 自动重开暂未成功 ({self.power.message})，将在 {int(backoff)}s 后重试", flush=True)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                self._auto_restart_failures += 1
+                backoff = min(900.0, 180.0 * (2 ** min(self._auto_restart_failures - 1, 3)))
+                self._next_auto_restart_at = time.time() + backoff
+                print(f"[NovelAGY] 跨 24h 自动重开异常 ({type(exc).__name__}: {exc})，将在 {int(backoff)}s 后重试", flush=True)
+
+        self._auto_restart_task = asyncio.create_task(_runner())
+
+    def start_auto_restart_monitor(self) -> None:
+        """启动常驻巡检协程：配合 auto_restart_on_reclaim + desired_running，在 24h 回收或重启后自动无缝拉起。"""
+        if self._monitor_task and not self._monitor_task.done():
+            return
+
+        async def _monitor_loop() -> None:
+            offline_streak = 0
+            while True:
+                await asyncio.sleep(120.0)
+                try:
+                    if not self._can_auto_restart():
+                        offline_streak = 0
+                        continue
+                    if (self._start_task and not self._start_task.done()) or (self._auto_restart_task and not self._auto_restart_task.done()):
+                        continue
+                    if self._keepalive_task and not self._keepalive_task.done():
+                        offline_streak = 0
+                        continue
+                    if await self.probe_tts_health(timeout=6.0) is not None:
+                        offline_streak = 0
+                        await self.ensure_keepalive_cell_attached()
+                        continue
+                    offline_streak += 1
+                    if offline_streak >= 2 and time.time() >= self._next_auto_restart_at:
+                        offline_streak = 0
+                        self._schedule_auto_restart("常驻巡检确认离线", delay_sec=2.0)
+                except asyncio.CancelledError:
+                    raise
+                except Exception:
+                    pass
+
+        self._monitor_task = asyncio.create_task(_monitor_loop())
+
     def _start_keepalive(self, purl: str, ptok: str, kernel_id: str = "", ep: str = "") -> None:
         if self._keepalive_task and not self._keepalive_task.done():
             self._keepalive_task.cancel()
@@ -921,6 +1070,8 @@ class ColabController:
         except Exception as exc:
             return {"ok": False, "reason": f"kernel_lookup_failed: {exc}"}
         vcnt = len(health.get("voices") or [])
+        self._set_desired_running(True)
+        self._auto_restart_failures, self._next_auto_restart_at = 0, 0.0
         self._set_power("running", f"Drama 3 已在线（{health.get('gpu_name') or 'NVIDIA L4'}，{vcnt} 个音色，三层保活运行中）")
         self._start_keepalive(purl, ptok, kernel_id, ep=self._active_endpoint)
         return {"ok": True, "endpoint": self._active_endpoint, "kernel_id": kernel_id, "proxy_url": purl, "voices_count": vcnt}
@@ -947,8 +1098,10 @@ class ColabController:
                 return self._start_keepalive(purl, ptok, self._active_kernel_id, ep=ep)
 
             jp = _JupyterProxy(self.get_http_client(), purl, ptok)
+            self._set_power("starting", "[1/4] L4 已分配，等待 Jupyter 运行环境冷启动就绪...")
+            await jp.wait_ready(max_sec=45.0)
             self._set_power("starting", "[1/4] L4 已就绪，正在同步配置并准备分片音色包...")
-            bundle_tok, part_count = await asyncio.wait_for(self._upload_drama3_assets(jp, assets_dir), timeout=90.0)
+            bundle_tok, part_count = await asyncio.wait_for(self._upload_drama3_assets(jp, assets_dir), timeout=120.0)
             kernel_id = self._active_kernel_id = await jp.ensure_kernel()
             await asyncio.sleep(1.5)
 
@@ -991,6 +1144,7 @@ class ColabController:
                 await self._run_jupyter_cell(purl, ptok, kernel_id, code, label, timeout_sec=to)
 
             if (health := await self._wait_tts_online(54.0, 3.0)) is not None:
+                self._auto_restart_failures, self._next_auto_restart_at = 0, 0.0
                 self._set_power("running", f"开机成功！{health.get('gpu_name') or 'NVIDIA L4'} 已就绪，加载 {len(health.get('voices') or [])} 个音色")
                 return self._start_keepalive(purl, ptok, kernel_id, ep=ep)
             if self.power.state != "stopping":
@@ -1003,7 +1157,8 @@ class ColabController:
             if self._active_endpoint:
                 with suppress(Exception):
                     await self._unassign_all_runtimes()
-            self._set_power("error", f"自动开机异常：{(str(exc) or repr(exc)).splitlines()[0][:180]}")
+            detail = (str(exc) or f"{type(exc).__name__}").splitlines()[0][:180]
+            self._set_power("error", f"自动开机异常：{detail}")
 
     async def _run_start_flow(self) -> None:
         assets_dir = self._assets_dir()
@@ -1053,11 +1208,13 @@ class ColabController:
     # MARK: - 一键关机与按需 VNC 登录
 
     async def shutdown_colab(self) -> dict[str, Any]:
+        self._set_desired_running(False)
+        self._auto_restart_failures, self._next_auto_restart_at = 0, 0.0
         self._set_power("stopping", "正在彻底销毁 Colab GPU 运行时...")
-        for t in (self._keepalive_task, self._start_task):
+        for t in (self._auto_restart_task, self._keepalive_task, self._start_task):
             if t and not t.done():
                 t.cancel()
-        self._keepalive_task = None
+        self._auto_restart_task = self._keepalive_task = None
 
         api_shutdown_ok = False
         if self.tts_base_url:

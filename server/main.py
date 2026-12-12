@@ -33,7 +33,7 @@ class CreateConversationReq(BaseModel): title: str = "新对话"
 class ReplaceExcerptReq(BaseModel): chapter_id: str; original_text: str; new_text: str; offset_hint: int | None = None
 class SaveChapterReq(BaseModel): chapter_id: str; content: str
 class ReplaceAllReq(BaseModel): find_text: str; replace_text: str
-class ColabConfigUpdateReq(BaseModel): notebook_url: str | None = None; tts_base_url: str | None = None; tts_api_key: str | None = None; default_voice: str | None = None; keep_browser_alive: bool | None = None
+class ColabConfigUpdateReq(BaseModel): notebook_url: str | None = None; tts_base_url: str | None = None; tts_api_key: str | None = None; default_voice: str | None = None; keep_browser_alive: bool | None = None; auto_restart_on_reclaim: bool | None = None
 class AudiobookGenerateReq(BaseModel): chapter_ids: list[str] | None = None; voice: str | None = None; speed: float = 1.0; overwrite: bool = False; auto_start_colab: bool = True; auto_shutdown_colab: bool = True
 class BatchChaptersReq(BaseModel): chapter_ids: list[str]
 class UserStatePatchReq(BaseModel): tts_config: dict[str, Any] | None = None; reader_theme: dict[str, Any] | None = None; reader_progress: dict[str, Any] | None = None; bookmarks: dict[str, Any] | None = None
@@ -246,6 +246,10 @@ def create_app(config: ServerConfig | None = None, backend: Any | None = None) -
                         print(f"[NovelAGY] 已自动附着到在线 Colab 三层保活 (ep={res.get('endpoint', '')}, kernel={res.get('kernel_id', '')[:8]})", flush=True)
                     else:
                         print(f"[NovelAGY] 自动附着 Colab 保活跳过: {res.get('reason')}", flush=True)
+                elif not os.environ.get("PYTEST_CURRENT_TEST") and colab._can_auto_restart():
+                    colab._schedule_auto_restart("服务启动自检发现离线", delay_sec=3.0)
+            if not os.environ.get("PYTEST_CURRENT_TEST"):
+                colab.start_auto_restart_monitor()
 
         attach_ka_task = asyncio.create_task(_auto_attach_keepalive())
         try:
